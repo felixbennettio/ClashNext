@@ -1,0 +1,39 @@
+# Rust
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# Apple / Xcode
+build/
+DerivedData/
+*.xcodeproj/project.xcworkspace/
+*.xcodeproj/xcuserdata/
+apps/apple/ClashNext.xcodeproj/
+apps/apple/Frameworks/*.xcframework/
+apps/apple/Generated/
+*.ipa
+*.dSYM.zip
+*.dSYM
+*.dmg
+*.app
+
+# Platform build outputs
+apps/android/.gradle/
+apps/android/build/
+apps/android/app/build/
+apps/harmonyos/.hvigor/
+apps/harmonyos/oh_modules/
+apps/harmonyos/build/
+apps/windows/bin/
+apps/windows/obj/
+
+# Runtime & test scratch
+.DS_Store
+*.swp
+*.swo
+.env
+.env.*
+.superpowers/
+artifacts/
+cores/
+*.cnrb

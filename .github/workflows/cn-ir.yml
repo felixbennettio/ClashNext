@@ -17,3 +17,8 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup target add --toolchain stable ${{ matrix.target }}
       - run: cargo +stable build --workspace --target ${{ matrix.target }}
+      - name: Exercise the Swift-to-Rust ABI
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          xcrun swiftc -target arm64-apple-macos14.0 -I crates/cn-ffi/include -L target/aarch64-apple-darwin/debug -lcn_ffi crates/cn-ffi/ProfileSummarySmoke.swift -o "$RUNNER_TEMP/profile-smoke"
+          "$RUNNER_TEMP/profile-smoke"

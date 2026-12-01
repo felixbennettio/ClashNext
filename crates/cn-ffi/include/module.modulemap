@@ -1,0 +1,4 @@
+module CNProfile {
+    header "cn_profile.h"
+    export *
+}

@@ -1,0 +1,11 @@
+[package]
+name = "cn-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+cn-ir.workspace = true

@@ -23,7 +23,13 @@ Every platform couples a **100% Rust unified control-and-data plane (`cn-core` +
 
 ---
 
-## Highlights
+## Platform screenshots
+
+<img src="docs/screenshots/ios-inspector.png" width="250" alt="iPhone simulator showing the profile inspector and Open YAML button" />
+
+**iOS:** [Hosted simulator run](https://github.com/felixbennettio/ClashNext/actions/runs/46677643632). The file picker was opened and dismissed. This screen demonstrates profile inspection, not a connected VPN.
+
+## Planned capabilities
 
 - **Hybrid Dual-Mode Data Plane**:
   - **Tier-1 Rust Native Fast-Path** (`tokio` + `rustls` + `quinn` + `boringtun` + `smoltcp`): Zero-GC, ultra-low memory implementation for daily high-throughput protocols, Fake-IP/Split-DNS, and L3 userspace TUN.

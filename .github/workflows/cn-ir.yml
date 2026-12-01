@@ -7,4 +7,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: cargo +stable test -p cn-ir
+      - run: cargo +stable test --workspace
+  apple-core:
+    runs-on: macos-15
+    strategy:
+      matrix:
+        target: [aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-apple-darwin]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add --toolchain stable ${{ matrix.target }}
+      - run: cargo +stable build --workspace --target ${{ matrix.target }}

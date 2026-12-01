@@ -1,0 +1,4 @@
+rules:
+  - DOMAIN-SUFFIX,example.org,REJECT
+  - IP-CIDR,192.0.2.0/24,DIRECT
+  - MATCH,REJECT

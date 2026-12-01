@@ -1,0 +1,19 @@
+name: Desktop CLI
+on:
+  push:
+    paths: ['bins/cn/**', 'crates/cn-ir/**', 'crates/cn-rules/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/desktop-cli.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cli:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo +stable test -p cn --test why

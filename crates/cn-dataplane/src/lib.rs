@@ -7,6 +7,7 @@
 //! known. Process metadata is unavailable.
 
 pub mod packet;
+pub mod udp;
 
 use cn_rules::{Decision, Query, RuleTable};
 use std::{

@@ -1,0 +1,13 @@
+[package]
+name = "cn-dataplane"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cn-rules.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+cn-ir.workspace = true

@@ -6,6 +6,8 @@
 //! the requested domain, when present, and the actual destination IP, when
 //! known. Process metadata is unavailable.
 
+pub mod packet;
+
 use cn_rules::{Decision, Query, RuleTable};
 use std::{
     future::Future,

@@ -2,7 +2,7 @@ use crate::model::*;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_yaml::{Mapping, Value};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -268,13 +268,20 @@ fn rule(line: &str, path: &str) -> Result<RuleSpec> {
 
 /// Imports static Clash/Mihomo profiles; unsupported settings fail rather than changing routing silently.
 pub fn import_clash_yaml(input: &str) -> Result<IrProfile> {
-    let map = serde_yaml::from_str::<Mapping>(input).map_err(|e| {
+    import_mapping(parse_mapping(input)?)
+}
+
+pub(crate) fn parse_mapping(input: &str) -> Result<Mapping> {
+    serde_yaml::from_str::<Mapping>(input).map_err(|e| {
         let path = e
             .location()
             .map(|l| format!("YAML {}:{}", l.line(), l.column()))
             .unwrap_or_else(|| "YAML".into());
         error(path, "invalid YAML profile")
-    })?;
+    })
+}
+
+pub(crate) fn import_mapping(map: Mapping) -> Result<IrProfile> {
     let mut root = Fields {
         path: "profile".into(),
         map,
@@ -294,7 +301,13 @@ pub fn import_clash_yaml(input: &str) -> Result<IrProfile> {
     copy_option!("ipv6", ipv6);
     copy_option!("external-controller", external_controller);
     p.controller_secret = root.optional("secret")?;
-    let mut names = HashSet::from([String::from("DIRECT"), String::from("REJECT")]);
+    let builtin_count = p.nodes.len();
+    let mut names: HashMap<_, _> = p
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.name.clone(), i))
+        .collect();
     for key in ["proxies", "proxy-groups"] {
         for (i, map) in root
             .optional::<Vec<Mapping>>(key)?
@@ -318,7 +331,8 @@ pub fn import_clash_yaml(input: &str) -> Result<IrProfile> {
                 p.groups.push(g);
                 name
             };
-            if !names.insert(name) {
+            let id = names.len();
+            if names.insert(name, id).is_some() {
                 return Err(error(format!("{path}.name"), "duplicate or reserved name"));
             }
         }
@@ -331,33 +345,74 @@ pub fn import_clash_yaml(input: &str) -> Result<IrProfile> {
             .collect::<Result<_>>()?;
     }
     root.finish()?;
-    for (i, g) in p.groups.iter().enumerate() {
-        for (j, name) in g.proxies.iter().enumerate() {
-            if !names.contains(name) {
-                return Err(error(
-                    format!("proxy-groups[{i}].proxies[{j}]"),
-                    "unknown member",
-                ));
-            }
-        }
-    }
-    for (i, n) in p.nodes.iter().skip(2).enumerate() {
-        if n.dialer_proxy
-            .as_ref()
-            .is_some_and(|name| !names.contains(name))
-        {
-            return Err(error(
-                format!("proxies[{i}].dialer-proxy"),
-                "unknown dialer proxy",
-            ));
-        }
-    }
+    validate_outbounds(&p, &names, builtin_count)?;
     for (i, r) in p.rules.iter().enumerate() {
-        if !names.contains(&r.target) {
+        if !names.contains_key(&r.target) {
             return Err(error(format!("rules[{i}]"), "unknown route target"));
         }
     }
     Ok(p)
+}
+
+fn validate_outbounds(
+    p: &IrProfile,
+    names: &HashMap<String, usize>,
+    builtin_count: usize,
+) -> Result<()> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Visit {
+        New,
+        Active,
+        Done,
+    }
+
+    // Use an explicit DFS stack: subscription-controlled chain depth must not consume the call stack.
+    let mut state = vec![Visit::New; names.len()];
+    let mut stack = Vec::new();
+    for start in 0..state.len() {
+        if state[start] != Visit::New {
+            continue;
+        }
+        state[start] = Visit::Active;
+        stack.push((start, 0usize));
+        while let Some(&mut (id, ref mut cursor)) = stack.last_mut() {
+            let group = id.checked_sub(p.nodes.len());
+            let edges = match group {
+                Some(i) => p.groups[i].proxies.as_slice(),
+                None => p.nodes[id].dialer_proxy.as_slice(),
+            };
+            let j = *cursor;
+            let Some(target) = edges.get(j) else {
+                state[id] = Visit::Done;
+                stack.pop();
+                continue;
+            };
+            *cursor += 1;
+            let path = || match group {
+                Some(i) => format!("proxy-groups[{i}].proxies[{j}]"),
+                None => format!("proxies[{}].dialer-proxy", id - builtin_count),
+            };
+            let Some(&next) = names.get(target) else {
+                return Err(error(
+                    path(),
+                    if group.is_some() {
+                        "unknown member"
+                    } else {
+                        "unknown dialer proxy"
+                    },
+                ));
+            };
+            match state[next] {
+                Visit::New => {
+                    state[next] = Visit::Active;
+                    stack.push((next, 0));
+                }
+                Visit::Active => return Err(error(path(), "cyclic outbound reference")),
+                Visit::Done => (),
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

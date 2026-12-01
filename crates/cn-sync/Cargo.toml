@@ -1,0 +1,14 @@
+[package]
+name = "cn-sync"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Offline authenticated encryption for ClashNext vaults"
+
+[dependencies]
+argon2 = { workspace = true, features = ["zeroize"] }
+chacha20poly1305.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+zeroize = "1.8"

@@ -21,7 +21,13 @@
 
 ---
 
-## 核心特性
+## 各平台运行截图
+
+<img src="docs/screenshots/ios-inspector.png" width="250" alt="iPhone 模拟器中的配置检查器首页，显示打开 YAML 按钮" />
+
+**iOS：**[构建机上的模拟器实测](https://github.com/felixbennettio/ClashNext/actions/runs/46677643632)已打开并取消文件选择器。此界面用于检查配置，不代表 VPN 已连接。
+
+## 规划中的功能
 
 - **双模混合数据面架构**：
   - **Tier-1 纯 Rust 原生高速数据面**（`tokio` + `rustls` + `quinn` + `boringtun` + `smoltcp`）：零 GC 停顿、极低内存占用，原生承载日常高频协议、Fake-IP 分流与 L3 用户态 TUN。

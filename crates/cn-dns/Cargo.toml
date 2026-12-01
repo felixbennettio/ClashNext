@@ -1,0 +1,10 @@
+[package]
+name = "cn-dns"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Bounded Fake-IP mappings and split DNS classification"
+
+[dependencies]
+ipnet.workspace = true

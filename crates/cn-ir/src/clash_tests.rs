@@ -92,6 +92,46 @@ proxies:
 }
 
 #[test]
+fn rejects_cycles_at_the_reference_closing_the_loop() {
+    for (yaml, path) in [
+        ("proxy-groups: [{name: A, type: select, proxies: [DIRECT, A]}]", "proxy-groups[0].proxies[1]"),
+        ("proxies: [{name: A, type: http, server: a.example, port: 80, dialer-proxy: A}]", "proxies[0].dialer-proxy"),
+        ("proxy-groups: [{name: A, type: select, proxies: [B]}, {name: B, type: select, proxies: [A]}]", "proxy-groups[1].proxies[0]"),
+        ("proxies: [{name: A, type: http, server: a.example, port: 80, dialer-proxy: B}]\nproxy-groups: [{name: B, type: select, proxies: [DIRECT, A]}]", "proxy-groups[0].proxies[1]"),
+    ] {
+        let err = import_clash_yaml(yaml).unwrap_err();
+        assert_eq!(err.path, path);
+        assert_eq!(err.reason, "cyclic outbound reference");
+    }
+}
+
+#[test]
+fn rejects_a_cycle_introduced_by_an_override() {
+    let yaml = "proxies: [{name: edge, type: http, server: host.example, port: 80, dialer-proxy: Main}]\nproxy-groups: [{name: Main, type: select, proxies: [DIRECT]}]";
+    let patch = r#"{"proxy-groups":[{"name":"Main","type":"select","proxies":["edge"]}]}"#;
+    assert!(import_clash_yaml(yaml).is_ok());
+    let err = crate::overrides::import_clash_with_overrides(yaml, None, Some(patch)).unwrap_err();
+    assert_eq!(err.path, "proxy-groups[0].proxies[0]");
+    assert_eq!(err.reason, "cyclic outbound reference");
+}
+
+#[test]
+fn accepts_deep_forward_references_and_shared_destinations() {
+    use std::fmt::Write;
+    let mut yaml = String::from("proxy-groups:\n");
+    for i in 0..4096 {
+        writeln!(
+            yaml,
+            "  - {{name: G{i}, type: select, proxies: [G{}, DIRECT]}}",
+            i + 1
+        )
+        .unwrap();
+    }
+    yaml.push_str("  - {name: G4096, type: select, proxies: [DIRECT]}");
+    assert_eq!(import_clash_yaml(&yaml).unwrap().groups.len(), 4097);
+}
+
+#[test]
 fn rejects_invalid_ports_references_and_unsupported_semantics() {
     for (yaml, path) in [
         ("proxies: [{name: a, type: http, server: a.example, port: 65536}]", "proxies[0].port"),

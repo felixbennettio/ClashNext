@@ -1,7 +1,6 @@
 """Drive only the disposable Actions emulator using a synthetic profile."""
 import re
 import subprocess
-import tempfile
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -51,10 +50,19 @@ def main():
     if adb('shell', 'getprop', 'ro.kernel.qemu').strip() != '1':
         raise RuntimeError('expected an emulator')
     adb('install', '-r', APK)
-    with tempfile.TemporaryDirectory() as folder:
-        path = Path(folder) / NAME
-        path.write_text(FIXTURE, encoding='utf-8')
-        adb('push', str(path), '/sdcard/Download/' + NAME)
+    downloads = 'content://media/external_primary/downloads'
+    adb('shell', 'content', 'insert', '--uri', downloads,
+        '--bind', f'_display_name:s:{NAME}', '--bind', 'mime_type:s:application/yaml',
+        '--bind', 'relative_path:s:Download/')
+    rows = adb('shell', 'content', 'query', '--uri', downloads, '--projection', '_id:_display_name')
+    ids = re.findall(rf'_id=(\d+), _display_name={re.escape(NAME)}$', rows, re.M)
+    if len(ids) != 1:
+        raise RuntimeError('Expected one test fixture in MediaStore Downloads')
+    uri = f'{downloads}/{ids[0]}'
+    subprocess.run(['adb', '-e', 'shell', '-T', 'content', 'write', '--uri', uri],
+                   input=FIXTURE.encode(), check=True, timeout=30)
+    if adb('exec-out', 'content', 'read', '--uri', uri) != FIXTURE:
+        raise RuntimeError('MediaStore fixture content mismatch')
     adb('shell', 'am', 'start', '-W', '-n', PACKAGE + '/.MainActivity')
     tap(wait_node(lambda n: n.get('package') == PACKAGE and 'Open YAML…' in (n.get('text'), n.get('content-desc')), 'Open YAML button'))
     wait_node(lambda n: 'documentsui' in n.get('package', ''), 'system document picker')

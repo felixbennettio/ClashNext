@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/cn-ir", "crates/cn-rules", "crates/cn-dns", "crates/cn-sync", "crates/cn-ffi", "crates/cn-dataplane", "bins/cn"]
+members = ["crates/cn-ir", "crates/cn-rules", "crates/cn-dns", "crates/cn-sync", "crates/cn-ffi", "crates/cn-dataplane", "crates/cn-mesh", "bins/cn"]
 
 [workspace.package]
 version = "0.1.0"

@@ -1,0 +1,45 @@
+name: WireGuard kernel interop
+on:
+  workflow_dispatch:
+  push:
+    paths: ['crates/cn-mesh/**', 'crates/cn-ir/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/wireguard-interop.yml']
+permissions:
+  contents: read
+jobs:
+  kernel-peer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build unprivileged interop test
+        run: |
+          set -euo pipefail
+          cargo test -p cn-mesh --test kernel_peer --no-run --message-format=json | jq -ser '[.[] | select(.reason == "compiler-artifact" and .target.name == "kernel_peer" and .executable != null) | .executable] | select(length == 1) | .[0]' > "$RUNNER_TEMP/kernel-test"
+          test -x "$(<"$RUNNER_TEMP/kernel-test")"
+      - name: Exchange an authenticated echo with the kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends wireguard-tools
+          umask 077
+          fixture=$(mktemp -d "$RUNNER_TEMP/cn-wg.XXXXXX")
+          ns="cn-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          sudo ip netns add "$ns"
+          trap 'sudo ip netns del "$ns"; rm -f "$fixture"/{client.key,server.key,server.pub}; rmdir "$fixture"' EXIT
+          wg genkey > "$fixture/server.key"
+          wg pubkey < "$fixture/server.key" > "$fixture/server.pub"
+          wg genkey > "$fixture/client.key"
+          peer=$(wg pubkey < "$fixture/client.key")
+          sudo ip -n "$ns" link set lo up
+          sudo ip -n "$ns" link add wg0 type wireguard
+          sudo ip netns exec "$ns" wg set wg0 listen-port 51820 private-key "$fixture/server.key" peer "$peer" allowed-ips 10.90.0.2/32
+          sudo ip -n "$ns" addr add 10.90.0.1/32 dev wg0
+          sudo ip -n "$ns" link set wg0 up
+          sudo ip -n "$ns" route add 10.90.0.2/32 dev wg0
+          binary=$(<"$RUNNER_TEMP/kernel-test")
+          sudo ip netns exec "$ns" sudo -u "$(id -un)" env CN_WG_FIXTURE="$fixture" "$binary" --ignored --exact linux_kernel_answers_fresh_echo | tee "$RUNNER_TEMP/kernel-result"
+          grep -Fq 'test linux_kernel_answers_fresh_echo ... ok' "$RUNNER_TEMP/kernel-result"
+          sudo ip netns exec "$ns" wg show wg0 latest-handshakes | grep -Eq '[[:space:]][1-9][0-9]*$'

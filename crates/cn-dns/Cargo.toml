@@ -9,3 +9,4 @@ description = "Bounded Fake-IP mappings and split DNS classification"
 [dependencies]
 ipnet.workspace = true
 hickory-proto.workspace = true
+tokio.workspace = true

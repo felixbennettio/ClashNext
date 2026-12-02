@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod resolver;
 pub mod wire;
 
 use ipnet::{Ipv4Net, Ipv6Net};

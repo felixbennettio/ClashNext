@@ -1,4 +1,5 @@
 """Drive only the disposable Actions emulator using a synthetic profile."""
+import base64
 import re
 import subprocess
 import time
@@ -50,19 +51,12 @@ def main():
     if adb('shell', 'getprop', 'ro.kernel.qemu').strip() != '1':
         raise RuntimeError('expected an emulator')
     adb('install', '-r', APK)
-    downloads = 'content://media/external_primary/downloads'
-    adb('shell', 'content', 'insert', '--uri', downloads,
-        '--bind', f'_display_name:s:{NAME}', '--bind', 'mime_type:s:application/yaml',
-        '--bind', 'relative_path:s:Download/')
-    rows = adb('shell', 'content', 'query', '--uri', downloads, '--projection', '_id:_display_name')
-    ids = re.findall(rf'_id=(\d+), _display_name={re.escape(NAME)}$', rows, re.M)
-    if len(ids) != 1:
-        raise RuntimeError('Expected one test fixture in MediaStore Downloads')
-    uri = f'{downloads}/{ids[0]}'
-    subprocess.run(['adb', '-e', 'shell', '-T', 'content', 'write', '--uri', uri],
-                   input=FIXTURE.encode(), check=True, timeout=30)
-    if adb('exec-out', 'content', 'read', '--uri', uri) != FIXTURE:
-        raise RuntimeError('MediaStore fixture content mismatch')
+    adb('install', '-r', '-t', 'apps/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk')
+    setup = adb('shell', 'am', 'instrument', '-w', '-r', '-e', 'fixture',
+                base64.b64encode(FIXTURE.encode()).decode('ascii'),
+                PACKAGE + '.test/' + PACKAGE + '.FixtureInstrumentation')
+    if 'INSTRUMENTATION_RESULT: fixture=published' not in setup or 'INSTRUMENTATION_CODE: -1' not in setup:
+        raise RuntimeError('Downloads fixture was not published: ' + setup)
     adb('shell', 'am', 'start', '-W', '-n', PACKAGE + '/.MainActivity')
     tap(wait_node(lambda n: n.get('package') == PACKAGE and 'Open YAML…' in (n.get('text'), n.get('content-desc')), 'Open YAML button'))
     wait_node(lambda n: 'documentsui' in n.get('package', ''), 'system document picker')

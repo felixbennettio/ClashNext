@@ -35,11 +35,38 @@ impl Peer {
         networks: Vec<IpNet>,
         mtu: u16,
     ) -> Result<Self, Error> {
+        Self::with_keepalive(private, remote, psk, index, networks, mtu, None)
+    }
+
+    pub fn from_split_config(
+        config: &cn_ir::wireguard::SplitPeerConfig,
+        index: u32,
+    ) -> Result<Self, Error> {
+        Self::with_keepalive(
+            StaticSecret::from(*config.private_key),
+            PublicKey::from(config.public_key),
+            config.preshared_key.as_deref().copied(),
+            index,
+            vec![IpNet::V4(config.route)],
+            config.mtu,
+            (config.keepalive_secs != 0).then_some(config.keepalive_secs),
+        )
+    }
+
+    fn with_keepalive(
+        private: StaticSecret,
+        remote: PublicKey,
+        psk: Option<[u8; 32]>,
+        index: u32,
+        networks: Vec<IpNet>,
+        mtu: u16,
+        keepalive: Option<u16>,
+    ) -> Result<Self, Error> {
         if index > 0xff_ffff || networks.is_empty() || !(68..=65475).contains(&mtu) {
             return Err(Error::Configuration);
         }
-        let tunnel =
-            Tunn::new(private, remote, psk, None, index, None).map_err(|_| Error::Configuration)?;
+        let tunnel = Tunn::new(private, remote, psk, keepalive, index, None)
+            .map_err(|_| Error::Configuration)?;
         Ok(Self {
             tunnel,
             networks,

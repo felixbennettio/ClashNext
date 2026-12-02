@@ -28,14 +28,16 @@ jobs:
           fixture=$(mktemp -d "$RUNNER_TEMP/cn-wg.XXXXXX")
           ns="cn-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           sudo ip netns add "$ns"
-          trap 'sudo ip netns del "$ns"; rm -f "$fixture"/{client.key,server.key,server.pub}; rmdir "$fixture"' EXIT
-          wg genkey > "$fixture/server.key"
-          wg pubkey < "$fixture/server.key" > "$fixture/server.pub"
+          trap 'sudo ip netns del "$ns"; rm -f "$fixture"/{client.key,server.pub}; rmdir "$fixture"' EXIT
+          echo 'Preparing ephemeral client and kernel interface'
           wg genkey > "$fixture/client.key"
           peer=$(wg pubkey < "$fixture/client.key")
           sudo ip -n "$ns" link set lo up
           sudo ip -n "$ns" link add wg0 type wireguard
-          sudo ip netns exec "$ns" wg set wg0 listen-port 51820 private-key "$fixture/server.key" peer "$peer" allowed-ips 10.90.0.2/32
+          echo 'Configuring isolated WireGuard peer'
+          sudo ip netns exec "$ns" bash -euo pipefail -c 'wg genkey | wg set wg0 listen-port 51820 private-key /dev/stdin peer "$1" allowed-ips 10.90.0.2/32' _ "$peer"
+          sudo ip netns exec "$ns" wg show wg0 public-key > "$fixture/server.pub"
+          test -s "$fixture/server.pub"
           sudo ip -n "$ns" addr add 10.90.0.1/32 dev wg0
           sudo ip -n "$ns" link set wg0 up
           sudo ip -n "$ns" route add 10.90.0.2/32 dev wg0

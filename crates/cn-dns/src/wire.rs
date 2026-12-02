@@ -30,6 +30,16 @@ pub fn handle<'a>(
     pool: &mut FakeIpAllocator,
     synthesize: bool,
 ) -> Result<Action<'a>, QueryError> {
+    handle_policy(wire, classifier, pool, true, |_| synthesize)
+}
+
+pub(crate) fn handle_policy<'a>(
+    wire: &'a [u8],
+    classifier: &DnsClassifier,
+    pool: &mut FakeIpAllocator,
+    ipv6: bool,
+    synthesize: impl FnOnce(&str) -> bool,
+) -> Result<Action<'a>, QueryError> {
     if !(12..=65507).contains(&wire.len()) {
         return Err(QueryError::InvalidMessage);
     }
@@ -58,7 +68,21 @@ pub fn handle<'a>(
         .classify(&name)
         .map_err(|_| QueryError::InvalidName)?;
     let forward = Action::Forward(route, wire);
-    if !synthesize
+    if !ipv6 && question.query_type() == RecordType::AAAA && question.query_class() == DNSClass::IN
+    {
+        let mut response = Message::new();
+        response
+            .set_id(request.id())
+            .set_message_type(MessageType::Response)
+            .set_recursion_desired(request.recursion_desired())
+            .set_recursion_available(true)
+            .add_query(question.clone());
+        return response
+            .to_vec()
+            .map(Action::Reply)
+            .map_err(|_| QueryError::Encoding);
+    }
+    if !synthesize(&name)
         || route != DnsRoute::Upstream
         || question.query_class() != DNSClass::IN
         || wire[10..12] != [0, 0]

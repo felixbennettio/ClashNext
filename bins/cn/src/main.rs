@@ -14,6 +14,11 @@ struct Cli {
 enum Command {
     /// Explain the first rule matching a destination, without issuing DNS queries.
     Why(Why),
+    /// Serve profile-defined UDP DNS on loopback until interrupted.
+    Dns {
+        #[arg(long)]
+        profile: PathBuf,
+    },
 }
 #[derive(Clone, Copy, ValueEnum)]
 enum Format {
@@ -69,10 +74,9 @@ fn explain(args: &Why, text: &str) -> Result<Value, String> {
         Decision::NoMatch => json!({"status":"no_match"}),
     })
 }
-fn run() -> Result<Value, String> {
-    let Command::Why(args) = Cli::parse().command;
+fn read_profile(path: &std::path::Path) -> Result<String, String> {
     const MAX: u64 = 8 * 1024 * 1024;
-    let file = File::open(&args.profile).map_err(|_| "cannot open profile")?;
+    let file = File::open(path).map_err(|_| "cannot open profile")?;
     let mut bytes = Vec::new();
     file.take(MAX + 1)
         .read_to_end(&mut bytes)
@@ -80,10 +84,28 @@ fn run() -> Result<Value, String> {
     if bytes.len() as u64 > MAX {
         return Err("profile exceeds 8 MiB".into());
     }
-    explain(
-        &args,
-        std::str::from_utf8(&bytes).map_err(|_| "profile is not UTF-8")?,
-    )
+    String::from_utf8(bytes).map_err(|_| "profile is not UTF-8".into())
+}
+fn run() -> Result<Value, String> {
+    match Cli::parse().command {
+        Command::Why(args) => explain(&args, &read_profile(&args.profile)?),
+        Command::Dns { profile } => {
+            let ir = import_clash_yaml(&read_profile(&profile)?).map_err(|e| e.to_string())?;
+            let dns = cn_dns::configured::ConfiguredDns::from_config(&ir.dns)
+                .map_err(|e| e.to_string())?;
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?
+                .block_on(async {
+                    let socket = dns.bind().await?;
+                    println!("{}", json!({"listening":socket.local_addr()?.to_string()}));
+                    dns.serve(socket).await
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(Value::Null)
+        }
+    }
 }
 fn main() -> ExitCode {
     match run() {
@@ -106,7 +128,10 @@ mod tests {
         let Command::Why(mut args) =
             Cli::try_parse_from(["cn", "why", "test.example", "--profile", "input.yaml"])
                 .unwrap()
-                .command;
+                .command
+        else {
+            panic!("expected why")
+        };
         let input = "secret: test-fixture\nrules: ['IP-CIDR,10.0.0.0/8,DIRECT','MATCH,REJECT']";
         assert_eq!(
             explain(&args, input).unwrap(),

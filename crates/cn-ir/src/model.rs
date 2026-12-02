@@ -643,6 +643,10 @@ pub struct DnsConfig {
     #[serde(default = "default_magic_dns_suffix")]
     pub tailscale_magic_domain: String,
     #[serde(default)]
+    pub magic_nameserver: Option<String>,
+    #[serde(default)]
+    pub domestic_suffixes: Vec<String>,
+    #[serde(default)]
     pub hosts: BTreeMap<String, String>,
 }
 
@@ -659,6 +663,8 @@ impl Default for DnsConfig {
             direct_nameservers: default_direct_nameservers(),
             proxy_nameservers: default_proxy_nameservers(),
             tailscale_magic_domain: default_magic_dns_suffix(),
+            magic_nameserver: None,
+            domestic_suffixes: Vec::new(),
             hosts: BTreeMap::new(),
         }
     }

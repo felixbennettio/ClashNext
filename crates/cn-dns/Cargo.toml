@@ -7,6 +7,7 @@ license.workspace = true
 description = "Bounded Fake-IP mappings and split DNS classification"
 
 [dependencies]
+cn-ir.workspace = true
 ipnet.workspace = true
 hickory-proto.workspace = true
 tokio.workspace = true

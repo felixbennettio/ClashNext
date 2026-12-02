@@ -49,7 +49,7 @@ impl UdpResolvers {
     }
 }
 
-async fn exchange(endpoint: SocketAddr, wire: &[u8]) -> io::Result<Vec<u8>> {
+pub(crate) async fn exchange(endpoint: SocketAddr, wire: &[u8]) -> io::Result<Vec<u8>> {
     let request = Message::from_vec(wire).map_err(|_| io::ErrorKind::InvalidInput)?;
     let local = match endpoint {
         SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),

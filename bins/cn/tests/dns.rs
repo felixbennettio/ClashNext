@@ -1,0 +1,124 @@
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    net::{Ipv4Addr, SocketAddr, UdpSocket},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+
+const WAIT: Duration = Duration::from_secs(5);
+struct Server(Child);
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+struct Profile(PathBuf);
+impl Drop for Profile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+fn socket() -> UdpSocket {
+    let s = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    s.set_read_timeout(Some(WAIT)).unwrap();
+    s
+}
+fn profile(name: &str, text: &str) -> Profile {
+    let p = std::env::temp_dir().join(format!("clashnext-dns-{}-{name}.yaml", std::process::id()));
+    fs::write(&p, text).unwrap();
+    Profile(p)
+}
+fn query(name: &str, kind: u8) -> Vec<u8> {
+    let mut b = vec![0x42, 0x19, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    for l in name.split('.') {
+        b.push(l.len() as u8);
+        b.extend_from_slice(l.as_bytes());
+    }
+    b.extend([0, 0, kind, 0, 1]);
+    b
+}
+
+#[test]
+fn profile_controls_listener_synthesis_and_three_upstreams() {
+    let up = socket();
+    let domestic = socket();
+    let magic = socket();
+    let cfg=profile("routes", &format!("dns:\n  enable: true\n  listen: 127.0.0.1:0\n  ipv6: false\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.19.7.0/24\n  fake-ip-filter: ['+.bypass.test']\n  nameserver: ['udp://{}']\n  direct-nameserver: ['{}']\n  x-clashnext-domestic-suffixes: [lan]\n  x-clashnext-magic-domain: mesh.test\n  x-clashnext-magic-nameserver: '{}'\n",up.local_addr().unwrap(),domestic.local_addr().unwrap(),magic.local_addr().unwrap()));
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_cn"))
+            .args(["dns", "--profile"])
+            .arg(&cfg.0)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = server.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(BufReader::new(stdout).lines().next());
+    });
+    let ready = rx
+        .recv_timeout(WAIT)
+        .unwrap()
+        .expect("server exited before binding")
+        .unwrap();
+    let info: serde_json::Value = serde_json::from_str(&ready).unwrap();
+    let addr: SocketAddr = info["listening"].as_str().unwrap().parse().unwrap();
+    assert!(addr.ip().is_loopback());
+    let client = socket();
+    client.connect(addr).unwrap();
+    let mut buf = [0; 512];
+    client.send(&query("public.test", 1)).unwrap();
+    let n = client.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..2], &[0x42, 0x19]);
+    assert_eq!(&buf[6..8], &[0, 1]);
+    assert_eq!(&buf[n - 4..n], &[198, 19, 7, 1]);
+    client.send(&query("public.test", 28)).unwrap();
+    client.recv(&mut buf).unwrap();
+    assert_eq!(&buf[6..8], &[0, 0]);
+    for (name, resolver) in [
+        ("host.mesh.test", &magic),
+        ("printer.lan", &domestic),
+        ("a.bypass.test", &up),
+    ] {
+        let q = query(name, 1);
+        client.send(&q).unwrap();
+        let (n, from) = resolver
+            .recv_from(&mut buf)
+            .expect("query did not reach configured resolver");
+        assert_eq!(&buf[..n], q.as_slice());
+        let mut reply = q;
+        reply[2] = 0x81;
+        reply[3] = 0x83;
+        resolver.send_to(&reply, from).unwrap();
+        let n = client.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], reply.as_slice());
+    }
+}
+#[test]
+fn invalid_listeners_and_encrypted_transports_fail_before_readiness() {
+    for (listen, up, why) in [
+        ("0.0.0.0:1053", "127.0.0.1:53", "loopback"),
+        (
+            "127.0.0.1:1053",
+            "https://private.example/query",
+            "numeric UDP",
+        ),
+        ("127.0.0.1:1053", "127.0.0.1:1053", "points to listener"),
+    ] {
+        let cfg=profile("invalid", &format!("dns:\n  listen: '{listen}'\n  nameserver: ['{up}']\n  direct-nameserver: ['127.0.0.1:53']\n"));
+        let out = Command::new(env!("CARGO_BIN_EXE_cn"))
+            .args(["dns", "--profile"])
+            .arg(&cfg.0)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(why));
+    }
+}

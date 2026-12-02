@@ -312,6 +312,38 @@ pub(crate) fn import_mapping(map: Mapping) -> Result<IrProfile> {
     copy_option!("log-level", log_level);
     copy_option!("ipv6", ipv6);
     copy_option!("external-controller", external_controller);
+    if let Some(map) = root.optional::<Mapping>("dns")? {
+        let mut dns = Fields {
+            path: "dns".into(),
+            map,
+        };
+        macro_rules! setting {
+            ($key:literal, $field:ident) => {
+                if let Some(value) = dns.optional($key)? {
+                    p.dns.$field = value;
+                }
+            };
+        }
+        setting!("enable", enable);
+        setting!("listen", listen);
+        setting!("ipv6", ipv6);
+        setting!("fake-ip-range", fake_ip_range_v4);
+        setting!("fake-ip-range6", fake_ip_range_v6);
+        setting!("fake-ip-filter", fake_ip_filter);
+        setting!("nameserver", proxy_nameservers);
+        setting!("direct-nameserver", direct_nameservers);
+        setting!("x-clashnext-domestic-suffixes", domestic_suffixes);
+        setting!("x-clashnext-magic-domain", tailscale_magic_domain);
+        p.dns.magic_nameserver = dns.optional("x-clashnext-magic-nameserver")?;
+        if let Some(mode) = dns.optional::<String>("enhanced-mode")? {
+            p.dns.fake_ip_enabled = match mode.as_str() {
+                "fake-ip" => true,
+                "redir-host" => false,
+                _ => return Err(error("dns.enhanced-mode", "unsupported DNS mode")),
+            };
+        }
+        dns.finish()?;
+    }
     p.controller_secret = root.optional("secret")?;
     let builtin_count = p.nodes.len();
     let mut names: HashMap<_, _> = p

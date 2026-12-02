@@ -120,7 +120,12 @@ mod tests {
     use super::*;
     use crate::clash::import_clash_yaml;
     fn profile(route: &str, extra: &str) -> OutboundNode {
-        let fixture=format!("proxies:\n  - name: office\n    type: wireguard\n    server: 192.0.2.1\n    port: 51820\n    private-key: {}\n    public-key: {}\n    ip: 10.0.0.2/32\n    allowed-ips: [{route}]\n{extra}",STANDARD.encode([11;32]),STANDARD.encode([29;32]));
+        let routes: Vec<_> = route.split_terminator(',').collect();
+        let routes = serde_json::to_string(&routes).unwrap();
+        let fixture = format!(
+            "proxies:\n  - name: office\n    type: wireguard\n    server: 192.0.2.1\n    port: 51820\n    private-key: {}\n    public-key: {}\n    ip: 10.0.0.2/32\n    allowed-ips: {routes}\n{extra}",
+            STANDARD.encode([11; 32]), STANDARD.encode([29; 32])
+        );
         import_clash_yaml(&fixture).unwrap().nodes.pop().unwrap()
     }
     #[test]

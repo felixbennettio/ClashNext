@@ -29,6 +29,10 @@ Every platform couples a **100% Rust unified control-and-data plane (`cn-core` +
 
 **iOS:** [Hosted simulator run](https://github.com/felixbennettio/ClashNext/actions/runs/46677643632). The file picker was opened and dismissed. This screen demonstrates profile inspection, not a connected VPN.
 
+**macOS:** [Native app launch on a hosted Mac](https://github.com/felixbennettio/ClashNext/actions/runs/46778482216). Only the inspector window is shown.
+
+<img src="docs/screenshots/macos-inspector.png" width="480" alt="ClashNext macOS window with Open YAML and no profile selected" />
+
 ## Planned capabilities
 
 - **Hybrid Dual-Mode Data Plane**:

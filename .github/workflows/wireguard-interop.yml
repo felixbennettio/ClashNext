@@ -1,12 +1,15 @@
 name: WireGuard kernel interop
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
   push:
-    paths: ['crates/cn-mesh/**', 'crates/cn-ir/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/wireguard-interop.yml']
+    branches: [main, dev/apple-core]
 permissions:
   contents: read
 jobs:
   kernel-peer:
+    name: WireGuard kernel peer
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

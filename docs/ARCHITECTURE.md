@@ -1,4 +1,6 @@
-# ClashNext Technical Architecture Specification
+# ClashNext target architecture
+
+This document describes the intended system, not the current release. Memory budgets, latency and frame-rate figures are engineering targets, not measured results. For implemented components, test evidence and delivery order, see the [roadmap](ROADMAP.md).
 
 ## 1. Design Goals & Non-Goals
 

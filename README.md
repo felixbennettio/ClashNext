@@ -33,6 +33,10 @@ Every platform couples a **100% Rust unified control-and-data plane (`cn-core` +
 
 <img src="docs/screenshots/macos-inspector.png" width="480" alt="ClashNext macOS window with Open YAML and no profile selected" />
 
+**Android:** The [debug build on an API 35 emulator](https://github.com/felixbennettio/ClashNext/actions/runs/46781269543) imported a YAML file through the system document picker. The inspector shows the expected 1 node, 2 groups and 3 rules.
+
+<img src="docs/screenshots/android-inspector.png" width="250" alt="Android profile inspector showing 1 node, 2 groups and 3 rules after import" />
+
 ## Planned capabilities
 
 - **Hybrid Dual-Mode Data Plane**:

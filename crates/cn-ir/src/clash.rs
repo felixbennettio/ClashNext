@@ -172,6 +172,18 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
             flow: f.optional("flow")?,
             transport: transport(&mut f)?,
         },
+        "wireguard" => OutboundSettings::WireGuard {
+            private_key: f.text("private-key")?,
+            peer_public_key: f.text("public-key")?,
+            preshared_key: f.optional("pre-shared-key")?,
+            local_ipv4: f.text("ip")?,
+            local_ipv6: f.optional("ipv6")?,
+            allowed_ips: f.optional("allowed-ips")?.unwrap_or_default(),
+            mtu: f.optional("mtu")?.unwrap_or(1420),
+            keepalive_secs: f.optional("persistent-keepalive")?.unwrap_or(0),
+            reserved: f.optional("reserved")?,
+            amnezia: None,
+        },
         "trojan" => OutboundSettings::Trojan {
             password: f.text("password")?,
             transport: transport(&mut f)?,

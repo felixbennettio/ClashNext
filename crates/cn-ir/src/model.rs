@@ -340,6 +340,8 @@ pub enum OutboundSettings {
         preshared_key: Option<String>,
         local_ipv4: String,
         #[serde(default)]
+        allowed_ips: Vec<String>,
+        #[serde(default)]
         local_ipv6: Option<String>,
         #[serde(default = "default_wg_mtu")]
         mtu: u16,

@@ -5,5 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+cn-ir.workspace = true
 boringtun.workspace = true
 ipnet.workspace = true
+
+[dev-dependencies]
+base64.workspace = true

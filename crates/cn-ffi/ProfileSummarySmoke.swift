@@ -35,6 +35,30 @@ checkOffice(route)
 precondition(splitRoute(splitProfile.replacingOccurrences(of: "10.9.8.7/32", with: "0.0.0.0/0"), "office", &route) != 0)
 checkOffice(route)
 
+func openSession(_ profile: String, _ name: String) -> OpaquePointer? {
+    Array(profile.utf8).withUnsafeBufferPointer { bytes in
+        Array(name.utf8).withUnsafeBufferPointer { node in
+            cn_session_open(bytes.baseAddress, bytes.count, node.baseAddress, node.count)
+        }
+    }
+}
+let loopback = splitProfile.replacingOccurrences(of: "192.0.2.9", with: "127.0.0.1")
+precondition(openSession(loopback, "missing") == nil)
+for _ in 0..<2 {
+    var session = openSession(loopback, "office")
+    precondition(session != nil)
+    var buffer = [UInt8](repeating: 0xaa, count: 1380)
+    var length = 99
+    buffer.withUnsafeMutableBufferPointer { b in
+        precondition(cn_session_recv(session, b.baseAddress, b.count - 1, &length) == 1)
+        precondition(cn_session_recv(session, b.baseAddress, b.count, &length) == 3)
+        precondition(cn_session_send(session, b.baseAddress, b.count) == 1)
+    }
+    precondition(length == 99 && buffer.allSatisfy { $0 == 0xaa })
+    precondition(cn_session_stop(&session) == 0 && session == nil)
+    precondition(cn_session_stop(&session) == 0)
+}
+
 func summary(_ bytes: [UInt8], _ nodes: inout UInt32, _ groups: inout UInt32, _ rules: inout UInt32) -> UInt32 {
     bytes.withUnsafeBufferPointer { buffer in
         cn_profile_summary(buffer.baseAddress, buffer.count, &nodes, &groups, &rules)

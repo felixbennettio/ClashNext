@@ -9,3 +9,7 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 cn-ir.workspace = true
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+cn-mesh.workspace = true
+tokio.workspace = true

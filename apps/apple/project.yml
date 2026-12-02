@@ -16,8 +16,49 @@ settings:
     LIBRARY_SEARCH_PATHS: '$(inherited) "$(CN_RUST_LIB_DIR)"'
     OTHER_LDFLAGS: '$(inherited) -lcn_ffi'
 
+targetTemplates:
+  Tunnel:
+    type: app-extension
+    sources: [Tunnel/PacketTunnelProvider.swift]
+    settings:
+      base:
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        SWIFT_VERSION: '5.0'
+        PRODUCT_MODULE_NAME: CNPacketTunnel
+        INFOPLIST_FILE: Tunnel/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: Tunnel/ios.entitlements
+        'CODE_SIGN_ENTITLEMENTS[sdk=macosx*]': Tunnel/macosx.entitlements
+
+  Host:
+    info:
+      path: Generated/${target_name}-Info.plist
+      properties:
+        CNKeychainGroup: $(AppIdentifierPrefix)zone.routeforge.clashnext.tunnel
+    settings:
+      base:
+        CODE_SIGN_ENTITLEMENTS: Tunnel/ios.entitlements
+        'CODE_SIGN_ENTITLEMENTS[sdk=macosx*]': Tunnel/macosx.entitlements
+
 targets:
+  Tunnel-iOS:
+    templates: [Tunnel]
+    platform: iOS
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: zone.routeforge.clashnext.ios.tunnel
+  Tunnel-macOS:
+    templates: [Tunnel]
+    platform: macOS
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: zone.routeforge.clashnext.macos.tunnel
   ClashNext-iOS:
+    templates: [Host]
+    dependencies:
+      - target: Tunnel-iOS
+        embed: true
     type: application
     platform: iOS
     sources: [Sources]
@@ -29,6 +70,10 @@ targets:
         INFOPLIST_KEY_UILaunchScreen_Generation: "YES"
 
   ClashNext-macOS:
+    templates: [Host]
+    dependencies:
+      - target: Tunnel-macOS
+        embed: true
     type: application
     platform: macOS
     sources: [Sources]

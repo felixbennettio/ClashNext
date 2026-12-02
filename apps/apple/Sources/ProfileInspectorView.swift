@@ -4,6 +4,8 @@ import UniformTypeIdentifiers
 
 @MainActor
 struct ProfileInspectorView: View {
+    let tunnel: SplitTunnelController
+
     private enum InspectionState {
         case idle
         case checking
@@ -11,9 +13,14 @@ struct ProfileInspectorView: View {
     }
 
     @State private var showingImporter = false
+    @State private var showingTunnel = false
     @State private var state = InspectionState.idle
 
-    private static let yamlTypes = ["yaml", "yml"].compactMap { UTType(filenameExtension: $0) }
+    static let yamlTypes = ["yaml", "yml"].compactMap { UTType(filenameExtension: $0) }
+
+    init(tunnel: SplitTunnelController) {
+        self.tunnel = tunnel
+    }
 
     var body: some View {
         ScrollView {
@@ -38,6 +45,13 @@ struct ProfileInspectorView: View {
 
                 Divider()
                 inspectionResult
+
+                Button {
+                    showingTunnel = true
+                } label: {
+                    Label("WireGuard tunnel…", systemImage: "network")
+                }
+                .buttonStyle(.bordered)
             }
             .frame(maxWidth: 520, alignment: .leading)
             .padding(24)
@@ -45,6 +59,9 @@ struct ProfileInspectorView: View {
         }
         .fileImporter(isPresented: $showingImporter, allowedContentTypes: Self.yamlTypes) { result in
             importProfile(result)
+        }
+        .sheet(isPresented: $showingTunnel) {
+            SplitTunnelView(tunnel: tunnel)
         }
     }
 

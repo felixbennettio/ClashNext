@@ -35,7 +35,19 @@ jobs:
           esac
           xcodebuild -project apps/apple/ClashNext.xcodeproj -scheme "$scheme" -configuration Debug -destination "$destination" -derivedDataPath "$RUNNER_TEMP/derived" ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO CN_RUST_LIB_DIR="$PWD/target/$TARGET/debug" build
           app="$RUNNER_TEMP/derived/Build/Products/$products/$scheme.app"
-          test -d "$app"
+          if [[ "$scheme" == ClashNext-macOS ]]; then
+            info="$app/Contents/Info.plist"
+            ext="$app/Contents/PlugIns/Tunnel-macOS.appex/Contents/Info.plist"
+          else
+            info="$app/Info.plist"
+            ext="$app/PlugIns/Tunnel-iOS.appex/Info.plist"
+          fi
+          host_id=$(plutil -extract CFBundleIdentifier raw "$info")
+          test "$(plutil -extract CFBundleIdentifier raw "$ext")" = "$host_id.tunnel"
+          test "$(plutil -extract NSExtension.NSExtensionPointIdentifier raw "$ext")" = com.apple.networkextension.packet-tunnel
+          test "$(plutil -extract NSExtension.NSExtensionPrincipalClass raw "$ext")" = CNPacketTunnel.PacketTunnelProvider
+          group=$(plutil -extract CNKeychainGroup raw "$info")
+          test -n "$group" && test "$group" = "$(plutil -extract CNKeychainGroup raw "$ext")"
           printf 'APP=%s\n' "$app" >> "$GITHUB_ENV"
       - name: Launch macOS app
         if: matrix.target == 'aarch64-apple-darwin'

@@ -1,14 +1,21 @@
-name: cn-ir
-on: [push, pull_request, workflow_dispatch]
+name: Rust and Apple
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, dev/apple-core]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
   test:
+    name: Rust workspace
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: cargo +stable test --workspace
   apple-core:
+    name: Apple / ${{ matrix.target }}
     runs-on: macos-15
     strategy:
       matrix:

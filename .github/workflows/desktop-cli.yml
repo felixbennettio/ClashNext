@@ -1,12 +1,15 @@
 name: Desktop CLI
 on:
+  pull_request:
+    branches: [main]
   push:
-    paths: ['bins/cn/**', 'crates/cn-ir/**', 'crates/cn-dns/**', 'crates/cn-rules/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/desktop-cli.yml']
+    branches: [main, dev/apple-core]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   cli:
+    name: CLI / ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:

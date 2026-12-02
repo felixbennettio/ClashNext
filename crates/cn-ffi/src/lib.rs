@@ -48,6 +48,55 @@ pub unsafe extern "C" fn cn_profile_summary(
     }
 }
 
+#[repr(C)]
+pub struct CNSplitRoute {
+    endpoint: [u8; 4],
+    interface_addr: [u8; 4],
+    routed_host: [u8; 4],
+    port: u16,
+    mtu: u16,
+}
+
+/// # Safety
+/// Inputs must be readable for their lengths and `out` valid for a disjoint aligned write.
+#[no_mangle]
+pub unsafe extern "C" fn cn_split_route(
+    bytes: *const u8,
+    len: usize,
+    name: *const u8,
+    name_len: usize,
+    out: *mut CNSplitRoute,
+) -> u32 {
+    if bytes.is_null()
+        || !(1..=MAX_BYTES).contains(&len)
+        || name.is_null()
+        || !(1..=MAX_BYTES).contains(&name_len)
+        || out.is_null()
+    {
+        return 1;
+    }
+    let route = std::panic::catch_unwind(|| {
+        let yaml = std::str::from_utf8(unsafe { std::slice::from_raw_parts(bytes, len) }).ok()?;
+        let name =
+            std::str::from_utf8(unsafe { std::slice::from_raw_parts(name, name_len) }).ok()?;
+        let profile = import_clash_yaml(yaml).ok()?;
+        let cfg = cn_ir::wireguard::SplitPeerConfig::try_from(profile.find_node(name)?).ok()?;
+        Some(CNSplitRoute {
+            endpoint: cfg.endpoint.ip().octets(),
+            interface_addr: cfg.interface.octets(),
+            routed_host: cfg.route.addr().octets(),
+            port: cfg.endpoint.port(),
+            mtu: cfg.mtu,
+        })
+    });
+    if let Ok(Some(value)) = route {
+        unsafe { out.write(value) };
+        0
+    } else {
+        2
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

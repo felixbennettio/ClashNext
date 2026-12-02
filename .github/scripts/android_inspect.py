@@ -56,7 +56,7 @@ def main():
         path.write_text(FIXTURE, encoding='utf-8')
         adb('push', str(path), '/sdcard/Download/' + NAME)
     adb('shell', 'am', 'start', '-W', '-n', PACKAGE + '/.MainActivity')
-    tap(wait_node(lambda n: n.get('package') == PACKAGE and re.search(r'(open|select|choose|import).*(yaml|file|profile|document)', labels(n), re.I), 'profile picker button'))
+    tap(wait_node(lambda n: n.get('package') == PACKAGE and 'Open YAML…' in (n.get('text'), n.get('content-desc')), 'Open YAML button'))
     wait_node(lambda n: 'documentsui' in n.get('package', ''), 'system document picker')
     if not any(NAME in labels(n) for n in tree().iter('node')):
         tap(wait_node(lambda n: 'show roots' in labels(n).lower() or 'navigation drawer' in labels(n).lower(), 'storage locations'))

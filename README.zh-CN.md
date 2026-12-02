@@ -27,6 +27,10 @@
 
 **iOS：**[构建机上的模拟器实测](https://github.com/felixbennettio/ClashNext/actions/runs/46677643632)已打开并取消文件选择器。此界面用于检查配置，不代表 VPN 已连接。
 
+**macOS：**[原生应用在 Mac 构建机上启动](https://github.com/felixbennettio/ClashNext/actions/runs/46778482216)。下图仅截取配置检查器窗口。
+
+<img src="docs/screenshots/macos-inspector.png" width="480" alt="macOS 上的 ClashNext 窗口，显示打开 YAML 按钮，尚未选择配置" />
+
 ## 规划中的功能
 
 - **双模混合数据面架构**：

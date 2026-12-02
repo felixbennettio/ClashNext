@@ -3,7 +3,7 @@ use crate::{
     DnsClassifier, DnsRoute, FakeIpAllocator,
 };
 use hickory_proto::{
-    op::{Message, MessageType},
+    op::{Header, Message, MessageType, Query},
     serialize::binary::{BinDecodable, BinDecoder},
 };
 use std::{
@@ -11,7 +11,11 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
-use tokio::{net::UdpSocket, time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpStream, UdpSocket},
+    time::timeout,
+};
 
 #[derive(Clone, Copy)]
 pub struct UdpResolvers {
@@ -65,18 +69,52 @@ pub(crate) async fn exchange(endpoint: SocketAddr, wire: &[u8]) -> io::Result<Ve
         if n < 12 || data[..2] != wire[..2] || data[2] & 0x80 == 0 || data[4..6] != [0, 1] {
             continue;
         }
-        let mut decoder = BinDecoder::new(data);
-        if let Ok(reply) = Message::read(&mut decoder) {
-            if decoder.index() == n
-                && reply.message_type() == MessageType::Response
-                && reply.op_code() == request.op_code()
-                && reply.queries() == request.queries()
-            {
-                buf.truncate(n);
-                return Ok(buf);
+        // A genuinely truncated datagram need not have a decodable answer section.
+        if data[2] & 2 != 0 {
+            let mut decoder = BinDecoder::new(data);
+            if let Ok(header) = Header::read(&mut decoder) {
+                if header.op_code() == request.op_code()
+                    && Query::read(&mut decoder).ok().as_ref() == request.queries().first()
+                {
+                    return exchange_tcp(endpoint, wire, &request).await;
+                }
             }
+        } else if matches_reply(data, &request) {
+            buf.truncate(n);
+            return Ok(buf);
         }
     }
+}
+
+fn matches_reply(bytes: &[u8], request: &Message) -> bool {
+    let mut decoder = BinDecoder::new(bytes);
+    Message::read(&mut decoder).is_ok_and(|r| {
+        decoder.index() == bytes.len()
+            && !r.truncated()
+            && r.id() == request.id()
+            && r.message_type() == MessageType::Response
+            && r.op_code() == request.op_code()
+            && r.queries() == request.queries()
+    })
+}
+
+async fn exchange_tcp(
+    endpoint: SocketAddr,
+    query: &[u8],
+    request: &Message,
+) -> io::Result<Vec<u8>> {
+    let mut stream = TcpStream::connect(endpoint).await?;
+    stream.write_u16(query.len() as u16).await?;
+    stream.write_all(query).await?;
+    let mut reply = vec![0; usize::from(stream.read_u16().await?)];
+    stream.read_exact(&mut reply).await?;
+    if !matches_reply(&reply, request) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid TCP DNS response",
+        ));
+    }
+    Ok(reply)
 }
 
 #[cfg(test)]

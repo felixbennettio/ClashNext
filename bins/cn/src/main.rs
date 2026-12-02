@@ -14,7 +14,7 @@ struct Cli {
 enum Command {
     /// Explain the first rule matching a destination, without issuing DNS queries.
     Why(Why),
-    /// Serve profile-defined UDP DNS on loopback until interrupted.
+    /// Serve profile-defined DNS over UDP and TCP on loopback until interrupted.
     Dns {
         #[arg(long)]
         profile: PathBuf,
@@ -98,9 +98,9 @@ fn run() -> Result<Value, String> {
                 .build()
                 .map_err(|e| e.to_string())?
                 .block_on(async {
-                    let socket = dns.bind().await?;
-                    println!("{}", json!({"listening":socket.local_addr()?.to_string()}));
-                    dns.serve(socket).await
+                    let (udp, tcp) = dns.bind_pair().await?;
+                    println!("{}", json!({"listening":udp.local_addr()?.to_string()}));
+                    dns.serve(udp, tcp).await
                 })
                 .map_err(|e| e.to_string())?;
             Ok(Value::Null)

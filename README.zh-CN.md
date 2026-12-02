@@ -31,6 +31,10 @@
 
 <img src="docs/screenshots/macos-inspector.png" width="480" alt="macOS 上的 ClashNext 窗口，显示打开 YAML 按钮，尚未选择配置" />
 
+**Android：**[调试版在 API 35 模拟器上](https://github.com/felixbennettio/ClashNext/actions/runs/46781269543)通过系统文件选择器导入 YAML，配置检查器显示 1 个节点、2 个分组和 3 条规则，与测试配置一致。
+
+<img src="docs/screenshots/android-inspector.png" width="250" alt="Android 配置检查器导入成功，显示 1 个节点、2 个分组和 3 条规则" />
+
 ## 规划中的功能
 
 - **双模混合数据面架构**：

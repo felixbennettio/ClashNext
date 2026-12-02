@@ -1,3 +1,6 @@
+#[cfg(target_vendor = "apple")]
+mod session;
+
 use cn_ir::clash::import_clash_yaml;
 
 const MAX_BYTES: usize = 8 * 1024 * 1024;

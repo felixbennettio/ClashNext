@@ -84,6 +84,12 @@ impl Session {
         permit.send(packet.to_vec());
         Ok(())
     }
+    pub fn try_recv(&mut self) -> io::Result<Vec<u8>> {
+        self.output.try_recv().map_err(|e| match e {
+            mpsc::error::TryRecvError::Empty => io::ErrorKind::WouldBlock.into(),
+            mpsc::error::TryRecvError::Disconnected => io::ErrorKind::BrokenPipe.into(),
+        })
+    }
     pub async fn recv(&mut self) -> Option<Vec<u8>> {
         self.output.recv().await
     }

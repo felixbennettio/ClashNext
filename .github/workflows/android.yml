@@ -1,0 +1,62 @@
+name: Android debug inspector
+on:
+  workflow_dispatch:
+  push:
+    paths: ['apps/android/**', 'crates/cn-ffi/**', 'crates/cn-ir/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/android.yml', '.github/scripts/android_inspect.py']
+permissions:
+  contents: read
+jobs:
+  debug:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - uses: android-actions/setup-android@v3
+      - name: Build native libraries for phone and emulator
+        run: |
+          sdkmanager 'ndk;27.2.12479018' 'cmake;3.22.1' 'platforms;android-35' 'build-tools;35.0.0'
+          tools="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$tools/aarch64-linux-android29-clang"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$tools/x86_64-linux-android29-clang"
+          rustup target add aarch64-linux-android x86_64-linux-android
+          for target in aarch64-linux-android x86_64-linux-android; do
+            cargo build --release --target "$target" -p cn-ffi
+          done
+      - name: Build and verify debug APK
+        run: |
+          gradle -p apps/android :app:assembleDebug
+          apk=apps/android/app/build/outputs/apk/debug/app-debug.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$apk" | grep -F 'CN=Android Debug'
+          permissions=$("$ANDROID_HOME/build-tools/35.0.0/aapt2" dump permissions "$apk")
+          if grep -Fq 'android.permission.INTERNET' <<< "$permissions"; then
+            echo 'Offline inspector unexpectedly requests internet access' >&2
+            exit 1
+          fi
+          entries=$(unzip -Z1 "$apk")
+          for abi in arm64-v8a x86_64; do
+            grep -Eq "^lib/$abi/[^/]+\\.so$" <<< "$entries"
+          done
+      - name: Allow the runner to use KVM
+        run: |
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          disable-animations: true
+          script: python3 -I .github/scripts/android_inspect.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-inspector
+          path: android-inspector.png
+          if-no-files-found: error
+          retention-days: 7

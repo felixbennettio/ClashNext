@@ -47,7 +47,16 @@ jobs:
           "$installed/Contents/MacOS/ClashNext-macOS" & pid=$!
           sleep 3
           kill -0 "$pid"
+          window=$(swift .github/scripts/app-window.swift "$pid")
+          screencapture -x -o -l "$window" "$RUNNER_TEMP/macos-inspector.png"
           kill "$pid"
+      - uses: actions/upload-artifact@v4
+        if: matrix.target == 'aarch64-apple-darwin'
+        with:
+          name: macos-inspector
+          path: ${{ runner.temp }}/macos-inspector.png
+          if-no-files-found: error
+          retention-days: 7
       - name: Launch iOS app in simulator
         if: matrix.target == 'aarch64-apple-ios-sim'
         run: |

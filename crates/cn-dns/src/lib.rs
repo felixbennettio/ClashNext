@@ -1,9 +1,10 @@
 //! In-memory Fake-IP mappings and hostname-based split DNS classification.
 //!
-//! Callers supply CIDRs, capacity, and routing suffixes. DNS packet handling,
-//! resolver I/O, TTLs, and Fake-IP bypass policy belong to the calling layer.
+//! Callers supply CIDRs, capacity, routing suffixes, and the upstream transport.
 
 #![forbid(unsafe_code)]
+
+pub mod wire;
 
 use ipnet::{Ipv4Net, Ipv6Net};
 use std::borrow::Cow;

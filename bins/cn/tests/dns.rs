@@ -46,6 +46,7 @@ fn query(name: &str, kind: u8) -> Vec<u8> {
 #[test]
 fn profile_controls_listener_synthesis_and_three_upstreams() {
     let up = socket();
+    let upstream_tcp = std::net::TcpListener::bind(up.local_addr().unwrap()).unwrap();
     let domestic = socket();
     let magic = socket();
     let cfg=profile("routes", &format!("dns:\n  enable: true\n  listen: 127.0.0.1:0\n  ipv6: false\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.19.7.0/24\n  fake-ip-filter: ['+.bypass.test']\n  nameserver: ['udp://{}']\n  direct-nameserver: ['{}']\n  x-clashnext-domestic-suffixes: [lan]\n  x-clashnext-magic-domain: mesh.test\n  x-clashnext-magic-nameserver: '{}'\n",up.local_addr().unwrap(),domestic.local_addr().unwrap(),magic.local_addr().unwrap()));
@@ -99,6 +100,74 @@ fn profile_controls_listener_synthesis_and_three_upstreams() {
         let n = client.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], reply.as_slice());
     }
+
+    // A private DNS response does not have to fit the classic 512-byte UDP limit.
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    let q = query("large.bypass.test", 16);
+    let mut full = q.clone();
+    full[2] = 0x81;
+    full[3] = 0x80;
+    full[7] = 1;
+    full.extend([0xc0, 0x0c, 0, 16, 0, 1, 0, 0, 0, 0, 2, 0]);
+    for _ in 0..2 {
+        full.push(255);
+        full.extend([b'x'; 255]);
+    }
+    let upstream = thread::scope(|scope| {
+        let backend = scope.spawn(|| {
+            upstream_tcp.set_nonblocking(true).unwrap();
+            for _ in 0..2 {
+                let (n, from) = up.recv_from(&mut buf).unwrap();
+                assert_eq!(&buf[..n], q.as_slice());
+                let mut cut = q.clone();
+                cut[2] = 0x83;
+                cut[7] = 1;
+                up.send_to(&cut, from).unwrap();
+                let until = std::time::Instant::now() + WAIT;
+                let mut stream = loop {
+                    match upstream_tcp.accept() {
+                        Ok((s, _)) => break s,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && std::time::Instant::now() < until =>
+                        {
+                            thread::sleep(Duration::from_millis(5))
+                        }
+                        Err(e) => panic!("upstream TCP accept: {e}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(WAIT)).unwrap();
+                let mut prefix = [0; 2];
+                stream.read_exact(&mut prefix).unwrap();
+                let mut input = vec![0; u16::from_be_bytes(prefix) as usize];
+                stream.read_exact(&mut input).unwrap();
+                assert_eq!(input, q);
+                stream
+                    .write_all(&(full.len() as u16).to_be_bytes())
+                    .unwrap();
+                stream.write_all(&full).unwrap();
+            }
+        });
+        client.send(&q).unwrap();
+        let mut small = [0; 513];
+        let n = client.recv(&mut small).unwrap();
+        assert!(n <= 512 && n >= 12);
+        assert_eq!(&small[..2], &q[..2]);
+        assert_ne!(small[2] & 2, 0);
+        let mut tcp = TcpStream::connect_timeout(&addr, WAIT).unwrap();
+        tcp.set_read_timeout(Some(WAIT)).unwrap();
+        tcp.write_all(&(q.len() as u16).to_be_bytes()).unwrap();
+        tcp.write_all(&q).unwrap();
+        let mut prefix = [0; 2];
+        tcp.read_exact(&mut prefix).unwrap();
+        let mut answer = vec![0; u16::from_be_bytes(prefix) as usize];
+        tcp.read_exact(&mut answer).unwrap();
+        backend.join().unwrap();
+        answer
+    });
+    assert_eq!(upstream, full);
 }
 #[test]
 fn invalid_listeners_and_encrypted_transports_fail_before_readiness() {

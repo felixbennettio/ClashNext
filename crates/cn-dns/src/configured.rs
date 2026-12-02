@@ -5,12 +5,18 @@ use crate::{
     DnsClassifier, DnsRoute, FakeIpAllocator,
 };
 use cn_ir::model::DnsConfig;
+use hickory_proto::op::{Message, MessageType};
 use std::{
     io,
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
-use tokio::{net::UdpSocket, time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket},
+    task::JoinSet,
+    time::timeout,
+};
 
 fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
@@ -129,13 +135,16 @@ impl ConfiguredDns {
         })
     }
     pub async fn resolve(&mut self, q: &[u8]) -> io::Result<Vec<u8>> {
+        self.prepare(q)?.finish(q).await
+    }
+    fn prepare(&mut self, q: &[u8]) -> io::Result<Prepared> {
         let action = wire::handle_policy(q, &self.classifier, &mut self.pool, self.ipv6, |name| {
             self.fake && !self.filters.iter().any(|f| f.matches(name))
         })
         .map_err(|_| invalid("invalid DNS request"))?;
         match action {
-            Action::Reply(r) => Ok(r),
-            Action::Forward(route, bytes) => {
+            Action::Reply(r) => Ok(Prepared::Reply(r)),
+            Action::Forward(route, _) => {
                 let endpoint = match route {
                     DnsRoute::Upstream => self.upstream,
                     DnsRoute::Domestic => self.domestic,
@@ -143,9 +152,7 @@ impl ConfiguredDns {
                         .magic
                         .ok_or_else(|| invalid("no MagicDNS resolver configured"))?,
                 };
-                timeout(Duration::from_secs(2), exchange(endpoint, bytes))
-                    .await
-                    .map_err(|_| io::ErrorKind::TimedOut)?
+                Ok(Prepared::Forward(endpoint))
             }
         }
     }
@@ -156,19 +163,94 @@ impl ConfiguredDns {
         }
         Ok(s)
     }
-    pub async fn serve(mut self, socket: UdpSocket) -> io::Result<()> {
-        if !socket.local_addr()?.ip().is_loopback() {
-            return Err(invalid("DNS listener must be loopback"));
+    pub async fn bind_pair(&self) -> io::Result<(UdpSocket, TcpListener)> {
+        let udp = self.bind().await?;
+        let tcp = TcpListener::bind(udp.local_addr()?).await?;
+        Ok((udp, tcp))
+    }
+
+    pub async fn serve(self, udp: UdpSocket, tcp: TcpListener) -> io::Result<()> {
+        use std::sync::{Arc, Mutex};
+        if !udp.local_addr()?.ip().is_loopback() || udp.local_addr()? != tcp.local_addr()? {
+            return Err(invalid("expected matching loopback DNS listeners"));
         }
+        let state = Arc::new(Mutex::new(self));
+        let udp = Arc::new(udp);
+        let mut jobs = JoinSet::new();
         let mut buf = vec![0; 65535];
         loop {
-            let (n, addr) = socket.recv_from(&mut buf).await?;
-            if !addr.ip().is_loopback() {
-                continue;
-            }
-            if let Ok(reply) = self.resolve(&buf[..n]).await {
-                socket.send_to(&reply, addr).await?;
+            tokio::select! {
+                Some(_) = jobs.join_next(), if !jobs.is_empty() => {},
+                packet = udp.recv_from(&mut buf), if jobs.len()<64 => {
+                    let (n,client)=packet?;
+                    if !client.ip().is_loopback(){continue;}
+                    let query=&buf[..n];
+                    let prep=state.lock().unwrap().prepare(query);
+                    if let Ok(prep)=prep {
+                        let socket=udp.clone(); let query=query.to_vec();
+                        jobs.spawn(async move {
+                            let reply=prep.finish(&query).await?;
+                            socket.send_to(&udp_reply(&query,reply)?,client).await?;
+                            Ok::<_,io::Error>(())
+                        });
+                    }
+                },
+                connection = tcp.accept(), if jobs.len()<64 => {
+                    let (mut stream,client)=connection?;
+                    if !client.ip().is_loopback(){continue;}
+                    let state=state.clone();
+                    jobs.spawn(async move {
+                        timeout(Duration::from_secs(5), async {
+                            let n=stream.read_u16().await? as usize;
+                            if !(12..=65507).contains(&n){return Err(invalid("invalid DNS frame length"));}
+                            let mut query=vec![0;n]; stream.read_exact(&mut query).await?;
+                            let prep=state.lock().unwrap().prepare(&query)?;
+                            let reply=prep.finish(&query).await?;
+                            write_frame(&mut stream,&reply).await
+                        }).await.map_err(|_|io::ErrorKind::TimedOut)?
+                    });
+                },
             }
         }
     }
+}
+
+enum Prepared {
+    Reply(Vec<u8>),
+    Forward(SocketAddr),
+}
+impl Prepared {
+    async fn finish(self, query: &[u8]) -> io::Result<Vec<u8>> {
+        match self {
+            Self::Reply(r) => Ok(r),
+            Self::Forward(endpoint) => timeout(Duration::from_secs(2), exchange(endpoint, query))
+                .await
+                .map_err(|_| io::ErrorKind::TimedOut)?,
+        }
+    }
+}
+async fn write_frame(stream: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
+    stream
+        .write_u16(u16::try_from(bytes.len()).map_err(|_| invalid("oversized DNS response"))?)
+        .await?;
+    stream.write_all(bytes).await
+}
+fn udp_reply(query: &[u8], reply: Vec<u8>) -> io::Result<Vec<u8>> {
+    let request = Message::from_vec(query).map_err(|_| invalid("invalid DNS question"))?;
+    let limit = request
+        .extensions()
+        .as_ref()
+        .map_or(512, |e| usize::from(e.max_payload()).clamp(512, 65507));
+    if reply.len() <= limit {
+        return Ok(reply);
+    }
+    let mut tc = Message::new();
+    tc.set_id(request.id())
+        .set_message_type(MessageType::Response)
+        .set_truncated(true)
+        .set_recursion_desired(request.recursion_desired())
+        .set_recursion_available(true)
+        .add_query(request.queries()[0].clone());
+    tc.to_vec()
+        .map_err(|_| invalid("cannot encode truncated answer"))
 }

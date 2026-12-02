@@ -1,0 +1,25 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(cn_profile_jni LANGUAGES C)
+
+if(ANDROID_ABI STREQUAL "x86_64")
+    set(CN_RUST_TARGET x86_64-linux-android)
+elseif(ANDROID_ABI STREQUAL "arm64-v8a")
+    set(CN_RUST_TARGET aarch64-linux-android)
+else()
+    message(FATAL_ERROR "Unsupported Android ABI ${ANDROID_ABI}")
+endif()
+
+get_filename_component(CN_REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../../../../.." ABSOLUTE)
+set(CN_FFI_ARCHIVE "${CN_REPO_ROOT}/target/${CN_RUST_TARGET}/release/libcn_ffi.a")
+if(NOT EXISTS "${CN_FFI_ARCHIVE}")
+    message(FATAL_ERROR "Missing Rust static library for ${ANDROID_ABI} at ${CN_FFI_ARCHIVE}")
+endif()
+
+add_library(cn_ffi STATIC IMPORTED)
+set_target_properties(cn_ffi PROPERTIES IMPORTED_LOCATION "${CN_FFI_ARCHIVE}")
+
+add_library(cn_profile_jni SHARED profile_jni.c)
+set_target_properties(cn_profile_jni PROPERTIES C_VISIBILITY_PRESET hidden)
+target_include_directories(cn_profile_jni PRIVATE "${CN_REPO_ROOT}/crates/cn-ffi/include")
+target_link_libraries(cn_profile_jni PRIVATE cn_ffi dl log m)
+target_link_options(cn_profile_jni PRIVATE "-Wl,--exclude-libs,libcn_ffi.a")

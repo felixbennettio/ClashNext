@@ -29,6 +29,30 @@ enum ProfileInspector {
         }.value
     }
 
+    static func validatedTunnelProfile(at url: URL, nodeName: String) async throws -> Data {
+        try await Task.detached(priority: .userInitiated) {
+            let data: Data
+            do {
+                data = try readProfile(at: url)
+            } catch let error as ProfileInspectionError {
+                throw error
+            } catch {
+                throw ProfileInspectionError.unreadable
+            }
+
+            let name = Array(nodeName.utf8)
+            var route = CNSplitRoute()
+            let status = data.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
+                let bytes = buffer.bindMemory(to: UInt8.self)
+                return name.withUnsafeBufferPointer { node in
+                    cn_split_route(bytes.baseAddress, bytes.count, node.baseAddress, node.count, &route)
+                }
+            }
+            guard status == 0 else { throw ProfileInspectionError.rejected }
+            return data
+        }.value
+    }
+
     private static func readProfile(at url: URL) throws -> Data {
         guard url.isFileURL else { throw ProfileInspectionError.unreadable }
 

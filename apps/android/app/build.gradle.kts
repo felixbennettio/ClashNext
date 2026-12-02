@@ -17,6 +17,7 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
+        testInstrumentationRunner = "zone.routeforge.clashnext.android.FixtureInstrumentation"
 
         ndk {
             abiFilters += listOf("x86_64", "arm64-v8a")

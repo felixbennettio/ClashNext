@@ -3,8 +3,9 @@
 
 use crate::{
     protocols::{
-        parse_node_endpoint, BoxStream, HttpConnectUpstream, ShadowsocksUpstream, TrojanUpstream,
-        UpstreamEndpoint, VlessUpstream,
+        bind_udp_matching, encode_socks5_target, parse_node_endpoint, parse_socks5_target_slice,
+        BoxStream, HttpConnectUpstream, ShadowsocksUpstream, TrojanUpstream, UpstreamEndpoint,
+        VlessUpstream,
     },
     telemetry::{FailureKind, Telemetry},
     Reply,
@@ -17,13 +18,17 @@ use rustls::RootCertStore;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt, io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpStream, UdpSocket},
+};
 
 const VERSION: u8 = 5;
 const CONNECT: u8 = 1;
+const UDP_ASSOCIATE: u8 = 3;
 const NO_AUTH: u8 = 0;
 const USER_PASS_AUTH: u8 = 2;
 const AUTH_VERSION: u8 = 1;
@@ -80,6 +85,7 @@ pub struct Socks5Credentials {
 pub struct Socks5Upstream {
     endpoint: UpstreamEndpoint,
     auth: Option<Socks5Credentials>,
+    udp_enabled: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +110,10 @@ impl Socks5Upstream {
 
     pub(crate) fn upstream_endpoint(&self) -> &UpstreamEndpoint {
         &self.endpoint
+    }
+
+    pub(crate) fn supports_udp(&self) -> bool {
+        self.udp_enabled && self.endpoint.direct_socket_addr().is_some()
     }
 
     fn from_node(node: &OutboundNode) -> Result<Self, ConfigError> {
@@ -153,46 +163,17 @@ impl Socks5Upstream {
                 ))
             }
         };
-        Ok(Self { endpoint, auth })
+        Ok(Self {
+            endpoint,
+            auth,
+            udp_enabled: node.udp,
+        })
     }
 
-    pub(crate) async fn connect_over_stream(
+    async fn negotiate_auth<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
         &self,
-        mut stream: BoxStream,
-        target: TargetAddr<'_>,
-    ) -> Result<BoxStream, DialFailure> {
-        if target.port == 0 {
-            return Err(DialFailure::general());
-        }
-        let mut request = Vec::with_capacity(262);
-        request.extend_from_slice(&[VERSION, CONNECT, 0]);
-        match target.host {
-            TargetHost::Ip(IpAddr::V4(ip)) => {
-                request.push(IPV4);
-                request.extend_from_slice(&ip.octets());
-            }
-            TargetHost::Ip(IpAddr::V6(ip)) => {
-                request.push(IPV6);
-                request.extend_from_slice(&ip.octets());
-            }
-            TargetHost::Domain(name) => {
-                let len = u8::try_from(name.len()).map_err(|_| DialFailure {
-                    reply: Reply::AddressTypeNotSupported,
-                    kind: FailureKind::ProtocolError,
-                })?;
-                if len == 0 || !name.bytes().all(|b| b.is_ascii_graphic()) {
-                    return Err(DialFailure {
-                        reply: Reply::AddressTypeNotSupported,
-                        kind: FailureKind::ProtocolError,
-                    });
-                }
-                request.push(DOMAIN);
-                request.push(len);
-                request.extend_from_slice(name.as_bytes());
-            }
-        }
-        request.extend_from_slice(&target.port.to_be_bytes());
-
+        stream: &mut S,
+    ) -> Result<(), DialFailure> {
         let greeting: &[u8] = if self.auth.is_some() {
             &[VERSION, 2, NO_AUTH, USER_PASS_AUTH]
         } else {
@@ -215,7 +196,7 @@ impl Socks5Upstream {
             });
         }
         match (choice[1], &self.auth) {
-            (NO_AUTH, _) => {}
+            (NO_AUTH, _) => Ok(()),
             (USER_PASS_AUTH, Some(creds)) => {
                 let mut auth_frame =
                     Vec::with_capacity(3 + creds.username.len() + creds.password.len());
@@ -239,26 +220,135 @@ impl Socks5Upstream {
                         kind: FailureKind::AuthenticationFailed,
                     });
                 }
+                Ok(())
             }
-            _ => {
-                return Err(DialFailure {
-                    reply: Reply::NotAllowed,
-                    kind: FailureKind::AuthenticationFailed,
-                })
-            }
+            _ => Err(DialFailure {
+                reply: Reply::NotAllowed,
+                kind: FailureKind::AuthenticationFailed,
+            }),
         }
+    }
 
+    pub(crate) async fn connect_over_stream(
+        &self,
+        mut stream: BoxStream,
+        target: TargetAddr<'_>,
+    ) -> Result<BoxStream, DialFailure> {
+        let addr_wire = encode_socks5_target(target)?;
+        let mut request = Vec::with_capacity(3 + addr_wire.len());
+        request.extend_from_slice(&[VERSION, CONNECT, 0]);
+        request.extend_from_slice(&addr_wire);
+
+        self.negotiate_auth(&mut *stream).await?;
         stream
             .write_all(&request)
             .await
             .map_err(|_| DialFailure::general())?;
         stream.flush().await.map_err(|_| DialFailure::general())?;
-        read_connect_reply(&mut stream).await?;
+        let _ = read_socks5_reply_addr(&mut *stream).await?;
         Ok(stream)
+    }
+
+    pub(crate) async fn exchange_udp(
+        &self,
+        target: TargetAddr<'_>,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, DialFailure> {
+        let Some(server_addr) = self.endpoint.direct_socket_addr() else {
+            return Err(DialFailure {
+                reply: Reply::CommandNotSupported,
+                kind: FailureKind::ProtocolError,
+            });
+        };
+        if !self.udp_enabled || payload.len() > 65_000 {
+            return Err(DialFailure {
+                reply: Reply::CommandNotSupported,
+                kind: FailureKind::ProtocolError,
+            });
+        }
+        let target_wire = encode_socks5_target(target)?;
+
+        let mut ctrl_tcp = TcpStream::connect(server_addr).await.map_err(|err| {
+            let reply = crate::map_connect_error(err);
+            DialFailure {
+                reply,
+                kind: FailureKind::from_reply(reply, false),
+            }
+        })?;
+        self.negotiate_auth(&mut ctrl_tcp).await?;
+
+        let mut assoc_req = Vec::with_capacity(22);
+        assoc_req.extend_from_slice(&[VERSION, UDP_ASSOCIATE, 0]);
+        match server_addr.ip() {
+            IpAddr::V4(_) => {
+                assoc_req.push(IPV4);
+                assoc_req.extend_from_slice(&[0u8; 6]);
+            }
+            IpAddr::V6(_) => {
+                assoc_req.push(IPV6);
+                assoc_req.extend_from_slice(&[0u8; 18]);
+            }
+        }
+        ctrl_tcp
+            .write_all(&assoc_req)
+            .await
+            .map_err(|_| DialFailure::general())?;
+        ctrl_tcp.flush().await.map_err(|_| DialFailure::general())?;
+        let Some(bnd) = read_socks5_reply_addr(&mut ctrl_tcp).await? else {
+            return Err(DialFailure {
+                reply: Reply::GeneralFailure,
+                kind: FailureKind::ProtocolError,
+            });
+        };
+        if bnd.port() == 0 {
+            return Err(DialFailure {
+                reply: Reply::GeneralFailure,
+                kind: FailureKind::ProtocolError,
+            });
+        }
+        let relay_ip = if bnd.ip().is_unspecified() {
+            server_addr.ip()
+        } else {
+            bnd.ip()
+        };
+        let relay_addr = SocketAddr::new(relay_ip, bnd.port());
+
+        let sock = UdpSocket::bind(bind_udp_matching(relay_addr))
+            .await
+            .map_err(|_| DialFailure::general())?;
+        sock.connect(relay_addr)
+            .await
+            .map_err(|_| DialFailure::general())?;
+
+        let mut frame = Vec::with_capacity(3 + target_wire.len() + payload.len());
+        frame.extend_from_slice(&[0, 0, 0]); // RSV=0, FRAG=0
+        frame.extend_from_slice(&target_wire);
+        frame.extend_from_slice(payload);
+        sock.send(&frame).await.map_err(|_| DialFailure::general())?;
+
+        let mut recv_buf = vec![0u8; 65_535];
+        let mut ctrl_eof = [0u8; 1];
+        let n = tokio::select! {
+            res = sock.recv(&mut recv_buf) => res.map_err(|_| DialFailure::general())?,
+            _ = ctrl_tcp.read(&mut ctrl_eof) => return Err(DialFailure::general()),
+        };
+        if n < 10 || recv_buf[0] != 0 || recv_buf[1] != 0 || recv_buf[2] != 0 {
+            return Err(DialFailure {
+                reply: Reply::GeneralFailure,
+                kind: FailureKind::ProtocolError,
+            });
+        }
+        let (_, _, consumed) = parse_socks5_target_slice(&recv_buf[3..n]).map_err(|_| DialFailure {
+            reply: Reply::GeneralFailure,
+            kind: FailureKind::ProtocolError,
+        })?;
+        Ok(recv_buf[3 + consumed..n].to_vec())
     }
 }
 
-async fn read_connect_reply(stream: &mut BoxStream) -> Result<(), DialFailure> {
+async fn read_socks5_reply_addr<S: AsyncRead + Unpin + ?Sized>(
+    stream: &mut S,
+) -> Result<Option<SocketAddr>, DialFailure> {
     let mut header = [0u8; 4];
     stream
         .read_exact(&mut header)
@@ -271,9 +361,28 @@ async fn read_connect_reply(stream: &mut BoxStream) -> Result<(), DialFailure> {
             kind: FailureKind::ProtocolError,
         });
     }
-    let tail_len = match atyp {
-        IPV4 => 4 + 2,
-        IPV6 => 16 + 2,
+    let bound = match atyp {
+        IPV4 => {
+            let mut b = [0u8; 6];
+            stream
+                .read_exact(&mut b)
+                .await
+                .map_err(|_| DialFailure::general())?;
+            let ip = Ipv4Addr::new(b[0], b[1], b[2], b[3]);
+            let port = u16::from_be_bytes([b[4], b[5]]);
+            Some(SocketAddr::new(IpAddr::V4(ip), port))
+        }
+        IPV6 => {
+            let mut b = [0u8; 18];
+            stream
+                .read_exact(&mut b)
+                .await
+                .map_err(|_| DialFailure::general())?;
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&b[..16]);
+            let port = u16::from_be_bytes([b[16], b[17]]);
+            Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), port))
+        }
         DOMAIN => {
             let name_len = usize::from(
                 stream
@@ -281,7 +390,12 @@ async fn read_connect_reply(stream: &mut BoxStream) -> Result<(), DialFailure> {
                     .await
                     .map_err(|_| DialFailure::general())?,
             );
-            name_len + 2
+            let mut discard = [0u8; 257];
+            stream
+                .read_exact(&mut discard[..name_len + 2])
+                .await
+                .map_err(|_| DialFailure::general())?;
+            None
         }
         _ => {
             return Err(DialFailure {
@@ -290,14 +404,9 @@ async fn read_connect_reply(stream: &mut BoxStream) -> Result<(), DialFailure> {
             })
         }
     };
-    let mut discard = [0u8; 257];
-    stream
-        .read_exact(&mut discard[..tail_len])
-        .await
-        .map_err(|_| DialFailure::general())?;
 
     let reply = match reply_code {
-        0 => return Ok(()),
+        0 => return Ok(bound),
         2 => Reply::NotAllowed,
         3 | 4 => Reply::HostUnreachable,
         5 => Reply::ConnectionRefused,
@@ -337,6 +446,16 @@ impl RouteAction {
     pub(crate) fn direct_socket_addr(&self) -> Option<SocketAddr> {
         self.upstream_endpoint()
             .and_then(UpstreamEndpoint::direct_socket_addr)
+    }
+
+    pub(crate) fn supports_udp(&self) -> bool {
+        match self {
+            Self::Direct | Self::Reject => true,
+            Self::Socks5(u) => u.supports_udp(),
+            Self::Shadowsocks(u) => u.supports_udp(),
+            Self::Trojan(u) => u.supports_udp(),
+            Self::Http(_) | Self::Vless(_) => false,
+        }
     }
 }
 

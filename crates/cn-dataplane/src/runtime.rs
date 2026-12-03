@@ -6,7 +6,7 @@ use crate::{
         ConfigError, DialFailure, OutboundTable, RouteAction, SelectionError, TargetAddr,
         TargetHost, MAX_CHAIN_HOPS,
     },
-    protocols::{BoxStream, UpstreamEndpoint},
+    protocols::{bind_udp_matching, BoxStream, UpstreamEndpoint},
     telemetry::{FailureKind, NodeLease, SessionGuard, Telemetry, TelemetrySnapshot},
     Host, Reply, Request,
 };
@@ -26,7 +26,10 @@ use std::{
     time::{Duration, Instant},
 };
 use thiserror::Error;
-use tokio::net::TcpStream;
+use tokio::{
+    net::{TcpStream, UdpSocket},
+    time::timeout,
+};
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -356,79 +359,9 @@ impl ProxyRuntime {
             };
 
             let started = Instant::now();
-            let (transport, local_addr, mut leases) = match endpoint {
-                UpstreamEndpoint::Direct(addr) => match TcpStream::connect(*addr).await {
-                    Ok(tcp) => {
-                        let local = tcp.local_addr().ok();
-                        (Box::new(tcp) as BoxStream, local, Vec::new())
-                    }
-                    Err(err) => {
-                        let reply = map_connect_error(err);
-                        let kind = FailureKind::from_reply(reply, false);
-                        self.telemetry.record_node_failure(node_name, kind);
-                        return Err(DialFailure { reply, kind });
-                    }
-                },
-                UpstreamEndpoint::Detour { via, host, port } => {
-                    let detour_candidates = {
-                        let selections = self.selections.read();
-                        policy
-                            .outbounds
-                            .resolve_candidates(via, &selections, &self.telemetry)
-                    };
-                    if detour_candidates.is_empty() {
-                        let kind = FailureKind::PermissionDenied;
-                        self.telemetry.record_node_failure(node_name, kind);
-                        return Err(DialFailure {
-                            reply: Reply::NotAllowed,
-                            kind,
-                        });
-                    }
-                    let hop_target = TargetAddr {
-                        host: host.as_target_host(),
-                        port: *port,
-                    };
-                    let mut last_err = DialFailure {
-                        reply: Reply::NotAllowed,
-                        kind: FailureKind::PermissionDenied,
-                    };
-                    let mut connected = None;
-                    for (detour_name, detour_action) in detour_candidates {
-                        if matches!(detour_action, RouteAction::Direct | RouteAction::Reject) {
-                            last_err = DialFailure {
-                                reply: Reply::NotAllowed,
-                                kind: FailureKind::PermissionDenied,
-                            };
-                            continue;
-                        }
-                        match self
-                            .dial_route_action(
-                                policy,
-                                detour_name,
-                                detour_action,
-                                hop_target,
-                                hop_num + 1,
-                            )
-                            .await
-                        {
-                            Ok(res) => {
-                                connected = Some(res);
-                                break;
-                            }
-                            Err(df) => {
-                                last_err = df;
-                            }
-                        }
-                    }
-                    match connected {
-                        Some(res) => res,
-                        None => {
-                            self.telemetry.record_node_failure(node_name, last_err.kind);
-                            return Err(last_err);
-                        }
-                    }
-                }
-            };
+            let (transport, local_addr, mut leases) = self
+                .open_endpoint_transport(policy, node_name, endpoint, hop_num)
+                .await?;
 
             let handshake_res = match action {
                 RouteAction::Direct | RouteAction::Reject => unreachable!(),
@@ -453,5 +386,306 @@ impl ProxyRuntime {
                 }
             }
         })
+    }
+
+    async fn open_endpoint_transport(
+        &self,
+        policy: &CompiledPolicy,
+        node_name: &str,
+        endpoint: &UpstreamEndpoint,
+        hop_num: usize,
+    ) -> Result<(BoxStream, Option<SocketAddr>, Vec<NodeLease>), DialFailure> {
+        match endpoint {
+            UpstreamEndpoint::Direct(addr) => match TcpStream::connect(*addr).await {
+                Ok(tcp) => {
+                    let local = tcp.local_addr().ok();
+                    Ok((Box::new(tcp) as BoxStream, local, Vec::new()))
+                }
+                Err(err) => {
+                    let reply = map_connect_error(err);
+                    let kind = FailureKind::from_reply(reply, false);
+                    self.telemetry.record_node_failure(node_name, kind);
+                    Err(DialFailure { reply, kind })
+                }
+            },
+            UpstreamEndpoint::Detour { via, host, port } => {
+                let detour_candidates = {
+                    let selections = self.selections.read();
+                    policy
+                        .outbounds
+                        .resolve_candidates(via, &selections, &self.telemetry)
+                };
+                if detour_candidates.is_empty() {
+                    let kind = FailureKind::PermissionDenied;
+                    self.telemetry.record_node_failure(node_name, kind);
+                    return Err(DialFailure {
+                        reply: Reply::NotAllowed,
+                        kind,
+                    });
+                }
+                let hop_target = TargetAddr {
+                    host: host.as_target_host(),
+                    port: *port,
+                };
+                let mut last_err = DialFailure {
+                    reply: Reply::NotAllowed,
+                    kind: FailureKind::PermissionDenied,
+                };
+                for (detour_name, detour_action) in detour_candidates {
+                    if matches!(detour_action, RouteAction::Direct | RouteAction::Reject) {
+                        last_err = DialFailure {
+                            reply: Reply::NotAllowed,
+                            kind: FailureKind::PermissionDenied,
+                        };
+                        continue;
+                    }
+                    match self
+                        .dial_route_action(
+                            policy,
+                            detour_name,
+                            detour_action,
+                            hop_target,
+                            hop_num + 1,
+                        )
+                        .await
+                    {
+                        Ok(res) => return Ok(res),
+                        Err(df) => last_err = df,
+                    }
+                }
+                self.telemetry.record_node_failure(node_name, last_err.kind);
+                Err(last_err)
+            }
+        }
+    }
+
+    pub(crate) async fn exchange_udp_datagram(
+        &self,
+        request: Request,
+        src_port: u16,
+        payload: &[u8],
+        deadline: Duration,
+    ) -> Result<Vec<u8>, Reply> {
+        let policy = self.policy.load_full();
+        let dns = self.dns.read().clone();
+
+        let effective_host = match request.host {
+            Host::Ip(ip) => match dns.as_ref().and_then(|d| d.lookup_fake_ip_domain(ip)) {
+                Some(recovered) => Host::Domain(recovered),
+                None => Host::Ip(ip),
+            },
+            Host::Domain(name) => Host::Domain(name),
+        };
+
+        let (domain, mut destination) = match &effective_host {
+            Host::Ip(ip) => (None, Some(*ip)),
+            Host::Domain(name) => {
+                let ip = name
+                    .strip_suffix('.')
+                    .unwrap_or(name)
+                    .eq_ignore_ascii_case("localhost")
+                    .then_some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+                (Some(name.as_str()), ip)
+            }
+        };
+
+        let mut decision = policy.rules.evaluate(&Query {
+            domain,
+            destination,
+            dst_port: Some(request.port),
+            src_port: Some(src_port),
+            network: Some("udp"),
+            ..Query::default()
+        });
+
+        if matches!(decision, Decision::NeedsAddress { .. }) {
+            let (Some(domain_name), Some(dns_handle)) = (domain, dns.as_ref()) else {
+                self.telemetry.record_rejected();
+                return Err(Reply::NotAllowed);
+            };
+            match dns_handle.resolve_ip_for_routing(domain_name).await {
+                Ok(Some(resolved_ip)) => {
+                    destination = Some(resolved_ip);
+                    decision = policy.rules.evaluate(&Query {
+                        domain,
+                        destination,
+                        dst_port: Some(request.port),
+                        src_port: Some(src_port),
+                        network: Some("udp"),
+                        ..Query::default()
+                    });
+                }
+                Ok(None) | Err(_) => {
+                    self.telemetry.record_rejected();
+                    return Err(Reply::HostUnreachable);
+                }
+            }
+        }
+
+        let Decision::Matched { target, .. } = decision else {
+            self.telemetry.record_rejected();
+            return Err(Reply::NotAllowed);
+        };
+
+        let candidates = {
+            let selections = self.selections.read();
+            policy
+                .outbounds
+                .resolve_candidates(target, &selections, &self.telemetry)
+        };
+        if candidates.is_empty() {
+            self.telemetry.record_rejected();
+            return Err(Reply::NotAllowed);
+        }
+
+        let target_addr = match &effective_host {
+            Host::Ip(ip) => TargetAddr {
+                host: TargetHost::Ip(*ip),
+                port: request.port,
+            },
+            Host::Domain(name) => TargetAddr {
+                host: TargetHost::Domain(name.as_str()),
+                port: request.port,
+            },
+        };
+
+        let mut last_failure = Reply::NotAllowed;
+        for (node_name, action) in candidates {
+            if !action.supports_udp() {
+                last_failure = Reply::CommandNotSupported;
+                continue;
+            }
+            match action {
+                RouteAction::Reject => {
+                    self.telemetry.record_rejected();
+                    return Err(Reply::NotAllowed);
+                }
+                RouteAction::Direct => {
+                    let resolved_ip = match (destination, domain, dns.as_ref()) {
+                        (Some(ip), _, _) => ip,
+                        (None, Some(name), Some(dns_handle)) => {
+                            match dns_handle.resolve_ip_for_routing(name).await {
+                                Ok(Some(ip)) => ip,
+                                Ok(None) | Err(_) => {
+                                    self.telemetry.record_rejected();
+                                    return Err(Reply::HostUnreachable);
+                                }
+                            }
+                        }
+                        (None, _, _) => {
+                            self.telemetry.record_rejected();
+                            return Err(Reply::HostUnreachable);
+                        }
+                    };
+                    if !resolved_ip.is_loopback() {
+                        self.telemetry.record_rejected();
+                        return Err(Reply::NotAllowed);
+                    }
+                    let remote = SocketAddr::new(resolved_ip, request.port);
+                    let direct_res = timeout(deadline, async {
+                        let sock = UdpSocket::bind(bind_udp_matching(remote)).await?;
+                        sock.connect(remote).await?;
+                        sock.send(payload).await?;
+                        let mut buf = vec![0u8; 65_535];
+                        let n = sock.recv(&mut buf).await?;
+                        buf.truncate(n);
+                        Ok::<Vec<u8>, io::Error>(buf)
+                    })
+                    .await;
+                    match direct_res {
+                        Ok(Ok(reply_bytes)) => {
+                            self.telemetry
+                                .add_traffic(payload.len() as u64, reply_bytes.len() as u64);
+                            return Ok(reply_bytes);
+                        }
+                        Ok(Err(err)) => {
+                            last_failure = map_connect_error(err);
+                            continue;
+                        }
+                        Err(_) => {
+                            last_failure = Reply::GeneralFailure;
+                            continue;
+                        }
+                    }
+                }
+                RouteAction::Socks5(u) => {
+                    let started = Instant::now();
+                    match timeout(deadline, u.exchange_udp(target_addr, payload)).await {
+                        Ok(Ok(reply_bytes)) => {
+                            let _lease = self
+                                .telemetry
+                                .record_node_success(node_name, started.elapsed());
+                            self.telemetry
+                                .add_traffic(payload.len() as u64, reply_bytes.len() as u64);
+                            return Ok(reply_bytes);
+                        }
+                        Ok(Err(DialFailure { reply, kind })) => {
+                            self.telemetry.record_node_failure(node_name, kind);
+                            last_failure = reply;
+                        }
+                        Err(_) => {
+                            self.telemetry
+                                .record_node_failure(node_name, FailureKind::TimedOut);
+                            last_failure = Reply::GeneralFailure;
+                        }
+                    }
+                }
+                RouteAction::Shadowsocks(u) => {
+                    let started = Instant::now();
+                    match timeout(deadline, u.exchange_udp(target_addr, payload)).await {
+                        Ok(Ok(reply_bytes)) => {
+                            let _lease = self
+                                .telemetry
+                                .record_node_success(node_name, started.elapsed());
+                            self.telemetry
+                                .add_traffic(payload.len() as u64, reply_bytes.len() as u64);
+                            return Ok(reply_bytes);
+                        }
+                        Ok(Err(DialFailure { reply, kind })) => {
+                            self.telemetry.record_node_failure(node_name, kind);
+                            last_failure = reply;
+                        }
+                        Err(_) => {
+                            self.telemetry
+                                .record_node_failure(node_name, FailureKind::TimedOut);
+                            last_failure = Reply::GeneralFailure;
+                        }
+                    }
+                }
+                RouteAction::Trojan(u) => {
+                    let started = Instant::now();
+                    let fut = async {
+                        let (transport, _, _leases) = self
+                            .open_endpoint_transport(&policy, node_name, u.upstream_endpoint(), 1)
+                            .await?;
+                        u.exchange_udp_over_stream(transport, target_addr, payload)
+                            .await
+                    };
+                    match timeout(deadline, fut).await {
+                        Ok(Ok(reply_bytes)) => {
+                            let _lease = self
+                                .telemetry
+                                .record_node_success(node_name, started.elapsed());
+                            self.telemetry
+                                .add_traffic(payload.len() as u64, reply_bytes.len() as u64);
+                            return Ok(reply_bytes);
+                        }
+                        Ok(Err(DialFailure { reply, kind })) => {
+                            self.telemetry.record_node_failure(node_name, kind);
+                            last_failure = reply;
+                        }
+                        Err(_) => {
+                            self.telemetry
+                                .record_node_failure(node_name, FailureKind::TimedOut);
+                            last_failure = Reply::GeneralFailure;
+                        }
+                    }
+                }
+                RouteAction::Http(_) | RouteAction::Vless(_) => {
+                    last_failure = Reply::CommandNotSupported;
+                }
+            }
+        }
+        Err(last_failure)
     }
 }

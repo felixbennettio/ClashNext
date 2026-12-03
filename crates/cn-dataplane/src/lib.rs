@@ -15,6 +15,7 @@ pub mod protocols;
 pub mod runtime;
 pub mod telemetry;
 pub mod udp;
+pub mod ws;
 
 use cn_rules::RuleTable;
 use outbound::OutboundTable;
@@ -31,7 +32,7 @@ use std::{
 use telemetry::SessionGuard;
 use tokio::{
     io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpStream, UdpSocket},
     task::JoinSet,
     time::timeout,
 };
@@ -157,6 +158,7 @@ impl MixedServer {
 
 const VERSION: u8 = 5;
 const CONNECT: u8 = 1;
+const UDP_ASSOCIATE: u8 = 3;
 const NO_AUTH: u8 = 0;
 const NO_ACCEPTABLE_METHOD: u8 = 0xff;
 const IPV4: u8 = 1;
@@ -194,6 +196,16 @@ pub(crate) struct Request {
     pub(crate) port: u16,
 }
 
+enum SessionMode {
+    Stream {
+        initial_client_bytes: Vec<u8>,
+        upstream: BoxStream,
+    },
+    UdpAssociate {
+        udp_relay: UdpSocket,
+    },
+}
+
 async fn serve_client(
     mut client: TcpStream,
     src_port: u16,
@@ -202,14 +214,127 @@ async fn serve_client(
 ) {
     let mut guard = runtime.telemetry().enter_session();
     let opening = handshake_mixed(&mut client, src_port, &runtime, &mut guard);
-    if let Ok(Ok(Some((initial_client_bytes, mut upstream)))) =
-        timeout(limits.handshake_timeout, opening).await
-    {
-        let prefixed = PrefixedStream::new(initial_client_bytes, client);
-        let mut counted_client = runtime.telemetry().wrap_client_stream(prefixed);
-        // EOF shuts down the opposite write half while the reverse copy continues.
-        let _ = copy_bidirectional(&mut counted_client, &mut upstream).await;
-        let _ = counted_client.shutdown().await;
+    match timeout(limits.handshake_timeout, opening).await {
+        Ok(Ok(Some(SessionMode::Stream {
+            initial_client_bytes,
+            mut upstream,
+        }))) => {
+            let prefixed = PrefixedStream::new(initial_client_bytes, client);
+            let mut counted_client = runtime.telemetry().wrap_client_stream(prefixed);
+            // EOF shuts down the opposite write half while the reverse copy continues.
+            let _ = copy_bidirectional(&mut counted_client, &mut upstream).await;
+            let _ = counted_client.shutdown().await;
+        }
+        Ok(Ok(Some(SessionMode::UdpAssociate { udp_relay }))) => {
+            serve_udp_association(&mut client, udp_relay, &runtime, limits.handshake_timeout)
+                .await;
+        }
+        _ => {}
+    }
+}
+
+async fn serve_udp_association(
+    client: &mut TcpStream,
+    udp_relay: UdpSocket,
+    runtime: &ProxyRuntime,
+    packet_timeout: Duration,
+) {
+    let mut ctrl_buf = [0u8; 1];
+    let mut pkt = vec![0u8; 65_535];
+    loop {
+        tokio::select! {
+            ctrl = client.read(&mut ctrl_buf) => {
+                match ctrl {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            recv_res = udp_relay.recv_from(&mut pkt) => {
+                let Ok((n, peer)) = recv_res else {
+                    break;
+                };
+                if !peer.ip().is_loopback() {
+                    continue;
+                }
+                let Some((req, hdr_len)) = decode_socks5_udp_datagram(&pkt[..n]) else {
+                    continue;
+                };
+                let header_wire = pkt[..hdr_len].to_vec();
+                let payload = &pkt[hdr_len..n];
+                if let Ok(reply_payload) = runtime
+                    .exchange_udp_datagram(req, peer.port(), payload, packet_timeout)
+                    .await
+                {
+                    let mut frame = Vec::with_capacity(header_wire.len() + reply_payload.len());
+                    frame.extend_from_slice(&header_wire);
+                    frame.extend_from_slice(&reply_payload);
+                    let _ = udp_relay.send_to(&frame, peer).await;
+                }
+            }
+        }
+    }
+}
+
+fn decode_socks5_udp_datagram(pkt: &[u8]) -> Option<(Request, usize)> {
+    if pkt.len() < 10 || pkt[0] != 0 || pkt[1] != 0 || pkt[2] != 0 {
+        return None;
+    }
+    match pkt[3] {
+        IPV4 => {
+            let ip = Ipv4Addr::new(pkt[4], pkt[5], pkt[6], pkt[7]);
+            let port = u16::from_be_bytes([pkt[8], pkt[9]]);
+            if port == 0 {
+                return None;
+            }
+            Some((
+                Request {
+                    host: Host::Ip(IpAddr::V4(ip)),
+                    port,
+                },
+                10,
+            ))
+        }
+        IPV6 => {
+            if pkt.len() < 22 {
+                return None;
+            }
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&pkt[4..20]);
+            let port = u16::from_be_bytes([pkt[20], pkt[21]]);
+            if port == 0 {
+                return None;
+            }
+            Some((
+                Request {
+                    host: Host::Ip(IpAddr::V6(Ipv6Addr::from(octets))),
+                    port,
+                },
+                22,
+            ))
+        }
+        DOMAIN => {
+            let len = usize::from(*pkt.get(4)?);
+            let hdr_len = 5 + len + 2;
+            if len == 0 || pkt.len() < hdr_len {
+                return None;
+            }
+            let name = std::str::from_utf8(&pkt[5..5 + len]).ok()?;
+            if !name.bytes().all(|b| b.is_ascii_graphic()) {
+                return None;
+            }
+            let port = u16::from_be_bytes([pkt[5 + len], pkt[6 + len]]);
+            if port == 0 {
+                return None;
+            }
+            Some((
+                Request {
+                    host: Host::Domain(name.to_owned()),
+                    port,
+                },
+                hdr_len,
+            ))
+        }
+        _ => None,
     }
 }
 
@@ -218,7 +343,7 @@ async fn handshake_mixed(
     src_port: u16,
     runtime: &ProxyRuntime,
     guard: &mut SessionGuard,
-) -> io::Result<Option<(Vec<u8>, BoxStream)>> {
+) -> io::Result<Option<SessionMode>> {
     let mut first = [0u8; 1];
     if client.read(&mut first).await? == 0 {
         return Ok(None);
@@ -230,12 +355,17 @@ async fn handshake_mixed(
     }
 }
 
+enum Socks5Command {
+    Connect(Request),
+    UdpAssociate,
+}
+
 async fn handshake_socks5(
     client: &mut TcpStream,
     src_port: u16,
     runtime: &ProxyRuntime,
     guard: &mut SessionGuard,
-) -> io::Result<Option<(Vec<u8>, BoxStream)>> {
+) -> io::Result<Option<SessionMode>> {
     let nmethods = usize::from(client.read_u8().await?);
     let mut methods = [0; 255];
     let methods = &mut methods[..nmethods];
@@ -246,14 +376,35 @@ async fn handshake_socks5(
     }
     client.write_all(&[VERSION, NO_AUTH]).await?;
 
-    let upstream = match read_request(client).await? {
-        Ok(request) => runtime.connect_request(request, src_port, guard).await,
-        Err(reply) => Err(reply),
-    };
-    match upstream {
-        Ok((upstream, local)) => {
-            send_reply(client, Reply::Succeeded, local).await?;
-            Ok(Some((Vec::new(), upstream)))
+    match read_request(client).await? {
+        Ok(Socks5Command::Connect(request)) => {
+            match runtime.connect_request(request, src_port, guard).await {
+                Ok((upstream, local)) => {
+                    send_reply(client, Reply::Succeeded, local).await?;
+                    Ok(Some(SessionMode::Stream {
+                        initial_client_bytes: Vec::new(),
+                        upstream,
+                    }))
+                }
+                Err(reply) => {
+                    send_reply(client, reply, None).await?;
+                    Ok(None)
+                }
+            }
+        }
+        Ok(Socks5Command::UdpAssociate) => {
+            let bind_ip = client.local_addr()?.ip();
+            match UdpSocket::bind((bind_ip, 0)).await {
+                Ok(udp_relay) => {
+                    let bound = udp_relay.local_addr()?;
+                    send_reply(client, Reply::Succeeded, Some(bound)).await?;
+                    Ok(Some(SessionMode::UdpAssociate { udp_relay }))
+                }
+                Err(_) => {
+                    send_reply(client, Reply::GeneralFailure, None).await?;
+                    Ok(None)
+                }
+            }
         }
         Err(reply) => {
             send_reply(client, reply, None).await?;
@@ -279,7 +430,7 @@ async fn handshake_http(
     src_port: u16,
     runtime: &ProxyRuntime,
     guard: &mut SessionGuard,
-) -> io::Result<Option<(Vec<u8>, BoxStream)>> {
+) -> io::Result<Option<SessionMode>> {
     let mut buf = Vec::with_capacity(512);
     buf.push(first_byte);
     let mut chunk = [0u8; 512];
@@ -311,7 +462,10 @@ async fn handshake_http(
                         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                         .await?;
                     client.flush().await?;
-                    Ok(Some((leftover, upstream)))
+                    Ok(Some(SessionMode::Stream {
+                        initial_client_bytes: leftover,
+                        upstream,
+                    }))
                 }
                 Err(reply) => {
                     let _ = send_http_error(client, http_status_for_reply(reply)).await;
@@ -323,7 +477,10 @@ async fn handshake_http(
             request,
             rewritten_payload,
         } => match runtime.connect_request(request, src_port, guard).await {
-            Ok((upstream, _)) => Ok(Some((rewritten_payload, upstream))),
+            Ok((upstream, _)) => Ok(Some(SessionMode::Stream {
+                initial_client_bytes: rewritten_payload,
+                upstream,
+            })),
             Err(reply) => {
                 let _ = send_http_error(client, http_status_for_reply(reply)).await;
                 Ok(None)
@@ -480,7 +637,7 @@ fn parse_authority(raw: &str, default_port: Option<u16>) -> Option<(Host, u16)> 
     }
 }
 
-async fn read_request(client: &mut TcpStream) -> io::Result<Result<Request, Reply>> {
+async fn read_request(client: &mut TcpStream) -> io::Result<Result<Socks5Command, Reply>> {
     let mut header = [0; 4];
     client.read_exact(&mut header).await?;
     let [version, command, reserved, address_type] = header;
@@ -513,16 +670,19 @@ async fn read_request(client: &mut TcpStream) -> io::Result<Result<Request, Repl
     if reserved != 0 {
         return Ok(Err(Reply::GeneralFailure));
     }
-    if command != CONNECT {
-        return Ok(Err(Reply::CommandNotSupported));
-    }
     let Some(host) = host else {
         return Ok(Err(Reply::AddressTypeNotSupported));
     };
-    if port == 0 {
-        return Ok(Err(Reply::GeneralFailure));
+    match command {
+        CONNECT => {
+            if port == 0 {
+                return Ok(Err(Reply::GeneralFailure));
+            }
+            Ok(Ok(Socks5Command::Connect(Request { host, port })))
+        }
+        UDP_ASSOCIATE => Ok(Ok(Socks5Command::UdpAssociate)),
+        _ => Ok(Err(Reply::CommandNotSupported)),
     }
-    Ok(Ok(Request { host, port }))
 }
 
 async fn send_reply(
@@ -555,8 +715,12 @@ async fn send_reply(
 mod tests {
     use super::*;
     use crate::{
-        protocols::{accept_shadowsocks_echo_once, accept_vless_echo_once, ShadowsocksCipher},
+        protocols::{
+            accept_shadowsocks_echo_once, accept_shadowsocks_udp_echo_once, accept_vless_echo_once,
+            ShadowsocksCipher,
+        },
         telemetry::FailureKind,
+        ws::accept_ws_server_once,
     };
     use cn_dns::test_pki::issue_localhost_chain;
     use cn_ir::{
@@ -1551,5 +1715,332 @@ rules: ['MATCH,h9']
                 "expected '{expected_reason}' in '{err}'"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn websocket_and_httpupgrade_transports_forward_vless_and_trojan_over_tls() {
+        timeout(TEST_TIMEOUT, async {
+            let chain = issue_localhost_chain("ws-edge.tls.test", [41u8; 32], [42u8; 32]);
+            let acceptor = TlsAcceptor::from(chain.server_config());
+            let vless_uuid = uuid::Uuid::parse_str("22222222-3333-4444-8555-666666666666").unwrap();
+            let vless_uuid_bytes = vless_uuid.into_bytes();
+
+            // 1. VLESS over WSS (`network: ws` + custom Host header)
+            let vless_wss_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let vless_wss_port = vless_wss_listener.local_addr().unwrap().port();
+            let acc1 = acceptor.clone();
+            let vless_wss_task = tokio::spawn(async move {
+                let (tcp, _) = vless_wss_listener.accept().await.unwrap();
+                let tls = acc1.accept(tcp).await.unwrap();
+                let (path, host, ws_stream) = accept_ws_server_once(tls).await.unwrap();
+                assert_eq!(path, "/vless-tunnel");
+                assert_eq!(host, "cdn.ws-edge.test");
+                accept_vless_echo_once(ws_stream, vless_uuid_bytes, &[], b"VLESS-WSS:")
+                    .await
+                    .unwrap()
+            });
+
+            // 2. Trojan over WSS (`network: ws` + TLS)
+            let trojan_wss_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let trojan_wss_port = trojan_wss_listener.local_addr().unwrap().port();
+            let acc2 = acceptor.clone();
+            let trojan_wss_task = tokio::spawn(async move {
+                let (tcp, _) = trojan_wss_listener.accept().await.unwrap();
+                let tls = acc2.accept(tcp).await.unwrap();
+                let (path, _host, mut ws_stream) = accept_ws_server_once(tls).await.unwrap();
+                assert_eq!(path, "/trojan-ws");
+                let mut cred = [0u8; 58];
+                ws_stream.read_exact(&mut cred).await.unwrap();
+                let expected_hex = hex::encode(Sha224::digest(b"trojan-ws-pass"));
+                assert_eq!(&cred[..56], expected_hex.as_bytes());
+                let mut cmd_atyp_len = [0u8; 3];
+                ws_stream.read_exact(&mut cmd_atyp_len).await.unwrap();
+                assert_eq!(&cmd_atyp_len[..2], &[1, 3]);
+                let mut target_host = vec![0u8; usize::from(cmd_atyp_len[2])];
+                ws_stream.read_exact(&mut target_host).await.unwrap();
+                let _ = ws_stream.read_u16().await.unwrap();
+                let mut crlf = [0u8; 2];
+                ws_stream.read_exact(&mut crlf).await.unwrap();
+                let mut body = Vec::new();
+                ws_stream.read_to_end(&mut body).await.unwrap();
+                ws_stream.write_all(b"TRJ-WSS:").await.unwrap();
+                ws_stream.write_all(&body).await.unwrap();
+                let _ = ws_stream.shutdown().await;
+                String::from_utf8(target_host).unwrap()
+            });
+
+            // 3. VLESS over HTTPUpgrade (Sing-box `httpupgrade`)
+            let hup_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let hup_port = hup_listener.local_addr().unwrap().port();
+            let hup_task = tokio::spawn(async move {
+                let (mut tcp, _) = hup_listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 256];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = tcp.read(&mut tmp).await.unwrap();
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let head = String::from_utf8(buf).unwrap();
+                assert!(head.starts_with("GET /hup-path HTTP/1.1\r\n"));
+                assert!(head.contains("Host: hup.internal.test\r\n"));
+                tcp.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+                    .await
+                    .unwrap();
+                accept_vless_echo_once(tcp, vless_uuid_bytes, &[], b"VLESS-HUP:")
+                    .await
+                    .unwrap()
+            });
+
+            let sb_json = format!(
+                r#"{{
+  "outbounds": [
+    {{ "type": "direct", "tag": "DIRECT" }},
+    {{ "type": "block", "tag": "REJECT" }},
+    {{
+      "type": "vless",
+      "tag": "vless-wss",
+      "server": "127.0.0.1",
+      "server_port": {vless_wss_port},
+      "uuid": "{vless_uuid}",
+      "tls": {{ "enabled": true, "server_name": "ws-edge.tls.test" }},
+      "transport": {{ "type": "ws", "path": "/vless-tunnel", "headers": {{ "Host": "cdn.ws-edge.test" }} }}
+    }},
+    {{
+      "type": "trojan",
+      "tag": "trojan-wss",
+      "server": "127.0.0.1",
+      "server_port": {trojan_wss_port},
+      "password": "trojan-ws-pass",
+      "tls": {{ "enabled": true, "server_name": "ws-edge.tls.test" }},
+      "transport": {{ "type": "ws", "path": "/trojan-ws" }}
+    }},
+    {{
+      "type": "vless",
+      "tag": "vless-hup",
+      "server": "127.0.0.1",
+      "server_port": {hup_port},
+      "uuid": "{vless_uuid}",
+      "transport": {{ "type": "httpupgrade", "path": "/hup-path", "host": "hup.internal.test" }}
+    }}
+  ],
+  "route": {{
+    "rules": [
+      {{ "domain": ["vwss.target.test"], "outbound": "vless-wss" }},
+      {{ "domain": ["twss.target.test"], "outbound": "trojan-wss" }},
+      {{ "domain": ["vhup.target.test"], "outbound": "vless-hup" }}
+    ],
+    "final": "REJECT"
+  }}
+}}"#
+            );
+            let ir = cn_ir::singbox::import_singbox_json(&sb_json).unwrap();
+            let runtime = ProxyRuntime::from_profile_with_roots(&ir, chain.root_store()).unwrap();
+            let server = MixedServer::bind_runtime(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                Arc::clone(&runtime),
+                Limits::default(),
+            )
+            .await
+            .unwrap();
+            let proxy = server.local_addr().unwrap();
+            let (stop, shutdown) = oneshot::channel();
+            let proxy_task = tokio::spawn(server.serve(async move {
+                let _ = shutdown.await;
+            }));
+
+            for (domain, msg, expected) in [
+                ("vwss.target.test", b"frame-1".as_slice(), b"VLESS-WSS:frame-1".as_slice()),
+                ("twss.target.test", b"frame-2".as_slice(), b"TRJ-WSS:frame-2".as_slice()),
+                ("vhup.target.test", b"frame-3".as_slice(), b"VLESS-HUP:frame-3".as_slice()),
+            ] {
+                let mut c = TcpStream::connect(proxy).await.unwrap();
+                let req = format!("CONNECT {domain}:443 HTTP/1.1\r\nHost: {domain}:443\r\n\r\n");
+                c.write_all(req.as_bytes()).await.unwrap();
+                let mut hdr = [0u8; 39];
+                c.read_exact(&mut hdr).await.unwrap();
+                assert_eq!(&hdr, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+                c.write_all(msg).await.unwrap();
+                c.shutdown().await.unwrap();
+                let mut out = Vec::new();
+                c.read_to_end(&mut out).await.unwrap();
+                assert_eq!(out, expected);
+            }
+
+            assert_eq!(
+                vless_wss_task.await.unwrap(),
+                ("vwss.target.test".to_string(), 443)
+            );
+            assert_eq!(trojan_wss_task.await.unwrap(), "twss.target.test");
+            assert_eq!(
+                hup_task.await.unwrap(),
+                ("vhup.target.test".to_string(), 443)
+            );
+
+            stop.send(()).unwrap();
+            proxy_task.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_associate_relays_shadowsocks_trojan_and_socks5_udp_datagrams() {
+        timeout(TEST_TIMEOUT, async {
+            let chain = issue_localhost_chain("udp.tls.test", [51u8; 32], [52u8; 32]);
+            let acceptor = TlsAcceptor::from(chain.server_config());
+
+            // 1. Shadowsocks AEAD UDP upstream
+            let ss_udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let ss_udp_port = ss_udp.local_addr().unwrap().port();
+            let ss_task = tokio::spawn(async move {
+                accept_shadowsocks_udp_echo_once(
+                    &ss_udp,
+                    ShadowsocksCipher::Aes256Gcm,
+                    "ss-udp-pw",
+                    b"SSU:",
+                )
+                .await
+                .unwrap()
+            });
+
+            // 2. Trojan UDP over TLS upstream (`cmd = 0x03`)
+            let trj_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let trj_port = trj_listener.local_addr().unwrap().port();
+            let trj_task = tokio::spawn(async move {
+                let (tcp, _) = trj_listener.accept().await.unwrap();
+                let mut tls = acceptor.accept(tcp).await.unwrap();
+                let mut cred = [0u8; 58];
+                tls.read_exact(&mut cred).await.unwrap();
+                assert_eq!(tls.read_u8().await.unwrap(), 0x03); // UDP ASSOCIATE
+                assert_eq!(tls.read_u8().await.unwrap(), 3); // DOMAIN
+                let dlen = usize::from(tls.read_u8().await.unwrap());
+                let mut dom = vec![0u8; dlen];
+                tls.read_exact(&mut dom).await.unwrap();
+                let dst_port = tls.read_u16().await.unwrap();
+                let mut crlf = [0u8; 2];
+                tls.read_exact(&mut crlf).await.unwrap();
+
+                // First packet header
+                assert_eq!(tls.read_u8().await.unwrap(), 3);
+                let dlen2 = usize::from(tls.read_u8().await.unwrap());
+                let mut dom2 = vec![0u8; dlen2 + 2];
+                tls.read_exact(&mut dom2).await.unwrap();
+                let plen = usize::from(tls.read_u16().await.unwrap());
+                tls.read_exact(&mut crlf).await.unwrap();
+                let mut payload = vec![0u8; plen];
+                tls.read_exact(&mut payload).await.unwrap();
+
+                let mut reply = Vec::new();
+                reply.push(3);
+                reply.push(dom.len() as u8);
+                reply.extend_from_slice(&dom);
+                reply.extend_from_slice(&dst_port.to_be_bytes());
+                let out_body = [b"TRJU:".as_slice(), payload.as_slice()].concat();
+                reply.extend_from_slice(&(out_body.len() as u16).to_be_bytes());
+                reply.extend_from_slice(b"\r\n");
+                reply.extend_from_slice(&out_body);
+                tls.write_all(&reply).await.unwrap();
+                let _ = tls.shutdown().await;
+                (String::from_utf8(dom).unwrap(), dst_port)
+            });
+
+            // 3. SOCKS5 UDP Associate upstream
+            let s5_tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let s5_tcp_port = s5_tcp.local_addr().unwrap().port();
+            let s5_udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let s5_udp_addr = s5_udp.local_addr().unwrap();
+            let s5_task = tokio::spawn(async move {
+                let (mut ctrl, _) = s5_tcp.accept().await.unwrap();
+                let mut greet = [0u8; 3];
+                ctrl.read_exact(&mut greet).await.unwrap();
+                ctrl.write_all(&[5, 0]).await.unwrap();
+                let mut req = [0u8; 10];
+                ctrl.read_exact(&mut req).await.unwrap();
+                assert_eq!(&req[..3], &[5, 3, 0]);
+                let mut rep = vec![5, 0, 0, 1, 127, 0, 0, 1];
+                rep.extend_from_slice(&s5_udp_addr.port().to_be_bytes());
+                ctrl.write_all(&rep).await.unwrap();
+
+                let mut ubuf = [0u8; 256];
+                let (n, upeer) = s5_udp.recv_from(&mut ubuf).await.unwrap();
+                assert_eq!(&ubuf[..4], &[0, 0, 0, 3]);
+                let hlen = usize::from(ubuf[4]);
+                let hdr_end = 5 + hlen + 2;
+                let mut out = ubuf[..hdr_end].to_vec();
+                out.extend_from_slice(b"S5U:");
+                out.extend_from_slice(&ubuf[hdr_end..n]);
+                s5_udp.send_to(&out, upeer).await.unwrap();
+                let _ = ctrl.read(&mut [0u8; 1]).await;
+            });
+
+            let yaml = format!(
+                "\
+proxies:
+  - {{name: ss-u, type: ss, server: 127.0.0.1, port: {ss_udp_port}, cipher: aes-256-gcm, password: ss-udp-pw, udp: true}}
+  - {{name: trj-u, type: trojan, server: 127.0.0.1, port: {trj_port}, password: trj-pw, sni: udp.tls.test, udp: true}}
+  - {{name: s5-u, type: socks5, server: 127.0.0.1, port: {s5_tcp_port}, udp: true}}
+rules:
+  - DOMAIN,ss.udp.test,ss-u
+  - DOMAIN,trj.udp.test,trj-u
+  - DOMAIN,s5.udp.test,s5-u
+  - MATCH,REJECT
+"
+            );
+            let ir = import_clash_yaml(&yaml).unwrap();
+            let runtime = ProxyRuntime::from_profile_with_roots(&ir, chain.root_store()).unwrap();
+            let server = MixedServer::bind_runtime(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                Arc::clone(&runtime),
+                Limits::default(),
+            )
+            .await
+            .unwrap();
+            let proxy = server.local_addr().unwrap();
+            let (stop, shutdown) = oneshot::channel();
+            let proxy_task = tokio::spawn(server.serve(async move {
+                let _ = shutdown.await;
+            }));
+
+            let mut ctrl_client = negotiate(proxy).await;
+            ctrl_client
+                .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let mut assoc_rep = [0u8; 10];
+            ctrl_client.read_exact(&mut assoc_rep).await.unwrap();
+            assert_eq!(&assoc_rep[..4], &[5, 0, 0, 1]);
+            let relay_port = u16::from_be_bytes([assoc_rep[8], assoc_rep[9]]);
+            let relay_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, relay_port));
+
+            let client_udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            client_udp.connect(relay_addr).await.unwrap();
+
+            for (domain, body, expected_body) in [
+                ("ss.udp.test", b"d1".as_slice(), b"SSU:d1".as_slice()),
+                ("trj.udp.test", b"d2".as_slice(), b"TRJU:d2".as_slice()),
+                ("s5.udp.test", b"d3".as_slice(), b"S5U:d3".as_slice()),
+            ] {
+                let mut pkt = vec![0, 0, 0, 3, domain.len() as u8];
+                pkt.extend_from_slice(domain.as_bytes());
+                pkt.extend_from_slice(&5353u16.to_be_bytes());
+                let hdr_len = pkt.len();
+                pkt.extend_from_slice(body);
+                client_udp.send(&pkt).await.unwrap();
+
+                let mut rbuf = [0u8; 256];
+                let n = client_udp.recv(&mut rbuf).await.unwrap();
+                assert_eq!(&rbuf[hdr_len..n], expected_body);
+            }
+
+            drop(ctrl_client);
+            assert_eq!(ss_task.await.unwrap(), ("ss.udp.test".to_string(), 5353));
+            assert_eq!(trj_task.await.unwrap(), ("trj.udp.test".to_string(), 5353));
+            s5_task.await.unwrap();
+
+            stop.send(()).unwrap();
+            proxy_task.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
     }
 }

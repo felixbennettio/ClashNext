@@ -6,6 +6,8 @@
 
 pub mod configured;
 pub mod resolver;
+#[doc(hidden)]
+pub mod test_pki;
 pub mod wire;
 
 use ipnet::{Ipv4Net, Ipv6Net};

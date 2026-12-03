@@ -1278,7 +1278,7 @@ mod tests {
             hc.shutdown().await.unwrap();
             out.clear();
             hc.read_to_end(&mut out).await.unwrap();
-            let out_str = String::from_utf8(out).unwrap();
+            let out_str = std::str::from_utf8(&out).unwrap();
             assert!(
                 out_str.starts_with("HTTP/1.1 200 Connection Established\r\n\r\nECHO:pipelined"),
                 "{out_str}"
@@ -1292,7 +1292,7 @@ mod tests {
             hp.write_all(plain_req.as_bytes()).await.unwrap();
             out.clear();
             hp.read_to_end(&mut out).await.unwrap();
-            let plain_resp = String::from_utf8(out).unwrap();
+            let plain_resp = std::str::from_utf8(&out).unwrap();
             assert!(plain_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{plain_resp}");
             assert!(plain_resp.ends_with("\r\n\r\nMIXEDOK"), "{plain_resp}");
 

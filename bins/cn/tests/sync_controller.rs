@@ -84,7 +84,7 @@ fn http_controller_and_cnrb_mmap_work_end_to_end_on_cn_proxy() {
 
     fs::write(
         &rules_src.0,
-        "rules:\n  - DOMAIN,app.corp.test,Main\n  - MATCH,REJECT\n",
+        "proxy-groups:\n  - {name: Main, type: select, proxies: [DIRECT]}\nrules:\n  - DOMAIN,app.corp.test,Main\n  - MATCH,REJECT\n",
     )
     .unwrap();
     let comp = Command::new(env!("CARGO_BIN_EXE_cn"))
@@ -94,7 +94,11 @@ fn http_controller_and_cnrb_mmap_work_end_to_end_on_cn_proxy() {
         .arg(&cnrb_file.0)
         .output()
         .unwrap();
-    assert!(comp.status.success());
+    assert!(
+        comp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&comp.stderr)
+    );
 
     fs::write(
         &profile_file.0,

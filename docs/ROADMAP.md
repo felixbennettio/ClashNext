@@ -6,8 +6,8 @@
 
 | 能力 | 当前实现与证据 | 未交付或未验收 |
 |---|---|---|
-| 配置、规则 | [cn-ir](../crates/cn-ir) 导入静态 Clash/Mihomo、Surge 子集与部分订阅 URI，支持非破坏性覆写；[cn-rules](../crates/cn-rules) 和 `cn why` 按顺序解释首条命中。 | 能导入不等于能转发。Sing-box 互转、完整提供方、CNRB 内存映射未完成。 |
-| 转发、组网 | [cn-dataplane](../crates/cn-dataplane) 与 `cn proxy` 支持 `SOCKS5`、`HTTP(S) CONNECT`、`Trojan`、`Shadowsocks AEAD`（`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`）TCP 出站、`Select`/`Fallback`/`UrlTest` 策略组、实时连接/字节/错误遥测与 `ArcSwap` 原子热重载（保持 `DIRECT` 回环限制且故障零直连泄漏）；[WireGuard 独立对端](https://github.com/felixbennettio/ClashNext/actions/runs/46808036357)验证了握手与加密回显。 | VLESS/VMess/Hysteria2/TUIC、UDP 代理出站、Tailscale 控制面、`dialer-proxy` 出站链与外部引擎桥未交付。 |
+| 配置、规则 | [cn-ir](../crates/cn-ir) 支持静态 Clash/Mihomo、Surge 子集、Sing-box JSON 子集导入及 Clash YAML ⇄ Sing-box JSON 双向无损互转（`cn convert`），支持非破坏性覆写与部分订阅 URI；[cn-rules](../crates/cn-rules) 提供确定性 SHA-256 校验的 `CNRB` v1 二进制规则编译（`cn compile-rules`）与 `memmap2` 零解析内存映射匹配（`cn why --cnrb`，10 万条规则基准已验）。 | 能导入不等于能转发。远程 Rule-Set 提供方自动拉取未完成。 |
+| 转发、组网 | [cn-dataplane](../crates/cn-dataplane) 与 `cn proxy` 提供回环 Mixed（`SOCKS5` + `HTTP CONNECT` + 明文 HTTP 转发）同端口监听，支持 `SOCKS5`、`HTTP(S) CONNECT`、`Trojan`、`Shadowsocks AEAD`（`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`）、`VLESS`（TCP/TLS）出站、`dialer-proxy`（`detour`）无环多跳代理链、`Select`/`Fallback`/`UrlTest` 策略组、逐跳遥测与 `ArcSwap` 原子热重载（保持 `DIRECT` 回环限制且故障零直连泄漏）；[WireGuard 独立对端](https://github.com/felixbennettio/ClashNext/actions/runs/46808036357)验证了握手与加密回显。 | VMess/Hysteria2/TUIC、WS/gRPC/Reality 传输层、UDP 代理出站、Tailscale 控制面与外部引擎桥未交付。 |
 | DNS、同步 | 回环 UDP/TCP 与 `tls://` DoT 加密上游、共享 Fake-IP 域名反查还原、`NeedsAddress` 按路由隐私分流解析已通过跨平台进程测试；[cn-sync](../crates/cn-sync) 提供离线加密容器。 | 未接管系统 DNS，DoH/DoQ 及跨设备远端同步后端未交付。 |
 | 平台 | [Apple 扩展嵌入与启动](https://github.com/felixbennettio/ClashNext/actions/runs/46804036291)；[Android 模拟器导入](https://github.com/felixbennettio/ClashNext/actions/runs/46781269543)；Windows/Linux 命令行。 | Apple 系统 VPN 签名设备待验；Android VpnService、桌面原生接管、鸿蒙应用、守护进程和全屏终端面板未交付。 |
 
@@ -17,8 +17,8 @@
 |---|---|---|
 | R0 仓库基线（已完成） | 已通过 [PR #1](https://github.com/felixbennettio/ClashNext/pull/1) 线性合入 `main` 并清理 `dev/apple-core`，统一双语入口、代码目录、四类 CI 和能力说明（#1、#8）。 | 主线 8 项必需检查全绿；文档指向存在的源文件和测试；合入不是发版。 |
 | R1 首个普通代理出站（已完成） | 已通过 [PR #2](https://github.com/felixbennettio/ClashNext/pull/2) 合入 `main`：支持显式配置的静态 `SOCKS5` 上游与 TCP `CONNECT`（`cn proxy`），保持 `DIRECT` 回环限制（#2–#4、#6）。 | 独立客户端经指定上游访问受控目标，服务端确认来源与新载荷；实际目标与 `cn why` 一致，故障零直连泄漏，断开释放资源。 |
-| R2 核心路由与加密出站（已完成核心首批） | 已通过 [PR #3](https://github.com/felixbennettio/ClashNext/pull/3)、[PR #4](https://github.com/felixbennettio/ClashNext/pull/4) 及当前分支交付：`Select`/`Fallback`/`UrlTest` 策略组、连接与故障遥测、不断流原子热重载、Fake-IP 与按需解析联动、`tls://` DoT 加密 DNS，以及 `HTTP(S) CONNECT` / `Trojan` / `Shadowsocks AEAD` 出站。 | 改配置不中断无关连接；无效配置保留上个可用版本；私有查询不外泄；每条新协议分别具备导入和跨平台真实转发证据。后续继续补齐 CNRB 规则索引、Sing-box 互转、其余协议及守护进程。 |
-| **R3 平台统一数据面与接管（下一阶段）** | 先在无 Apple 签名条件下落地 `CNRB` 内存映射规则表与统一 FFI/用户态包引擎、守护进程与同步后端；待配置签名设备后先 Mac 后 iPhone 验收系统 VPN，共享接口稳定后接 Android VpnService（#7–#8）。 | 无签名阶段完成 10 万级规则映射与模拟器/内核对端回归；真机阶段外部客户端执行关→开→关→再开双向核验。功能全部完成后再推进界面视觉设计。 |
+| R2 核心路由与加密出站（已完成） | 已通过 [PR #3](https://github.com/felixbennettio/ClashNext/pull/3)、[PR #4](https://github.com/felixbennettio/ClashNext/pull/4)、[PR #5](https://github.com/felixbennettio/ClashNext/pull/5)、[PR #6](https://github.com/felixbennettio/ClashNext/pull/6)、[PR #7](https://github.com/felixbennettio/ClashNext/pull/7) 及当前分支交付：`Select`/`Fallback`/`UrlTest` 策略组、逐跳遥测、不断流原子热重载、Fake-IP 与按需解析联动、`tls://` DoT 加密 DNS、`CNRB` v1 `memmap2` 规则索引、Clash/Surge/Sing-box 互转、Mixed 入站、`dialer-proxy` 多跳链，以及 `HTTP(S) CONNECT` / `Trojan` / `Shadowsocks AEAD` / `VLESS` 出站。 | 改配置不中断无关连接；无效配置保留上个可用版本；私有查询不外泄；每条新协议分别具备导入和跨平台真实转发证据。 |
+| **R3 平台统一数据面与接管（下一阶段）** | 先在无 Apple 签名条件下推进其余 QUIC/传输层出站、统一 FFI/用户态包引擎、守护进程与同步后端；待配置签名设备后先 Mac 后 iPhone 验收系统 VPN，共享接口稳定后接 Android VpnService（#7–#8）。 | 无签名阶段已落地 10 万级 `CNRB` 映射与模拟器/内核对端回归；真机阶段外部客户端执行关→开→关→再开双向核验。功能全部完成后再推进界面视觉设计。 |
 | R4 体验与发行 | 功能稳定后再做界面优化；直发/商店的签名、更新、权限边界分别验证（#8–#9）。 | 可安装、升级、回滚；长时间运行、内存压力和断网恢复有报告。独立审查、产物哈希和签名设备证据齐备才称完整可用。 |
 
 **界面设计顺序：** 先打通“导入 → 校验 → 选择节点 → 启停 → 解释命中”。分开显示未授权、系统 VPN 状态、对端握手、真实业务收发与错误。只有获得真实计数和时间戳后才画信号流、连接表和延迟图。原生菜单栏、快捷键、灵动岛和终端面板排在核心操作可用之后；视觉规范见[目标架构](ARCHITECTURE.md)。

@@ -1,5 +1,6 @@
-//! A bounded SOCKS5 TCP CONNECT relay with policy groups, telemetry, atomic hot-reload,
-//! and native SOCKS5 / HTTP(S) CONNECT / Trojan / Shadowsocks AEAD outbounds.
+//! A bounded Mixed (SOCKS5 + HTTP `CONNECT` + HTTP forward) TCP relay with policy groups,
+//! `dialer-proxy` multi-hop chaining, telemetry, atomic hot-reload, and native
+//! SOCKS5 / HTTP(S) CONNECT / Trojan / Shadowsocks AEAD / VLESS outbounds.
 //!
 //! Inbound listeners bind loopback addresses only. `DIRECT` routes remain
 //! restricted to loopback destinations (`127.0.0.1`, `::1`, and `localhost`
@@ -17,7 +18,7 @@ pub mod udp;
 
 use cn_rules::RuleTable;
 use outbound::OutboundTable;
-use protocols::BoxStream;
+use protocols::{BoxStream, PrefixedStream};
 use runtime::ProxyRuntime;
 use std::{
     future::Future,
@@ -52,13 +53,15 @@ impl Default for Limits {
     }
 }
 
-pub struct Socks5Server {
+pub struct MixedServer {
     listener: TcpListener,
     runtime: Arc<ProxyRuntime>,
     limits: Limits,
 }
 
-impl Socks5Server {
+pub type Socks5Server = MixedServer;
+
+impl MixedServer {
     /// Bind a native loopback address with `DIRECT` (loopback-only) and `REJECT`.
     /// Port zero selects an ephemeral port.
     pub async fn bind(addr: SocketAddr, rules: Arc<RuleTable>, limits: Limits) -> io::Result<Self> {
@@ -159,6 +162,7 @@ const NO_ACCEPTABLE_METHOD: u8 = 0xff;
 const IPV4: u8 = 1;
 const DOMAIN: u8 = 3;
 const IPV6: u8 = 4;
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,27 +201,44 @@ async fn serve_client(
     limits: Limits,
 ) {
     let mut guard = runtime.telemetry().enter_session();
-    let opening = handshake(&mut client, src_port, &runtime, &mut guard);
-    if let Ok(Ok(Some((mut upstream, _)))) = timeout(limits.handshake_timeout, opening).await {
-        let mut counted_client = runtime.telemetry().wrap_client_stream(client);
+    let opening = handshake_mixed(&mut client, src_port, &runtime, &mut guard);
+    if let Ok(Ok(Some((initial_client_bytes, mut upstream)))) =
+        timeout(limits.handshake_timeout, opening).await
+    {
+        let prefixed = PrefixedStream::new(initial_client_bytes, client);
+        let mut counted_client = runtime.telemetry().wrap_client_stream(prefixed);
         // EOF shuts down the opposite write half while the reverse copy continues.
         let _ = copy_bidirectional(&mut counted_client, &mut upstream).await;
+        let _ = counted_client.shutdown().await;
     }
 }
 
-async fn handshake(
+async fn handshake_mixed(
     client: &mut TcpStream,
     src_port: u16,
     runtime: &ProxyRuntime,
     guard: &mut SessionGuard,
-) -> io::Result<Option<(BoxStream, Option<SocketAddr>)>> {
-    let mut greeting = [0; 2];
-    client.read_exact(&mut greeting).await?;
-    if greeting[0] != VERSION {
+) -> io::Result<Option<(Vec<u8>, BoxStream)>> {
+    let mut first = [0u8; 1];
+    if client.read(&mut first).await? == 0 {
         return Ok(None);
     }
+    match first[0] {
+        VERSION => handshake_socks5(client, src_port, runtime, guard).await,
+        b if b.is_ascii_alphabetic() => handshake_http(client, b, src_port, runtime, guard).await,
+        _ => Ok(None),
+    }
+}
+
+async fn handshake_socks5(
+    client: &mut TcpStream,
+    src_port: u16,
+    runtime: &ProxyRuntime,
+    guard: &mut SessionGuard,
+) -> io::Result<Option<(Vec<u8>, BoxStream)>> {
+    let nmethods = usize::from(client.read_u8().await?);
     let mut methods = [0; 255];
-    let methods = &mut methods[..usize::from(greeting[1])];
+    let methods = &mut methods[..nmethods];
     client.read_exact(methods).await?;
     if !methods.contains(&NO_AUTH) {
         client.write_all(&[VERSION, NO_ACCEPTABLE_METHOD]).await?;
@@ -232,12 +253,230 @@ async fn handshake(
     match upstream {
         Ok((upstream, local)) => {
             send_reply(client, Reply::Succeeded, local).await?;
-            Ok(Some((upstream, local)))
+            Ok(Some((Vec::new(), upstream)))
         }
         Err(reply) => {
             send_reply(client, reply, None).await?;
             Ok(None)
         }
+    }
+}
+
+enum ParsedHttpProxy {
+    Connect {
+        request: Request,
+        leftover: Vec<u8>,
+    },
+    Forward {
+        request: Request,
+        rewritten_payload: Vec<u8>,
+    },
+}
+
+async fn handshake_http(
+    client: &mut TcpStream,
+    first_byte: u8,
+    src_port: u16,
+    runtime: &ProxyRuntime,
+    guard: &mut SessionGuard,
+) -> io::Result<Option<(Vec<u8>, BoxStream)>> {
+    let mut buf = Vec::with_capacity(512);
+    buf.push(first_byte);
+    let mut chunk = [0u8; 512];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() >= MAX_HTTP_HEADER_BYTES {
+            let _ = send_http_error(client, "431 Request Header Fields Too Large").await;
+            return Ok(None);
+        }
+        let n = client.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let Some(parsed) = parse_http_proxy_buffer(&buf[..header_end], &buf[header_end..]) else {
+        let _ = send_http_error(client, "400 Bad Request").await;
+        return Ok(None);
+    };
+
+    match parsed {
+        ParsedHttpProxy::Connect { request, leftover } => {
+            match runtime.connect_request(request, src_port, guard).await {
+                Ok((upstream, _)) => {
+                    client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await?;
+                    client.flush().await?;
+                    Ok(Some((leftover, upstream)))
+                }
+                Err(reply) => {
+                    let _ = send_http_error(client, http_status_for_reply(reply)).await;
+                    Ok(None)
+                }
+            }
+        }
+        ParsedHttpProxy::Forward {
+            request,
+            rewritten_payload,
+        } => match runtime.connect_request(request, src_port, guard).await {
+            Ok((upstream, _)) => Ok(Some((rewritten_payload, upstream))),
+            Err(reply) => {
+                let _ = send_http_error(client, http_status_for_reply(reply)).await;
+                Ok(None)
+            }
+        },
+    }
+}
+
+fn http_status_for_reply(reply: Reply) -> &'static str {
+    match reply {
+        Reply::NotAllowed => "403 Forbidden",
+        Reply::CommandNotSupported | Reply::AddressTypeNotSupported => "400 Bad Request",
+        Reply::ConnectionRefused | Reply::HostUnreachable | Reply::GeneralFailure | Reply::Succeeded => {
+            "502 Bad Gateway"
+        }
+    }
+}
+
+async fn send_http_error(client: &mut TcpStream, status: &'static str) -> io::Result<()> {
+    let resp = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    client.write_all(resp.as_bytes()).await?;
+    client.flush().await?;
+    client.shutdown().await
+}
+
+fn parse_http_proxy_buffer(header_bytes: &[u8], leftover: &[u8]) -> Option<ParsedHttpProxy> {
+    let head = std::str::from_utf8(header_bytes).ok()?;
+    let mut lines = head.split("\r\n");
+    let req_line = lines.next()?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next()?;
+    let raw_target = parts.next()?;
+    let version = parts.next()?;
+    if parts.next().is_some() || !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+        return None;
+    }
+
+    if method.eq_ignore_ascii_case("CONNECT") {
+        let (host, port) = parse_authority(raw_target, None)?;
+        return Some(ParsedHttpProxy::Connect {
+            request: Request { host, port },
+            leftover: leftover.to_vec(),
+        });
+    }
+
+    let upper_method = method.to_ascii_uppercase();
+    if !matches!(
+        upper_method.as_str(),
+        "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "OPTIONS" | "PATCH"
+    ) {
+        return None;
+    }
+    if raw_target.len() <= 7 || !raw_target[..7].eq_ignore_ascii_case("http://") {
+        return None;
+    }
+    let without_scheme = raw_target[7..].split('#').next().unwrap_or(&raw_target[7..]);
+    let (authority, origin_path) = if let Some(slash_idx) = without_scheme.find('/') {
+        (
+            &without_scheme[..slash_idx],
+            without_scheme[slash_idx..].to_owned(),
+        )
+    } else if let Some(query_idx) = without_scheme.find('?') {
+        (
+            &without_scheme[..query_idx],
+            format!("/{}", &without_scheme[query_idx..]),
+        )
+    } else {
+        (without_scheme, "/".to_owned())
+    };
+    let (host, port) = parse_authority(authority, Some(80))?;
+
+    let mut rewritten = Vec::with_capacity(header_bytes.len() + leftover.len() + 32);
+    rewritten.extend_from_slice(
+        format!("{upper_method} {origin_path} {version}\r\n").as_bytes(),
+    );
+    let mut saw_host = false;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, _)) = line.split_once(':') else {
+            return None;
+        };
+        let trimmed_name = name.trim();
+        if trimmed_name.eq_ignore_ascii_case("proxy-connection")
+            || trimmed_name.eq_ignore_ascii_case("proxy-authorization")
+            || trimmed_name.eq_ignore_ascii_case("keep-alive")
+            || trimmed_name.eq_ignore_ascii_case("connection")
+        {
+            continue;
+        }
+        if trimmed_name.eq_ignore_ascii_case("host") {
+            saw_host = true;
+        }
+        rewritten.extend_from_slice(line.as_bytes());
+        rewritten.extend_from_slice(b"\r\n");
+    }
+    if !saw_host {
+        rewritten.extend_from_slice(format!("Host: {authority}\r\n").as_bytes());
+    }
+    rewritten.extend_from_slice(b"Connection: close\r\n\r\n");
+    rewritten.extend_from_slice(leftover);
+
+    Some(ParsedHttpProxy::Forward {
+        request: Request { host, port },
+        rewritten_payload: rewritten,
+    })
+}
+
+fn parse_authority(raw: &str, default_port: Option<u16>) -> Option<(Host, u16)> {
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(after_open) = raw.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let ipv6_str = &after_open[..close];
+        let ip: Ipv6Addr = ipv6_str.parse().ok()?;
+        let rest = &after_open[close + 1..];
+        let port = if rest.is_empty() {
+            default_port?
+        } else {
+            rest.strip_prefix(':')?.parse::<u16>().ok()?
+        };
+        if port == 0 {
+            return None;
+        }
+        return Some((Host::Ip(IpAddr::V6(ip)), port));
+    }
+
+    let (host_str, port) = match raw.split_once(':') {
+        Some((h, p)) => {
+            if p.contains(':') {
+                return None;
+            }
+            let parsed_port = p.parse::<u16>().ok()?;
+            (h, parsed_port)
+        }
+        None => (raw, default_port?),
+    };
+    if port == 0 || host_str.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = host_str.parse::<IpAddr>() {
+        return Some((Host::Ip(ip), port));
+    }
+    if host_str.len() <= 255
+        && host_str
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
+    {
+        Some((Host::Domain(host_str.to_owned()), port))
+    } else {
+        None
     }
 }
 
@@ -316,7 +555,7 @@ async fn send_reply(
 mod tests {
     use super::*;
     use crate::{
-        protocols::{accept_shadowsocks_echo_once, ShadowsocksCipher},
+        protocols::{accept_shadowsocks_echo_once, accept_vless_echo_once, ShadowsocksCipher},
         telemetry::FailureKind,
     };
     use cn_dns::test_pki::issue_localhost_chain;
@@ -966,8 +1205,286 @@ mod tests {
         .unwrap();
     }
 
+    #[tokio::test]
+    async fn mixed_inbound_serves_socks5_http_connect_and_plain_http_on_same_port() {
+        timeout(TEST_TIMEOUT, async {
+            // Backend 1: raw echo target for SOCKS5 and HTTP CONNECT.
+            let echo = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let echo_port = echo.local_addr().unwrap().port();
+            let echo_task = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let (mut conn, _) = echo.accept().await.unwrap();
+                    tokio::spawn(async move {
+                        let mut data = Vec::new();
+                        conn.read_to_end(&mut data).await.unwrap();
+                        conn.write_all(b"ECHO:").await.unwrap();
+                        conn.write_all(&data).await.unwrap();
+                        let _ = conn.shutdown().await;
+                    });
+                }
+            });
+
+            // Backend 2: HTTP/1.1 origin verifying origin-form rewrite and stripped Proxy-Authorization.
+            let origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let origin_port = origin.local_addr().unwrap().port();
+            let origin_task = tokio::spawn(async move {
+                let (mut conn, _) = origin.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 512];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = conn.read(&mut tmp).await.unwrap();
+                    raw.extend_from_slice(&tmp[..n]);
+                }
+                let hdr_end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let mut body = raw[hdr_end..].to_vec();
+                while body.len() < 4 {
+                    let n = conn.read(&mut tmp).await.unwrap();
+                    body.extend_from_slice(&tmp[..n]);
+                }
+                let head = String::from_utf8(raw[..hdr_end].to_vec()).unwrap();
+                assert!(head.starts_with("POST /v1/ping?mode=mixed HTTP/1.1\r\n"), "{head}");
+                assert!(!head.to_ascii_lowercase().contains("proxy-authorization"), "{head}");
+                assert!(!head.to_ascii_lowercase().contains("proxy-connection"), "{head}");
+                assert!(head.contains("Connection: close\r\n"), "{head}");
+                assert_eq!(&body, b"DATA");
+                conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nMIXEDOK")
+                    .await
+                    .unwrap();
+                let _ = conn.shutdown().await;
+            });
+
+            let (proxy, _stop, _task) = start_proxy(&[
+                rule(RuleType::Domain, "blocked.localhost", "REJECT"),
+                rule(RuleType::IpCidr, "127.0.0.1/32", "DIRECT"),
+                rule(RuleType::Domain, "localhost", "DIRECT"),
+            ])
+            .await;
+
+            // 1. SOCKS5 on `proxy`
+            let mut s5 = negotiate(proxy).await;
+            assert_eq!(request(&mut s5, &[1, 127, 0, 0, 1], echo_port).await[1], 0);
+            s5.write_all(b"via-s5").await.unwrap();
+            s5.shutdown().await.unwrap();
+            let mut out = Vec::new();
+            s5.read_to_end(&mut out).await.unwrap();
+            assert_eq!(out, b"ECHO:via-s5");
+
+            // 2. HTTP CONNECT on the SAME `proxy` port (with pipelined payload bytes in initial write!)
+            let mut hc = TcpStream::connect(proxy).await.unwrap();
+            let connect_frame = format!(
+                "CONNECT localhost:{echo_port} HTTP/1.1\r\nHost: localhost:{echo_port}\r\n\r\npipelined"
+            );
+            hc.write_all(connect_frame.as_bytes()).await.unwrap();
+            hc.shutdown().await.unwrap();
+            out.clear();
+            hc.read_to_end(&mut out).await.unwrap();
+            let out_str = String::from_utf8(out).unwrap();
+            assert!(
+                out_str.starts_with("HTTP/1.1 200 Connection Established\r\n\r\nECHO:pipelined"),
+                "{out_str}"
+            );
+
+            // 3. Plain HTTP forward proxy on the SAME `proxy` port
+            let mut hp = TcpStream::connect(proxy).await.unwrap();
+            let plain_req = format!(
+                "POST http://127.0.0.1:{origin_port}/v1/ping?mode=mixed HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nProxy-Authorization: Basic c2VjcmV0\r\nProxy-Connection: keep-alive\r\nContent-Length: 4\r\n\r\nDATA"
+            );
+            hp.write_all(plain_req.as_bytes()).await.unwrap();
+            out.clear();
+            hp.read_to_end(&mut out).await.unwrap();
+            let plain_resp = String::from_utf8(out).unwrap();
+            assert!(plain_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{plain_resp}");
+            assert!(plain_resp.ends_with("\r\n\r\nMIXEDOK"), "{plain_resp}");
+
+            // 4. Denied route over HTTP CONNECT returns 403 Forbidden without dialing
+            let mut denied = TcpStream::connect(proxy).await.unwrap();
+            denied
+                .write_all(b"CONNECT blocked.localhost:443 HTTP/1.1\r\nHost: blocked.localhost:443\r\n\r\n")
+                .await
+                .unwrap();
+            out.clear();
+            denied.read_to_end(&mut out).await.unwrap();
+            assert!(
+                String::from_utf8_lossy(&out).starts_with("HTTP/1.1 403 Forbidden\r\n"),
+                "{:?}",
+                String::from_utf8_lossy(&out)
+            );
+
+            echo_task.await.unwrap();
+            origin_task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn multi_hop_dialer_proxy_chains_socks5_into_vless_tls_and_tracks_hop_telemetry() {
+        timeout(TEST_TIMEOUT, async {
+            let vless_uuid = uuid::Uuid::parse_str("a1b2c3d4-e5f6-47a8-9b0c-112233445566").unwrap();
+            let chain = issue_localhost_chain("vless-hop.internal.test", [7u8; 32], [8u8; 32]);
+            let tls_acceptor = TlsAcceptor::from(chain.server_config());
+
+            // Hop 2: VLESS over TLS server accepting 1 valid session (with 2-byte response addons)
+            // and 1 wrong-UUID session (rejected fail-closed).
+            let vless_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let vless_addr = vless_listener.local_addr().unwrap();
+            let vless_uuid_bytes = vless_uuid.into_bytes();
+            let vless_task = tokio::spawn(async move {
+                let (tcp1, _) = vless_listener.accept().await.unwrap();
+                let tls1 = tls_acceptor.accept(tcp1).await.unwrap();
+                let observed =
+                    accept_vless_echo_once(tls1, vless_uuid_bytes, &[0x0a, 0x00], b"VLESS:")
+                        .await
+                        .unwrap();
+
+                let (tcp2, _) = vless_listener.accept().await.unwrap();
+                let tls2 = tls_acceptor.accept(tcp2).await.unwrap();
+                let bad = accept_vless_echo_once(tls2, vless_uuid_bytes, &[], b"VLESS:").await;
+                assert!(bad.is_err());
+                observed
+            });
+
+            // Hop 1: SOCKS5 relay forwarding domain `vless-hop.internal.test` to `vless_addr`.
+            let relay_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let relay_port = relay_listener.local_addr().unwrap().port();
+            let relay_task = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let (mut inbound, _) = relay_listener.accept().await.unwrap();
+                    tokio::spawn(async move {
+                        let mut greet = [0u8; 2];
+                        inbound.read_exact(&mut greet).await.unwrap();
+                        let mut methods = vec![0u8; usize::from(greet[1])];
+                        inbound.read_exact(&mut methods).await.unwrap();
+                        inbound.write_all(&[5, 0]).await.unwrap();
+
+                        let mut hdr = [0u8; 5];
+                        inbound.read_exact(&mut hdr).await.unwrap();
+                        assert_eq!(&hdr[..4], &[5, 1, 0, 3]);
+                        let mut host = vec![0u8; usize::from(hdr[4])];
+                        inbound.read_exact(&mut host).await.unwrap();
+                        assert_eq!(host, b"vless-hop.internal.test");
+                        let port = inbound.read_u16().await.unwrap();
+                        assert_eq!(port, vless_addr.port());
+
+                        let mut next_hop = TcpStream::connect(vless_addr).await.unwrap();
+                        inbound
+                            .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 1])
+                            .await
+                            .unwrap();
+                        let _ = copy_bidirectional(&mut inbound, &mut next_hop).await;
+                    });
+                }
+            });
+
+            let yaml = format!(
+                "\
+proxies:
+  - name: hop1-socks
+    type: socks5
+    server: 127.0.0.1
+    port: {relay_port}
+  - name: hop2-vless
+    type: vless
+    server: vless-hop.internal.test
+    port: {}
+    uuid: {vless_uuid}
+    tls: true
+    dialer-proxy: hop1-socks
+  - name: hop2-vless-bad-uuid
+    type: vless
+    server: vless-hop.internal.test
+    port: {}
+    uuid: 00000000-0000-4000-8000-000000000000
+    tls: true
+    dialer-proxy: hop1-socks
+rules:
+  - DOMAIN,app.chained.test,hop2-vless
+  - DOMAIN,bad.chained.test,hop2-vless-bad-uuid
+  - MATCH,REJECT
+",
+                vless_addr.port(),
+                vless_addr.port()
+            );
+            let ir = import_clash_yaml(&yaml).unwrap();
+            let runtime = ProxyRuntime::from_profile_with_roots(&ir, chain.root_store()).unwrap();
+            let server = MixedServer::bind_runtime(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                Arc::clone(&runtime),
+                Limits::default(),
+            )
+            .await
+            .unwrap();
+            let proxy = server.local_addr().unwrap();
+            let (stop, shutdown) = oneshot::channel();
+            let proxy_task = tokio::spawn(server.serve(async move {
+                let _ = shutdown.await;
+            }));
+
+            // Exercise HTTP CONNECT -> Hop1 SOCKS5 -> Hop2 VLESS+TLS -> Final Target!
+            let mut client = TcpStream::connect(proxy).await.unwrap();
+            client
+                .write_all(b"CONNECT app.chained.test:9443 HTTP/1.1\r\nHost: app.chained.test:9443\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp_hdr = [0u8; 39];
+            client.read_exact(&mut resp_hdr).await.unwrap();
+            assert_eq!(&resp_hdr, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+
+            // While the 2-hop session is open, BOTH hops show `active_connections == 1`!
+            let mid_snap = runtime.snapshot();
+            assert_eq!(mid_snap.nodes["hop1-socks"].active_connections, 1);
+            assert_eq!(mid_snap.nodes["hop2-vless"].active_connections, 1);
+
+            client.write_all(b"chained-payload").await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut echoed = Vec::new();
+            client.read_to_end(&mut echoed).await.unwrap();
+            assert_eq!(echoed, b"VLESS:chained-payload");
+            drop(client);
+
+            // Exercise wrong VLESS UUID -> server closes without response header -> no payload, no direct fallback.
+            let mut bad_client = negotiate(proxy).await;
+            assert_eq!(
+                request(&mut bad_client, b"\x03\x10bad.chained.test", 9443).await[1],
+                0
+            );
+            bad_client.write_all(b"probe").await.unwrap();
+            bad_client.shutdown().await.unwrap();
+            let mut bad_echo = Vec::new();
+            let _ = bad_client.read_to_end(&mut bad_echo).await;
+            assert!(bad_echo.is_empty());
+
+            let observed = vless_task.await.unwrap();
+            assert_eq!(observed, ("app.chained.test".to_string(), 9443));
+            relay_task.await.unwrap();
+
+            stop.send(()).unwrap();
+            proxy_task.await.unwrap().unwrap();
+            let end_snap = runtime.snapshot();
+            assert_eq!(end_snap.nodes["hop1-socks"].active_connections, 0);
+            assert_eq!(end_snap.nodes["hop2-vless"].active_connections, 0);
+            assert_eq!(end_snap.nodes["hop1-socks"].success_count, 2);
+            assert_eq!(end_snap.nodes["hop2-vless"].success_count, 1);
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn profile_compilation_rejects_unsupported_targets_and_options() {
+        let nine_hops = "\
+proxies:
+  - {name: h1, type: socks5, server: 127.0.0.1, port: 1001}
+  - {name: h2, type: socks5, server: 127.0.0.1, port: 1002, dialer-proxy: h1}
+  - {name: h3, type: socks5, server: 127.0.0.1, port: 1003, dialer-proxy: h2}
+  - {name: h4, type: socks5, server: 127.0.0.1, port: 1004, dialer-proxy: h3}
+  - {name: h5, type: socks5, server: 127.0.0.1, port: 1005, dialer-proxy: h4}
+  - {name: h6, type: socks5, server: 127.0.0.1, port: 1006, dialer-proxy: h5}
+  - {name: h7, type: socks5, server: 127.0.0.1, port: 1007, dialer-proxy: h6}
+  - {name: h8, type: socks5, server: 127.0.0.1, port: 1008, dialer-proxy: h7}
+  - {name: h9, type: socks5, server: 127.0.0.1, port: 1009, dialer-proxy: h8}
+rules: ['MATCH,h9']
+";
         for (yaml, expected_reason) in [
             (
                 "mode: global\nrules: ['MATCH,DIRECT']",
@@ -997,6 +1514,23 @@ mod tests {
                 "proxies:\n  - {name: edge, type: ss, server: 127.0.0.1, port: 8388, cipher: rc4-md5, password: sec}\nrules: ['MATCH,edge']",
                 "unsupported Shadowsocks cipher",
             ),
+            (
+                "proxies:\n  - {name: edge, type: vless, server: 127.0.0.1, port: 443, uuid: not-a-uuid}\nrules: ['MATCH,edge']",
+                "invalid VLESS UUID",
+            ),
+            (
+                "proxies:\n  - {name: edge, type: vless, server: 127.0.0.1, port: 443, uuid: a1b2c3d4-e5f6-47a8-9b0c-112233445566, flow: xtls-rprx-vision}\nrules: ['MATCH,edge']",
+                "VLESS XTLS flow",
+            ),
+            (
+                "proxies:\n  - {name: edge, type: socks5, server: 127.0.0.1, port: 1080, dialer-proxy: DIRECT}\nrules: ['MATCH,edge']",
+                "not DIRECT or REJECT",
+            ),
+            (
+                "proxies:\n  - {name: edge, type: socks5, server: host.example, port: 1080, dialer-proxy: OnlyDirect}\nproxy-groups:\n  - {name: OnlyDirect, type: select, proxies: [DIRECT]}\nrules: ['MATCH,edge']",
+                "at least one proxy outbound",
+            ),
+            (nine_hops, "exceeds maximum depth"),
             (
                 "proxies:\n  - {name: edge, type: ssr, server: 127.0.0.1, port: 8388, cipher: aes-256-cfb, password: sec, protocol: origin, obfs: plain}\nrules: ['MATCH,edge']",
                 "not supported",

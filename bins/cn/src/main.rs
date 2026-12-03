@@ -52,7 +52,7 @@ enum Command {
         #[arg(long)]
         tls_ca_cert: Option<PathBuf>,
     },
-    /// Serve profile-defined SOCKS5 TCP CONNECT routing on loopback until interrupted.
+    /// Serve profile-defined Mixed (SOCKS5 + HTTP CONNECT + HTTP) routing on loopback until interrupted.
     Proxy(Proxy),
 }
 

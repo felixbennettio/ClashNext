@@ -4,10 +4,10 @@ use crate::{
     map_connect_error,
     outbound::{
         ConfigError, DialFailure, OutboundTable, RouteAction, SelectionError, TargetAddr,
-        TargetHost,
+        TargetHost, MAX_CHAIN_HOPS,
     },
-    protocols::BoxStream,
-    telemetry::{FailureKind, SessionGuard, Telemetry, TelemetrySnapshot},
+    protocols::{BoxStream, UpstreamEndpoint},
+    telemetry::{FailureKind, NodeLease, SessionGuard, Telemetry, TelemetrySnapshot},
     Host, Reply, Request,
 };
 use arc_swap::ArcSwap;
@@ -18,8 +18,10 @@ use parking_lot::RwLock;
 use rustls::RootCertStore;
 use std::{
     collections::BTreeMap,
+    future::Future,
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -270,8 +272,8 @@ impl ProxyRuntime {
 
         let mut last_failure = Reply::NotAllowed;
         for (node_name, action) in candidates {
-            let started = Instant::now();
-            let dial_res = match action {
+        for (node_name, action) in candidates {
+            match action {
                 RouteAction::Reject => {
                     self.telemetry.record_rejected();
                     return Err(Reply::NotAllowed);
@@ -308,27 +310,149 @@ impl ProxyRuntime {
                         }
                     }
                 }
-                RouteAction::Socks5(upstream) => upstream.connect(target_addr).await,
-                RouteAction::Http(upstream) => upstream.connect(target_addr).await,
-                RouteAction::Trojan(upstream) => upstream.connect(target_addr).await,
-                RouteAction::Shadowsocks(upstream) => upstream.connect(target_addr).await,
-            };
-
-            match dial_res {
-                Ok((stream, local)) => {
-                    let node_metrics = self
-                        .telemetry
-                        .record_node_success(node_name, started.elapsed());
-                    guard.attach_node(node_metrics);
-                    return Ok((stream, local));
-                }
-                Err(DialFailure { reply, kind }) => {
-                    self.telemetry.record_node_failure(node_name, kind);
-                    last_failure = reply;
-                }
+                _ => match self
+                    .dial_route_action(&policy, node_name, action, target_addr, 1)
+                    .await
+                {
+                    Ok((stream, local, leases)) => {
+                        guard.attach_leases(leases);
+                        return Ok((stream, local));
+                    }
+                    Err(DialFailure { reply, .. }) => {
+                        last_failure = reply;
+                    }
+                },
             }
         }
         let _ = FailureKind::TimedOut;
         Err(last_failure)
+    }
+
+    fn dial_route_action<'a>(
+        &'a self,
+        policy: &'a CompiledPolicy,
+        node_name: &'a str,
+        action: &'a RouteAction,
+        target: TargetAddr<'a>,
+        hop_num: usize,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<(BoxStream, Option<SocketAddr>, Vec<NodeLease>), DialFailure>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            if hop_num > MAX_CHAIN_HOPS {
+                return Err(DialFailure {
+                    reply: Reply::GeneralFailure,
+                    kind: FailureKind::ProtocolError,
+                });
+            }
+            let Some(endpoint) = action.upstream_endpoint() else {
+                return Err(DialFailure {
+                    reply: Reply::NotAllowed,
+                    kind: FailureKind::PermissionDenied,
+                });
+            };
+
+            let started = Instant::now();
+            let (transport, local_addr, mut leases) = match endpoint {
+                UpstreamEndpoint::Direct(addr) => match TcpStream::connect(*addr).await {
+                    Ok(tcp) => {
+                        let local = tcp.local_addr().ok();
+                        (Box::new(tcp) as BoxStream, local, Vec::new())
+                    }
+                    Err(err) => {
+                        let reply = map_connect_error(err);
+                        let kind = FailureKind::from_reply(reply, false);
+                        self.telemetry.record_node_failure(node_name, kind);
+                        return Err(DialFailure { reply, kind });
+                    }
+                },
+                UpstreamEndpoint::Detour { via, host, port } => {
+                    let detour_candidates = {
+                        let selections = self.selections.read();
+                        policy
+                            .outbounds
+                            .resolve_candidates(via, &selections, &self.telemetry)
+                    };
+                    if detour_candidates.is_empty() {
+                        let kind = FailureKind::PermissionDenied;
+                        self.telemetry.record_node_failure(node_name, kind);
+                        return Err(DialFailure {
+                            reply: Reply::NotAllowed,
+                            kind,
+                        });
+                    }
+                    let hop_target = TargetAddr {
+                        host: host.as_target_host(),
+                        port: *port,
+                    };
+                    let mut last_err = DialFailure {
+                        reply: Reply::NotAllowed,
+                        kind: FailureKind::PermissionDenied,
+                    };
+                    let mut connected = None;
+                    for (detour_name, detour_action) in detour_candidates {
+                        if matches!(detour_action, RouteAction::Direct | RouteAction::Reject) {
+                            last_err = DialFailure {
+                                reply: Reply::NotAllowed,
+                                kind: FailureKind::PermissionDenied,
+                            };
+                            continue;
+                        }
+                        match self
+                            .dial_route_action(
+                                policy,
+                                detour_name,
+                                detour_action,
+                                hop_target,
+                                hop_num + 1,
+                            )
+                            .await
+                        {
+                            Ok(res) => {
+                                connected = Some(res);
+                                break;
+                            }
+                            Err(df) => {
+                                last_err = df;
+                            }
+                        }
+                    }
+                    match connected {
+                        Some(res) => res,
+                        None => {
+                            self.telemetry.record_node_failure(node_name, last_err.kind);
+                            return Err(last_err);
+                        }
+                    }
+                }
+            };
+
+            let handshake_res = match action {
+                RouteAction::Direct | RouteAction::Reject => unreachable!(),
+                RouteAction::Socks5(u) => u.connect_over_stream(transport, target).await,
+                RouteAction::Http(u) => u.connect_over_stream(transport, target).await,
+                RouteAction::Trojan(u) => u.connect_over_stream(transport, target).await,
+                RouteAction::Shadowsocks(u) => u.connect_over_stream(transport, target).await,
+                RouteAction::Vless(u) => u.connect_over_stream(transport, target).await,
+            };
+
+            match handshake_res {
+                Ok(stream) => {
+                    let lease = self
+                        .telemetry
+                        .record_node_success(node_name, started.elapsed());
+                    leases.push(lease);
+                    Ok((stream, local_addr, leases))
+                }
+                Err(df) => {
+                    self.telemetry.record_node_failure(node_name, df.kind);
+                    Err(df)
+                }
+            }
+        })
     }
 }

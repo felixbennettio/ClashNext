@@ -4,7 +4,7 @@
 
 [![main 的 Rust 和 Apple 持续集成](https://github.com/felixbennettio/ClashNext/actions/workflows/cn-ir.yml/badge.svg?branch=main)](https://github.com/felixbennettio/ClashNext/actions/workflows/cn-ir.yml)
 
-ClashNext 使用 Rust 共享路由核心，并为 Apple 和 Android 提供原生客户端。目前可以检查配置、解释规则命中原因、运行分流 DNS 解析器（支持 `tls://` DoT 加密上游），以及在回环地址通过 `SOCKS5`、`HTTP(S) CONNECT`、`Trojan`、`Shadowsocks AEAD`（`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`）出站及 `Select` / `Fallback` / `UrlTest` 策略组转发 TCP `CONNECT` 会话，具备 Fake-IP 域名还原、实时遥测与不断流原子热重载。Apple 宿主已嵌入单对端 WireGuard 扩展，仅为一个私有 IPv4 主机（`/32`）设置路由。**尚未在已签名的 Mac 或 iPhone 上验证系统 VPN 转发。** 能导入某种未实现协议的节点，不等于已经能用该协议转发流量。
+ClashNext 使用 Rust 共享路由核心，并为 Apple 和 Android 提供原生客户端。目前可以检查与互转静态 Clash/Surge/Sing-box 配置、编译并内存映射 `CNRB` v1 二进制规则索引、解释规则命中原因、运行分流 DNS 解析器（支持 `tls://` DoT 加密上游），以及在回环 Mixed（`SOCKS5` + `HTTP CONNECT` + 明文 HTTP）同端口监听器上通过 `SOCKS5`、`HTTP(S) CONNECT`、`Trojan`、`Shadowsocks AEAD`（`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`）、`VLESS`（TCP/TLS）出站、`dialer-proxy`（`detour`）多跳代理链及 `Select` / `Fallback` / `UrlTest` 策略组转发会话，具备 Fake-IP 域名还原、逐跳实时遥测与不断流原子热重载。Apple 宿主已嵌入单对端 WireGuard 扩展，仅为一个私有 IPv4 主机（`/32`）设置路由。**尚未在已签名的 Mac 或 iPhone 上验证系统 VPN 转发。** 能导入某种未实现协议或传输层的节点，不等于已经能用该节点转发流量。
 
 ## 使用命令行
 
@@ -12,10 +12,12 @@ ClashNext 使用 Rust 共享路由核心，并为 Apple 和 Android 提供原生
 
 ```bash
 cn why example.org --profile profile.yaml
+cn compile-rules --profile profile.yaml --output rules.cnrb
+cn why example.org --cnrb rules.cnrb
+cn convert --profile profile.yaml --from clash --to singbox --output config.json
 ```
 
-`why` 按顺序匹配静态规则，以 JSON 返回结果，不会为域名自行发起 DNS 查询。遇到需要地址的 IP 规则时可传 `--ip`。本例的最小配置为 `rules: ['DOMAIN,example.org,DIRECT', 'MATCH,REJECT']`。
-
+`why` 按顺序匹配静态规则并以 JSON 返回结果（`--cnrb` 直接映射并做 SHA-256 完整性校验后求值，`--format` 支持 `clash`、`surge`、`singbox`），不会为域名自行发起 DNS 查询；`convert` 支持静态 Clash/Surge/Sing-box 配置向 Clash YAML 或 Sing-box JSON 转换。遇到需要地址的 IP 规则时可传 `--ip`。
 ```bash
 cn dns --profile profile.yaml
 ```
@@ -37,7 +39,7 @@ dns:
 cn proxy --profile profile.yaml --listen 127.0.0.1:1080 --enable-dns --control 127.0.0.1:9091
 ```
 
-`proxy` 仅监听回环地址，使用与 `why` 一致的有序规则路由 TCP `CONNECT` 请求。当前支持 `socks5`、`http`（明文或 TLS）、`trojan`（TLS）、`ss`（`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`）节点、`select` / `fallback` / `url-test` 策略组、回环 `DIRECT` 与 `REJECT`。启用 `--enable-dns` 时共享 Fake-IP 映射并按分流策略执行 `IP-CIDR` 按需解析；启用 `--control` 时支持回环查询 `stats`、切换 `select` 策略组及无损原子 `reload`。
+`proxy` 仅监听回环地址，同端口自动识别 `SOCKS5`、`HTTP CONNECT` 与明文 HTTP 代理请求，并使用与 `why` 一致的有序规则路由流量。当前支持 `socks5`、`http`（明文或 TLS）、`trojan`（TLS）、`ss`（`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`）、`vless`（TCP 或 TLS）节点、`dialer-proxy`（`detour`）无环多跳代理链、`select` / `fallback` / `url-test` 策略组、回环 `DIRECT` 与 `REJECT`。启用 `--enable-dns` 时共享 Fake-IP 映射并按分流策略执行 `IP-CIDR` 按需解析；启用 `--control` 时支持回环查询 `stats`、切换 `select` 策略组及无损原子 `reload`。
 ## 各平台运行截图
 
 | iPhone 模拟器 | macOS 窗口 | Android 模拟器 |
@@ -49,7 +51,7 @@ cn proxy --profile profile.yaml --listen 127.0.0.1:1080 --enable-dns --control 1
 
 ## 代码仓库与验证
 
-[Rust 工作区](Cargo.toml)包括 `cn-ir`（配置导入及覆写）、`cn-rules`（有序规则匹配）、`cn-dns`（Fake-IP 与 UDP/TCP/DoT 分流解析）、`cn-mesh`（WireGuard）、`cn-dataplane`（回环 SOCKS5 监听、策略组、遥测、热重载及 SOCKS5/HTTP(S)/Trojan/SS-AEAD 出站）、`cn-ffi`（原生调用接口）、`cn-sync`（离线加密）和 [`bins/cn`](bins/cn)。原生工程位于 [`apps/apple`](apps/apple) 与 [`apps/android`](apps/android)。
+[Rust 工作区](Cargo.toml)包括 `cn-ir`（Clash/Surge/Sing-box 导入、双向互转及覆写）、`cn-rules`（有序规则匹配与 `CNRB` v1 `memmap2` 索引）、`cn-dns`（Fake-IP 与 UDP/TCP/DoT 分流解析）、`cn-mesh`（WireGuard）、`cn-dataplane`（回环 Mixed 监听、`dialer-proxy` 多跳链、策略组、遥测、热重载及 SOCKS5/HTTP(S)/Trojan/SS-AEAD/VLESS 出站）、`cn-ffi`（原生调用接口）、`cn-sync`（离线加密）和 [`bins/cn`](bins/cn)。原生工程位于 [`apps/apple`](apps/apple) 与 [`apps/android`](apps/android)。
 
 | 工作流 | 验证内容 | 运行记录 |
 |---|---|---|

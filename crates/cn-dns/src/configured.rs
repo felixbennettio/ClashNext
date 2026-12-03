@@ -1,14 +1,26 @@
 use crate::{
     normalize_domain,
-    resolver::exchange,
+    resolver::{
+        exchange_endpoint, query_first_ip, tls_connector_from_roots, webpki_root_store,
+        UpstreamEndpoint,
+    },
     wire::{self, Action},
-    DnsClassifier, DnsRoute, FakeIpAllocator,
+    DnsClassifier, DnsRoute, FakeIpAllocator, InvalidDomain, IpFamily,
 };
 use cn_ir::model::DnsConfig;
-use hickory_proto::op::{Message, MessageType};
+use hickory_proto::{
+    op::{Message, MessageType},
+    rr::RecordType,
+};
+use parking_lot::Mutex;
+use rustls::RootCertStore;
 use std::{
     io,
     net::{IpAddr, SocketAddr},
+    sync::{
+        atomic::{AtomicU16, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tokio::{
@@ -17,32 +29,24 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
+use tokio_rustls::TlsConnector;
 
 fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
 }
-fn endpoint(raw: &str) -> io::Result<SocketAddr> {
-    let raw = raw.strip_prefix("udp://").unwrap_or(raw);
-    let addr = raw
-        .parse::<SocketAddr>()
-        .or_else(|_| raw.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
-        .map_err(|_| invalid("DNS upstream requires a numeric UDP endpoint"))?;
-    if addr.port() == 0 || addr.ip().is_unspecified() || addr.ip().is_multicast() {
-        return Err(invalid("invalid DNS upstream address"));
-    }
-    Ok(addr)
-}
-fn single(raw: &[String]) -> io::Result<SocketAddr> {
+
+fn single(raw: &[String], tls: &TlsConnector) -> io::Result<UpstreamEndpoint> {
     let [s] = raw else {
-        return Err(invalid("expected one UDP nameserver per route"));
+        return Err(invalid("expected one DNS nameserver per route"));
     };
-    endpoint(s)
+    UpstreamEndpoint::parse(s, tls)
 }
 
 struct Bypass {
     suffix: bool,
     labels: Vec<String>,
 }
+
 impl Bypass {
     fn parse(s: &str) -> io::Result<Self> {
         let (suffix, s) = s.strip_prefix("+.").map_or((false, s), |v| (true, v));
@@ -61,6 +65,7 @@ impl Bypass {
             .collect::<io::Result<Vec<_>>>()?;
         Ok(Self { suffix, labels })
     }
+
     fn matches(&self, name: &str) -> bool {
         let mut actual = name.trim_end_matches('.').rsplit('.');
         for expected in self.labels.iter().rev() {
@@ -75,17 +80,22 @@ impl Bypass {
 
 pub struct ConfiguredDns {
     listen: SocketAddr,
-    magic: Option<SocketAddr>,
-    domestic: SocketAddr,
-    upstream: SocketAddr,
+    magic: Option<UpstreamEndpoint>,
+    domestic: UpstreamEndpoint,
+    upstream: UpstreamEndpoint,
     classifier: DnsClassifier,
     pool: FakeIpAllocator,
     filters: Vec<Bypass>,
     fake: bool,
     ipv6: bool,
 }
+
 impl ConfiguredDns {
     pub fn from_config(c: &DnsConfig) -> io::Result<Self> {
+        Self::from_config_with_roots(c, webpki_root_store())
+    }
+
+    pub fn from_config_with_roots(c: &DnsConfig, roots: RootCertStore) -> io::Result<Self> {
         if !c.enable {
             return Err(invalid("profile DNS is disabled"));
         }
@@ -99,10 +109,21 @@ impl ConfiguredDns {
         if !listen.ip().is_loopback() {
             return Err(invalid("DNS listener must be loopback"));
         }
-        let upstream = single(&c.proxy_nameservers)?;
-        let domestic = single(&c.direct_nameservers)?;
-        let magic = c.magic_nameserver.as_deref().map(endpoint).transpose()?;
-        if [Some(upstream), Some(domestic), magic].contains(&Some(listen)) {
+        let tls_connector = tls_connector_from_roots(roots)?;
+        let upstream = single(&c.proxy_nameservers, &tls_connector)?;
+        let domestic = single(&c.direct_nameservers, &tls_connector)?;
+        let magic = c
+            .magic_nameserver
+            .as_deref()
+            .map(|raw| UpstreamEndpoint::parse(raw, &tls_connector))
+            .transpose()?;
+        if [
+            Some(upstream.socket_addr()),
+            Some(domestic.socket_addr()),
+            magic.as_ref().map(UpstreamEndpoint::socket_addr),
+        ]
+        .contains(&Some(listen))
+        {
             return Err(invalid("DNS upstream points to listener"));
         }
         let classifier = DnsClassifier::new(&c.tailscale_magic_domain, &c.domestic_suffixes)
@@ -134,37 +155,66 @@ impl ConfiguredDns {
             ipv6: c.ipv6,
         })
     }
+
+    pub fn into_shared(self) -> SharedDns {
+        SharedDns(Arc::new(SharedDnsInner {
+            listen: self.listen,
+            magic: self.magic,
+            domestic: self.domestic,
+            upstream: self.upstream,
+            classifier: self.classifier,
+            pool: Mutex::new(self.pool),
+            filters: self.filters,
+            fake: self.fake,
+            ipv6: self.ipv6,
+            next_query_id: AtomicU16::new(1),
+        }))
+    }
+
     pub async fn resolve(&mut self, q: &[u8]) -> io::Result<Vec<u8>> {
         let (prep, request) = self.prepare(q)?;
         prep.finish(q, &request).await
     }
+
     fn prepare(&mut self, q: &[u8]) -> io::Result<(Prepared, Message)> {
         let request = wire::parse_request(q).map_err(|_| invalid("invalid DNS request"))?;
-        let action = wire::handle_policy(q, &request, &self.classifier, &mut self.pool, self.ipv6, |name| {
-            self.fake && !self.filters.iter().any(|f| f.matches(name))
-        })
+        let filters = &self.filters;
+        let fake = self.fake;
+        let action = wire::handle_policy(
+            q,
+            &request,
+            &self.classifier,
+            &mut self.pool,
+            self.ipv6,
+            |name| fake && !filters.iter().any(|f| f.matches(name)),
+        )
         .map_err(|_| invalid("invalid DNS request"))?;
         match action {
             Action::Reply(r) => Ok((Prepared::Reply(r), request)),
             Action::Forward(route, _) => {
                 let endpoint = match route {
-                    DnsRoute::Upstream => self.upstream,
-                    DnsRoute::Domestic => self.domestic,
+                    DnsRoute::Upstream => self.upstream.clone(),
+                    DnsRoute::Domestic => self.domestic.clone(),
                     DnsRoute::MagicDns => self
                         .magic
+                        .clone()
                         .ok_or_else(|| invalid("no MagicDNS resolver configured"))?,
                 };
                 Ok((Prepared::Forward(endpoint), request))
             }
         }
     }
+
     pub async fn bind(&self) -> io::Result<UdpSocket> {
-        let s = UdpSocket::bind(self.listen).await?;
-        if [Some(self.upstream), Some(self.domestic), self.magic].contains(&Some(s.local_addr()?)) {
-            return Err(invalid("DNS upstream points to listener"));
-        }
-        Ok(s)
+        bind_checked(
+            self.listen,
+            &self.upstream,
+            &self.domestic,
+            self.magic.as_ref(),
+        )
+        .await
     }
+
     pub async fn bind_pair(&self) -> io::Result<(UdpSocket, TcpListener)> {
         let udp = self.bind().await?;
         let tcp = TcpListener::bind(udp.local_addr()?).await?;
@@ -172,44 +222,172 @@ impl ConfiguredDns {
     }
 
     pub async fn serve(self, udp: UdpSocket, tcp: TcpListener) -> io::Result<()> {
-        use std::sync::{Arc, Mutex};
+        self.into_shared().serve(udp, tcp).await
+    }
+}
+
+struct SharedDnsInner {
+    listen: SocketAddr,
+    magic: Option<UpstreamEndpoint>,
+    domestic: UpstreamEndpoint,
+    upstream: UpstreamEndpoint,
+    classifier: DnsClassifier,
+    pool: Mutex<FakeIpAllocator>,
+    filters: Vec<Bypass>,
+    fake: bool,
+    ipv6: bool,
+    next_query_id: AtomicU16,
+}
+
+#[derive(Clone)]
+pub struct SharedDns(Arc<SharedDnsInner>);
+
+impl SharedDns {
+    pub fn from_config(c: &DnsConfig) -> io::Result<Self> {
+        Ok(ConfiguredDns::from_config(c)?.into_shared())
+    }
+
+    pub fn from_config_with_roots(c: &DnsConfig, roots: RootCertStore) -> io::Result<Self> {
+        Ok(ConfiguredDns::from_config_with_roots(c, roots)?.into_shared())
+    }
+
+    /// Looks up the canonical hostname assigned to `ip` in the Fake-IP pool, if any.
+    pub fn lookup_fake_ip_domain(&self, ip: IpAddr) -> Option<String> {
+        self.0.pool.lock().lookup_domain(ip).map(str::to_owned)
+    }
+
+    /// Allocates or refreshes a Fake-IP mapping in the shared pool.
+    pub fn allocate_fake_ip(&self, domain: &str, family: IpFamily) -> Result<IpAddr, InvalidDomain> {
+        self.0.pool.lock().allocate(domain, family)
+    }
+
+    /// Resolves a hostname to a real IP address strictly through the route selected
+    /// by [`DnsClassifier`], never falling back across domestic/upstream/MagicDNS routes.
+    pub async fn resolve_ip_for_routing(&self, domain: &str) -> io::Result<Option<IpAddr>> {
+        let normalized = normalize_domain(domain).map_err(|_| invalid("invalid DNS hostname"))?;
+        let route = self.0.classifier.classify_suffix(&normalized);
+        let endpoint = match route {
+            DnsRoute::Upstream => &self.0.upstream,
+            DnsRoute::Domestic => &self.0.domestic,
+            DnsRoute::MagicDns => self
+                .0
+                .magic
+                .as_ref()
+                .ok_or_else(|| invalid("no MagicDNS resolver configured"))?,
+        };
+        let qid_v4 = self.0.next_query_id.fetch_add(1, Ordering::Relaxed);
+        if let Some(v4) = query_first_ip(
+            endpoint,
+            &normalized,
+            RecordType::A,
+            qid_v4,
+            Duration::from_secs(2),
+        )
+        .await?
+        {
+            return Ok(Some(v4));
+        }
+        if self.0.ipv6 {
+            let qid_v6 = self.0.next_query_id.fetch_add(1, Ordering::Relaxed);
+            if let Some(v6) = query_first_ip(
+                endpoint,
+                &normalized,
+                RecordType::AAAA,
+                qid_v6,
+                Duration::from_secs(2),
+            )
+            .await?
+            {
+                return Ok(Some(v6));
+            }
+        }
+        Ok(None)
+    }
+
+    pub async fn bind_pair(&self) -> io::Result<(UdpSocket, TcpListener)> {
+        let udp = bind_checked(
+            self.0.listen,
+            &self.0.upstream,
+            &self.0.domestic,
+            self.0.magic.as_ref(),
+        )
+        .await?;
+        let tcp = TcpListener::bind(udp.local_addr()?).await?;
+        Ok((udp, tcp))
+    }
+
+    fn prepare(&self, q: &[u8]) -> io::Result<(Prepared, Message)> {
+        let request = wire::parse_request(q).map_err(|_| invalid("invalid DNS request"))?;
+        let action = {
+            let mut pool = self.0.pool.lock();
+            wire::handle_policy(
+                q,
+                &request,
+                &self.0.classifier,
+                &mut pool,
+                self.0.ipv6,
+                |name| self.0.fake && !self.0.filters.iter().any(|f| f.matches(name)),
+            )
+        }
+        .map_err(|_| invalid("invalid DNS request"))?;
+        match action {
+            Action::Reply(r) => Ok((Prepared::Reply(r), request)),
+            Action::Forward(route, _) => {
+                let endpoint = match route {
+                    DnsRoute::Upstream => self.0.upstream.clone(),
+                    DnsRoute::Domestic => self.0.domestic.clone(),
+                    DnsRoute::MagicDns => self
+                        .0
+                        .magic
+                        .clone()
+                        .ok_or_else(|| invalid("no MagicDNS resolver configured"))?,
+                };
+                Ok((Prepared::Forward(endpoint), request))
+            }
+        }
+    }
+
+    pub async fn serve(self, udp: UdpSocket, tcp: TcpListener) -> io::Result<()> {
         if !udp.local_addr()?.ip().is_loopback() || udp.local_addr()? != tcp.local_addr()? {
             return Err(invalid("expected matching loopback DNS listeners"));
         }
-        let state = Arc::new(Mutex::new(self));
         let udp = Arc::new(udp);
         let mut jobs = JoinSet::new();
         let mut buf = vec![0; 65535];
         loop {
             tokio::select! {
                 Some(_) = jobs.join_next(), if !jobs.is_empty() => {},
-                packet = udp.recv_from(&mut buf), if jobs.len()<64 => {
-                    let (n,client)=packet?;
-                    if !client.ip().is_loopback(){continue;}
-                    let query=&buf[..n];
-                    let prep=state.lock().unwrap().prepare(query);
-                    if let Ok((prep,request))=prep {
-                        let socket=udp.clone(); let query=query.to_vec();
+                packet = udp.recv_from(&mut buf), if jobs.len() < 64 => {
+                    let (n, client) = packet?;
+                    if !client.ip().is_loopback() { continue; }
+                    let query = &buf[..n];
+                    let prep = self.prepare(query);
+                    if let Ok((prep, request)) = prep {
+                        let socket = udp.clone();
+                        let query = query.to_vec();
                         jobs.spawn(async move {
-                            let reply=prep.finish(&query, &request).await?;
-                            socket.send_to(&udp_reply(&request,reply)?,client).await?;
-                            Ok::<_,io::Error>(())
+                            let reply = prep.finish(&query, &request).await?;
+                            socket.send_to(&udp_reply(&request, reply)?, client).await?;
+                            Ok::<_, io::Error>(())
                         });
                     }
                 },
-                connection = tcp.accept(), if jobs.len()<64 => {
-                    let (mut stream,client)=connection?;
-                    if !client.ip().is_loopback(){continue;}
-                    let state=state.clone();
+                connection = tcp.accept(), if jobs.len() < 64 => {
+                    let (mut stream, client) = connection?;
+                    if !client.ip().is_loopback() { continue; }
+                    let state = self.clone();
                     jobs.spawn(async move {
                         timeout(Duration::from_secs(5), async {
-                            let n=stream.read_u16().await? as usize;
-                            if !(12..=65507).contains(&n){return Err(invalid("invalid DNS frame length"));}
-                            let mut query=vec![0;n]; stream.read_exact(&mut query).await?;
-                            let (prep, request)=state.lock().unwrap().prepare(&query)?;
-                            let reply=prep.finish(&query, &request).await?;
-                            write_frame(&mut stream,&reply).await
-                        }).await.map_err(|_|io::ErrorKind::TimedOut)?
+                            let n = stream.read_u16().await? as usize;
+                            if !(12..=65507).contains(&n) {
+                                return Err(invalid("invalid DNS frame length"));
+                            }
+                            let mut query = vec![0; n];
+                            stream.read_exact(&mut query).await?;
+                            let (prep, request) = state.prepare(&query)?;
+                            let reply = prep.finish(&query, &request).await?;
+                            write_frame(&mut stream, &reply).await
+                        }).await.map_err(|_| io::ErrorKind::TimedOut)?
                     });
                 },
             }
@@ -217,26 +395,51 @@ impl ConfiguredDns {
     }
 }
 
+async fn bind_checked(
+    listen: SocketAddr,
+    upstream: &UpstreamEndpoint,
+    domestic: &UpstreamEndpoint,
+    magic: Option<&UpstreamEndpoint>,
+) -> io::Result<UdpSocket> {
+    let s = UdpSocket::bind(listen).await?;
+    let actual = s.local_addr()?;
+    if [
+        Some(upstream.socket_addr()),
+        Some(domestic.socket_addr()),
+        magic.map(UpstreamEndpoint::socket_addr),
+    ]
+    .contains(&Some(actual))
+    {
+        return Err(invalid("DNS upstream points to listener"));
+    }
+    Ok(s)
+}
+
 enum Prepared {
     Reply(Vec<u8>),
-    Forward(SocketAddr),
+    Forward(UpstreamEndpoint),
 }
+
 impl Prepared {
     async fn finish(self, query: &[u8], request: &Message) -> io::Result<Vec<u8>> {
         match self {
             Self::Reply(r) => Ok(r),
-            Self::Forward(endpoint) => timeout(Duration::from_secs(2), exchange(endpoint, query, request))
-                .await
-                .map_err(|_| io::ErrorKind::TimedOut)?,
+            Self::Forward(endpoint) => {
+                timeout(Duration::from_secs(2), exchange_endpoint(&endpoint, query, request))
+                    .await
+                    .map_err(|_| io::ErrorKind::TimedOut)?
+            }
         }
     }
 }
+
 async fn write_frame(stream: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
     stream
         .write_u16(u16::try_from(bytes.len()).map_err(|_| invalid("oversized DNS response"))?)
         .await?;
     stream.write_all(bytes).await
 }
+
 fn udp_reply(request: &Message, reply: Vec<u8>) -> io::Result<Vec<u8>> {
     let limit = request
         .extensions()

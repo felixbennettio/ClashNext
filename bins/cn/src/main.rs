@@ -1,13 +1,18 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use cn_dataplane::{runtime::ProxyRuntime, Limits, Socks5Server};
+use cn_dns::{
+    configured::{ConfiguredDns, SharedDns},
+    resolver::webpki_root_store,
+};
 use cn_ir::{clash::import_clash_yaml, model::IrProfile, surge::import_surge_conf};
 use cn_rules::{Decision, Query, RuleTable};
+use rustls::{pki_types::CertificateDer, RootCertStore};
 use serde_json::{json, Value};
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
     time::Duration,
@@ -33,6 +38,9 @@ enum Command {
     Dns {
         #[arg(long)]
         profile: PathBuf,
+        /// Optional additional DER root CA certificate for `tls://` upstreams.
+        #[arg(long)]
+        tls_ca_cert: Option<PathBuf>,
     },
     /// Serve profile-defined SOCKS5 TCP CONNECT routing on loopback until interrupted.
     Proxy(Proxy),
@@ -73,6 +81,12 @@ struct Proxy {
     /// Optional loopback JSON-line control socket (`stats`, `select`, `reload`).
     #[arg(long)]
     control: Option<SocketAddr>,
+    /// Also bind the profile's loopback DNS listener and share its Fake-IP/split-DNS state with the proxy.
+    #[arg(long)]
+    enable_dns: bool,
+    /// Optional additional DER root CA certificate for `tls://` DNS upstreams.
+    #[arg(long)]
+    tls_ca_cert: Option<PathBuf>,
 }
 
 fn load_ir(format: Format, text: &str) -> Result<IrProfile, String> {
@@ -81,6 +95,20 @@ fn load_ir(format: Format, text: &str) -> Result<IrProfile, String> {
         Format::Surge => import_surge_conf(text),
     }
     .map_err(|e| e.to_string())
+}
+
+fn load_root_store(ca_der_path: Option<&Path>) -> Result<RootCertStore, String> {
+    let mut roots = webpki_root_store();
+    if let Some(path) = ca_der_path {
+        let bytes = fs::read(path).map_err(|_| "cannot read TLS CA certificate".to_string())?;
+        if bytes.is_empty() || bytes.len() > 1024 * 1024 {
+            return Err("invalid TLS CA certificate size".into());
+        }
+        roots
+            .add(CertificateDer::from(bytes))
+            .map_err(|_| "invalid DER TLS CA certificate".to_string())?;
+    }
+    Ok(roots)
 }
 
 fn explain(args: &Why, text: &str) -> Result<Value, String> {
@@ -113,7 +141,7 @@ fn explain(args: &Why, text: &str) -> Result<Value, String> {
     })
 }
 
-fn read_profile(path: &std::path::Path) -> Result<String, String> {
+fn read_profile(path: &Path) -> Result<String, String> {
     const MAX: u64 = 8 * 1024 * 1024;
     let file = File::open(path).map_err(|_| "cannot open profile")?;
     let mut bytes = Vec::new();
@@ -200,9 +228,13 @@ async fn serve_control(
 fn run() -> Result<Option<Value>, String> {
     match Cli::parse().command {
         Command::Why(args) => explain(&args, &read_profile(&args.profile)?).map(Some),
-        Command::Dns { profile } => {
+        Command::Dns {
+            profile,
+            tls_ca_cert,
+        } => {
             let ir = import_clash_yaml(&read_profile(&profile)?).map_err(|e| e.to_string())?;
-            let dns = cn_dns::configured::ConfiguredDns::from_config(&ir.dns)
+            let roots = load_root_store(tls_ca_cert.as_deref())?;
+            let dns = ConfiguredDns::from_config_with_roots(&ir.dns, roots)
                 .map_err(|e| e.to_string())?;
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -228,6 +260,15 @@ fn run() -> Result<Option<Value>, String> {
                 }
             }
             let runtime = ProxyRuntime::from_profile(&ir).map_err(|e| e.to_string())?;
+            let shared_dns = if args.enable_dns {
+                let roots = load_root_store(args.tls_ca_cert.as_deref())?;
+                let dns = SharedDns::from_config_with_roots(&ir.dns, roots)
+                    .map_err(|e| e.to_string())?;
+                runtime.attach_dns(Some(dns.clone()));
+                Some(dns)
+            } else {
+                None
+            };
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -250,14 +291,43 @@ fn run() -> Result<Option<Value>, String> {
                         }
                         None => None,
                     };
-                    let ready = match &control_listener {
-                        Some(ctrl) => json!({
-                            "listening": proxy_bound.to_string(),
-                            "control": ctrl.local_addr()?.to_string(),
-                        }),
-                        None => json!({"listening": proxy_bound.to_string()}),
+                    let dns_pair = match &shared_dns {
+                        Some(dns) => {
+                            let (udp, tcp) = dns.bind_pair().await?;
+                            let dns_addr = udp.local_addr()?;
+                            if dns_addr == proxy_bound
+                                || control_listener
+                                    .as_ref()
+                                    .and_then(|c| c.local_addr().ok())
+                                    == Some(dns_addr)
+                            {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    "DNS listener conflicts with proxy or control listener",
+                                ));
+                            }
+                            Some((udp, tcp, dns_addr))
+                        }
+                        None => None,
                     };
-                    println!("{ready}");
+                    let mut ready = serde_json::Map::new();
+                    ready.insert(
+                        "listening".to_string(),
+                        Value::String(proxy_bound.to_string()),
+                    );
+                    if let Some(ctrl) = &control_listener {
+                        ready.insert(
+                            "control".to_string(),
+                            Value::String(ctrl.local_addr()?.to_string()),
+                        );
+                    }
+                    if let Some((_, _, dns_addr)) = &dns_pair {
+                        ready.insert(
+                            "dns_listening".to_string(),
+                            Value::String(dns_addr.to_string()),
+                        );
+                    }
+                    println!("{}", Value::Object(ready));
                     io::stdout().flush()?;
                     if let Some(ctrl) = control_listener {
                         let ctrl_runtime = Arc::clone(&runtime);
@@ -265,6 +335,11 @@ fn run() -> Result<Option<Value>, String> {
                         let format = args.format;
                         tokio::spawn(async move {
                             let _ = serve_control(ctrl, ctrl_runtime, profile_path, format).await;
+                        });
+                    }
+                    if let (Some(dns), Some((udp, tcp, _))) = (shared_dns, dns_pair) {
+                        tokio::spawn(async move {
+                            let _ = dns.serve(udp, tcp).await;
                         });
                     }
                     server.serve(std::future::pending()).await

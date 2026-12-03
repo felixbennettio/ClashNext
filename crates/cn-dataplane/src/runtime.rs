@@ -1,4 +1,4 @@
-//! Atomic policy hot-reload (`ArcSwap`) and stateful group/telemetry coordinator.
+//! Atomic policy hot-reload (`ArcSwap`), DNS/Fake-IP integration, and stateful group/telemetry coordinator.
 
 use crate::{
     map_connect_error,
@@ -10,10 +10,9 @@ use crate::{
     Host, Reply, Request,
 };
 use arc_swap::ArcSwap;
+use cn_dns::configured::SharedDns;
 use cn_ir::model::IrProfile;
-use cn_rules::{
-    CompileError as RuleCompileError, Decision, Query, RuleTable,
-};
+use cn_rules::{CompileError as RuleCompileError, Decision, Query, RuleTable};
 use parking_lot::RwLock;
 use std::{
     collections::BTreeMap,
@@ -43,6 +42,7 @@ pub struct CompiledPolicy {
 pub struct ProxyRuntime {
     policy: ArcSwap<CompiledPolicy>,
     selections: RwLock<BTreeMap<String, String>>,
+    dns: RwLock<Option<SharedDns>>,
     telemetry: Arc<Telemetry>,
     listener_addr: RwLock<Option<SocketAddr>>,
 }
@@ -55,6 +55,7 @@ impl ProxyRuntime {
         Arc::new(Self {
             policy: ArcSwap::from_pointee(CompiledPolicy { rules, outbounds }),
             selections: RwLock::new(selections),
+            dns: RwLock::new(None),
             telemetry,
             listener_addr: RwLock::new(None),
         })
@@ -72,6 +73,23 @@ impl ProxyRuntime {
         Ok(Self::new(rules, outbounds))
     }
 
+    pub fn from_profile_with_dns(
+        profile: &IrProfile,
+        dns: SharedDns,
+    ) -> Result<Arc<Self>, RuntimeError> {
+        let runtime = Self::from_profile(profile)?;
+        runtime.attach_dns(Some(dns));
+        Ok(runtime)
+    }
+
+    pub fn attach_dns(&self, dns: Option<SharedDns>) {
+        *self.dns.write() = dns;
+    }
+
+    pub fn dns(&self) -> Option<SharedDns> {
+        self.dns.read().clone()
+    }
+
     pub(crate) fn bind_listener(&self, listener: SocketAddr) -> io::Result<()> {
         self.policy.load().outbounds.ensure_not_listener(listener)?;
         *self.listener_addr.write() = Some(listener);
@@ -79,8 +97,8 @@ impl ProxyRuntime {
     }
 
     /// Atomically compiles and swaps in a new `IrProfile` without interrupting
-    /// active TCP sessions. If validation fails, the previous snapshot and
-    /// group selections remain untouched.
+    /// active TCP sessions or dropping Fake-IP mappings. If validation fails,
+    /// the previous snapshot and group selections remain untouched.
     pub fn reload_profile(&self, profile: &IrProfile) -> Result<(), RuntimeError> {
         if profile.allow_lan {
             return Err(RuntimeError::Outbound(ConfigError::new(
@@ -98,7 +116,6 @@ impl ProxyRuntime {
         {
             let mut selections = self.selections.write();
             let mut next = outbounds.default_selections();
-            // Preserve runtime manual selections that remain valid members unless overridden.
             for (group, previous_member) in selections.iter() {
                 if outbounds.validate_selection(group, previous_member).is_ok() {
                     if let Some(ir_group) = profile.find_group(group) {
@@ -143,7 +160,19 @@ impl ProxyRuntime {
         guard: &mut SessionGuard,
     ) -> Result<TcpStream, Reply> {
         let policy = self.policy.load_full();
-        let (domain, destination) = match &request.host {
+        let dns = self.dns.read().clone();
+
+        // Step 1: If the inbound target is a synthetic Fake-IP, recover its original domain
+        // before rule evaluation and upstream proxy dialing.
+        let effective_host = match request.host {
+            Host::Ip(ip) => match dns.as_ref().and_then(|d| d.lookup_fake_ip_domain(ip)) {
+                Some(recovered) => Host::Domain(recovered),
+                None => Host::Ip(ip),
+            },
+            Host::Domain(name) => Host::Domain(name),
+        };
+
+        let (domain, mut destination) = match &effective_host {
             Host::Ip(ip) => (None, Some(*ip)),
             Host::Domain(name) => {
                 let ip = name
@@ -154,7 +183,8 @@ impl ProxyRuntime {
                 (Some(name.as_str()), ip)
             }
         };
-        let decision = policy.rules.evaluate(&Query {
+
+        let mut decision = policy.rules.evaluate(&Query {
             domain,
             destination,
             dst_port: Some(request.port),
@@ -162,6 +192,33 @@ impl ProxyRuntime {
             network: Some("tcp"),
             ..Query::default()
         });
+
+        // Step 2: If an IP-CIDR rule requires an address (`NeedsAddress`), resolve on demand
+        // strictly along the domain's classified split-DNS route (never leaking across routes).
+        if matches!(decision, Decision::NeedsAddress { .. }) {
+            let (Some(domain_name), Some(dns_handle)) = (domain, dns.as_ref()) else {
+                self.telemetry.record_rejected();
+                return Err(Reply::NotAllowed);
+            };
+            match dns_handle.resolve_ip_for_routing(domain_name).await {
+                Ok(Some(resolved_ip)) => {
+                    destination = Some(resolved_ip);
+                    decision = policy.rules.evaluate(&Query {
+                        domain,
+                        destination,
+                        dst_port: Some(request.port),
+                        src_port: Some(src_port),
+                        network: Some("tcp"),
+                        ..Query::default()
+                    });
+                }
+                Ok(None) | Err(_) => {
+                    self.telemetry.record_rejected();
+                    return Err(Reply::HostUnreachable);
+                }
+            }
+        }
+
         let Decision::Matched { target, .. } = decision else {
             self.telemetry.record_rejected();
             return Err(Reply::NotAllowed);
@@ -178,7 +235,7 @@ impl ProxyRuntime {
             return Err(Reply::NotAllowed);
         }
 
-        let target_addr = match &request.host {
+        let target_addr = match &effective_host {
             Host::Ip(ip) => TargetAddr {
                 host: TargetHost::Ip(*ip),
                 port: request.port,
@@ -197,15 +254,27 @@ impl ProxyRuntime {
                     return Err(Reply::NotAllowed);
                 }
                 RouteAction::Direct => {
-                    let Some(ip) = destination else {
-                        self.telemetry.record_rejected();
-                        return Err(Reply::HostUnreachable);
+                    let resolved_ip = match (destination, domain, dns.as_ref()) {
+                        (Some(ip), _, _) => ip,
+                        (None, Some(name), Some(dns_handle)) => {
+                            match dns_handle.resolve_ip_for_routing(name).await {
+                                Ok(Some(ip)) => ip,
+                                Ok(None) | Err(_) => {
+                                    self.telemetry.record_rejected();
+                                    return Err(Reply::HostUnreachable);
+                                }
+                            }
+                        }
+                        (None, _, _) => {
+                            self.telemetry.record_rejected();
+                            return Err(Reply::HostUnreachable);
+                        }
                     };
-                    if !ip.is_loopback() {
+                    if !resolved_ip.is_loopback() {
                         self.telemetry.record_rejected();
                         return Err(Reply::NotAllowed);
                     }
-                    match TcpStream::connect(SocketAddr::new(ip, request.port)).await {
+                    match TcpStream::connect(SocketAddr::new(resolved_ip, request.port)).await {
                         Ok(stream) => return Ok(stream),
                         Err(err) => {
                             last_failure = map_connect_error(err);

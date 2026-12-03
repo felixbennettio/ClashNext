@@ -639,3 +639,173 @@ fn live_group_selection_failover_stats_and_hot_reload_work_end_to_end() {
     handle_b.join().unwrap();
     daemon.stop();
 }
+
+#[test]
+fn fake_ip_domain_recovery_and_needs_address_dot_resolution_work_without_domestic_leak() {
+    use cn_dns::test_pki::issue_localhost_chain;
+    use hickory_proto::{
+        op::{Message, MessageType},
+        rr::{rdata::A, RData, Record},
+        serialize::binary::{BinDecodable, BinDecoder},
+    };
+    use std::net::UdpSocket;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::TlsAcceptor;
+
+    let chain = issue_localhost_chain("dot.proxy.test", [51u8; 32], [61u8; 32]);
+    let ca_file =
+        std::env::temp_dir().join(format!("clashnext-proxy-ca-{}.der", std::process::id()));
+    fs::write(&ca_file, &chain.ca_der).unwrap();
+    struct CaGuard(PathBuf);
+    impl Drop for CaGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let _ca_guard = CaGuard(ca_file.clone());
+
+    let domestic_trap = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    domestic_trap.set_nonblocking(true).unwrap();
+    let domestic_addr = domestic_trap.local_addr().unwrap();
+
+    let dot_std = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    dot_std.set_nonblocking(true).unwrap();
+    let dot_addr = dot_std.local_addr().unwrap();
+    let server_cfg = chain.server_config();
+
+    let dot_thread = thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(dot_std).unwrap();
+            let acceptor = TlsAcceptor::from(server_cfg);
+            let (tcp, _) = tokio::time::timeout(WAIT, listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let qlen = usize::from(tls.read_u16().await.unwrap());
+            let mut qbuf = vec![0u8; qlen];
+            tls.read_exact(&mut qbuf).await.unwrap();
+            let mut dec = BinDecoder::new(&qbuf);
+            let req = Message::read(&mut dec).unwrap();
+            let queried_name = req.queries()[0].name().to_ascii();
+            assert_eq!(queried_name.trim_end_matches('.'), "cidr-routed.remote.test");
+            let mut resp = Message::new();
+            resp.set_id(req.id())
+                .set_message_type(MessageType::Response)
+                .set_recursion_desired(true)
+                .set_recursion_available(true)
+                .add_query(req.queries()[0].clone())
+                .add_answer(Record::from_rdata(
+                    req.queries()[0].name().clone(),
+                    60,
+                    RData::A(A(Ipv4Addr::new(203, 0, 113, 9))),
+                ));
+            let bytes = resp.to_vec().unwrap();
+            tls.write_u16(bytes.len() as u16).await.unwrap();
+            tls.write_all(&bytes).await.unwrap();
+            tls.flush().await.unwrap();
+            let _ = tls.shutdown().await;
+        });
+    });
+
+    let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let upstream_port = upstream.local_addr().unwrap().port();
+    let upstream_thread = thread::spawn(move || {
+        let mut seen_domains = Vec::new();
+        for _ in 0..2 {
+            let (mut conn, _) = accept_until(&upstream).unwrap();
+            let mut greet = [0u8; 3];
+            conn.read_exact(&mut greet).unwrap();
+            conn.write_all(&[5, 0]).unwrap();
+            let mut hdr = [0u8; 5];
+            conn.read_exact(&mut hdr).unwrap();
+            assert_eq!(&hdr[..4], &[5, 1, 0, 3], "expected DOMAIN ATYP on upstream");
+            let mut host = vec![0u8; usize::from(hdr[4])];
+            conn.read_exact(&mut host).unwrap();
+            let mut port_buf = [0u8; 2];
+            conn.read_exact(&mut port_buf).unwrap();
+            let host_str = String::from_utf8(host).unwrap();
+            conn.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 1]).unwrap();
+            conn.write_all(host_str.as_bytes()).unwrap();
+            let _ = conn.shutdown(Shutdown::Write);
+            seen_domains.push(host_str);
+        }
+        seen_domains
+    });
+
+    let cfg = profile(
+        "dns-link",
+        &format!(
+            "mixed-port: 0\ndns:\n  enable: true\n  listen: 127.0.0.1:0\n  ipv6: false\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.9.0/24\n  nameserver: ['tls://{dot_addr}#dot.proxy.test']\n  direct-nameserver: ['{domestic_addr}']\n  x-clashnext-domestic-suffixes: [cn]\nproxies:\n  - {{name: secure-socks, type: socks5, server: 127.0.0.1, port: {upstream_port}}}\nrules:\n  - DOMAIN,fakeip.remote.test,secure-socks\n  - IP-CIDR,203.0.113.0/24,secure-socks\n  - MATCH,REJECT\n"
+        ),
+    );
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cn"));
+    cmd.args(["proxy", "--profile"])
+        .arg(&cfg.0)
+        .arg("--enable-dns")
+        .arg("--tls-ca-cert")
+        .arg(&ca_file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut daemon = Server(cmd.spawn().unwrap());
+    let stdout = daemon.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(BufReader::new(stdout).lines().next());
+    });
+    let ready_line = rx.recv_timeout(WAIT).unwrap().unwrap().unwrap();
+    let ready: Value = serde_json::from_str(&ready_line).unwrap();
+    let proxy_addr: SocketAddr = ready["listening"].as_str().unwrap().parse().unwrap();
+    let dns_addr: SocketAddr = ready["dns_listening"].as_str().unwrap().parse().unwrap();
+
+    // Part A: Query `fakeip.remote.test` over UDP DNS -> get synthetic 198.18.9.x -> connect to proxy by IP -> upstream receives recovered domain!
+    let dns_client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    dns_client.set_read_timeout(Some(WAIT)).unwrap();
+    dns_client.connect(dns_addr).unwrap();
+    let mut dns_q = vec![0x91, 0x02, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in "fakeip.remote.test".split('.') {
+        dns_q.push(label.len() as u8);
+        dns_q.extend_from_slice(label.as_bytes());
+    }
+    dns_q.extend_from_slice(&[0, 0, 1, 0, 1]);
+    dns_client.send(&dns_q).unwrap();
+    let mut dns_ans = [0u8; 512];
+    let n = dns_client.recv(&mut dns_ans).unwrap();
+    let fake_v4: [u8; 4] = dns_ans[n - 4..n].try_into().unwrap();
+    assert_eq!(&fake_v4[..3], &[198, 18, 9]);
+
+    let mut atyp_ipv4 = vec![1u8];
+    atyp_ipv4.extend_from_slice(&fake_v4);
+    let (mut c1, rep1) = socks5_connect(proxy_addr, &atyp_ipv4, 443);
+    assert_eq!(rep1, 0);
+    let mut echoed1 = String::new();
+    c1.read_to_string(&mut echoed1).unwrap();
+    assert_eq!(echoed1, "fakeip.remote.test");
+
+    // Part B: Connect to `cidr-routed.remote.test` -> hits `IP-CIDR,203.0.113.0/24,secure-socks` (`NeedsAddress`) -> resolves via DoT without touching domestic resolver!
+    let (mut c2, rep2) =
+        socks5_connect(proxy_addr, &domain_wire("cidr-routed.remote.test"), 443);
+    assert_eq!(rep2, 0);
+    let mut echoed2 = String::new();
+    c2.read_to_string(&mut echoed2).unwrap();
+    assert_eq!(echoed2, "cidr-routed.remote.test");
+
+    assert_eq!(
+        domestic_trap.recv(&mut [0u8; 16]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        upstream_thread.join().unwrap(),
+        vec![
+            "fakeip.remote.test".to_string(),
+            "cidr-routed.remote.test".to_string()
+        ]
+    );
+    dot_thread.join().unwrap();
+    daemon.stop();
+}

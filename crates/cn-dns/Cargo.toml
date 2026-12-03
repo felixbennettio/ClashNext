@@ -8,6 +8,11 @@ description = "Bounded Fake-IP mappings and split DNS classification"
 
 [dependencies]
 cn-ir.workspace = true
-ipnet.workspace = true
+ring.workspace = true
 hickory-proto.workspace = true
+ipnet.workspace = true
+parking_lot.workspace = true
+rustls.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true

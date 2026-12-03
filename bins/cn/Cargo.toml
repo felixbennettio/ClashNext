@@ -5,10 +5,15 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+clap.workspace = true
 cn-dataplane.workspace = true
+cn-dns.workspace = true
 cn-ir.workspace = true
 cn-rules.workspace = true
-cn-dns.workspace = true
-tokio.workspace = true
-clap.workspace = true
+rustls.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+hickory-proto.workspace = true
+tokio-rustls.workspace = true

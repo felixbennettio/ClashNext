@@ -10,6 +10,7 @@ cn-dataplane.workspace = true
 cn-dns.workspace = true
 cn-ir.workspace = true
 cn-rules.workspace = true
+cn-sync.workspace = true
 rustls.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

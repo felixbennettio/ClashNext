@@ -4,7 +4,7 @@
 
 [![main 的 Rust 和 Apple 持续集成](https://github.com/felixbennettio/ClashNext/actions/workflows/cn-ir.yml/badge.svg?branch=main)](https://github.com/felixbennettio/ClashNext/actions/workflows/cn-ir.yml)
 
-ClashNext 使用 Rust 共享路由核心，并为 Apple 和 Android 提供原生客户端。目前可以检查与互转静态 Clash/Surge/Sing-box 配置、编译并内存映射 `CNRB` v1 二进制规则索引、解释规则命中原因、运行分流 DNS 解析器（支持 `tls://` DoT 加密上游），以及在回环 Mixed（`SOCKS5` + `HTTP CONNECT` + 明文 HTTP）同端口监听器上通过 `SOCKS5`、`HTTP(S) CONNECT`、`Trojan`、`Shadowsocks AEAD`（`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`）、`VLESS`（TCP/TLS）出站、`dialer-proxy`（`detour`）多跳代理链及 `Select` / `Fallback` / `UrlTest` 策略组转发会话，具备 Fake-IP 域名还原、逐跳实时遥测与不断流原子热重载。Apple 宿主已嵌入单对端 WireGuard 扩展，仅为一个私有 IPv4 主机（`/32`）设置路由。**尚未在已签名的 Mac 或 iPhone 上验证系统 VPN 转发。** 能导入某种未实现协议或传输层的节点，不等于已经能用该节点转发流量。
+ClashNext 使用 Rust 共享路由核心，并为 Apple 和 Android 提供原生客户端。目前可以检查与互转静态 Clash/Surge/Sing-box 配置、编译并内存映射 `CNRB` v1 二进制规则索引、解释规则命中原因、运行分流 DNS 解析器（支持 `tls://` DoT 加密上游）、通过 `CNS1` 零知识加密容器同步配置，以及在回环 Mixed（`SOCKS5` + `SOCKS5 UDP ASSOCIATE` + `HTTP CONNECT` + 明文 HTTP）同端口监听器上通过 `SOCKS5`（TCP/UDP）、`HTTP(S) CONNECT`、`Trojan`（TLS/WSS TCP 与 UDP）、`Shadowsocks AEAD`（TCP/UDP，`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`）、`VLESS`（TCP/TLS/WS/HTTPUpgrade）出站、`dialer-proxy`（`detour`）多跳代理链及 `Select` / `Fallback` / `UrlTest` 策略组转发会话，具备 Fake-IP 域名还原、逐跳实时遥测、不断流原子热重载与回环 Clash 兼容 HTTP REST 控制面。Apple 宿主已嵌入单对端 WireGuard 扩展，仅为一个私有 IPv4 主机（`/32`）设置路由。**尚未在已签名的 Mac 或 iPhone 上验证系统 VPN 转发。** 能导入某种未实现协议或传输层的节点，不等于已经能用该节点转发流量。
 
 ## 使用命令行
 
@@ -36,10 +36,12 @@ dns:
 命令只监听回环地址，不改设备 DNS。UDP 应答截断时向同一上游通过 TCP 重试；`tls://ip[:port][#sni]` 加密上游严格校验服务端证书且绝不降级为明文。
 
 ```bash
-cn proxy --profile profile.yaml --listen 127.0.0.1:1080 --enable-dns --control 127.0.0.1:9091
+cn proxy --profile profile.yaml --cnrb rules.cnrb --listen 127.0.0.1:1080 --enable-dns --http-controller 127.0.0.1:9090
+cn sync push --input profile.yaml --target https://sync.example.org/vault --password-file pass.txt --bearer-token "$TOKEN"
+cn sync pull --output profile.yaml --target https://sync.example.org/vault --password-file pass.txt --bearer-token "$TOKEN"
 ```
 
-`proxy` 仅监听回环地址，同端口自动识别 `SOCKS5`、`HTTP CONNECT` 与明文 HTTP 代理请求，并使用与 `why` 一致的有序规则路由流量。当前支持 `socks5`、`http`（明文或 TLS）、`trojan`（TLS）、`ss`（`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`）、`vless`（TCP 或 TLS）节点、`dialer-proxy`（`detour`）无环多跳代理链、`select` / `fallback` / `url-test` 策略组、回环 `DIRECT` 与 `REJECT`。启用 `--enable-dns` 时共享 Fake-IP 映射并按分流策略执行 `IP-CIDR` 按需解析；启用 `--control` 时支持回环查询 `stats`、切换 `select` 策略组及无损原子 `reload`。
+`proxy` 仅监听回环地址，同端口自动识别 `SOCKS5`（TCP/UDP）、`HTTP CONNECT` 与明文 HTTP 代理请求，并使用配置规则或 `--cnrb` 内存映射规则路由流量。当前支持 `socks5`（TCP/UDP）、`http`（明文或 TLS）、`trojan`（TLS 或 `ws` 下的 TCP/UDP）、`ss`（TCP/UDP `aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`）、`vless`（TCP、TLS、`ws` 或 `httpupgrade`）节点、`dialer-proxy`（`detour`）无环多跳代理链、`select` / `fallback` / `url-test` 策略组、回环 `DIRECT` 与 `REJECT`。`--http-controller` 在回环地址提供常量时间 Bearer `secret` 鉴权的 Clash 兼容 REST 接口（`/version`、`/proxies`、`/rules`、`/traffic`、`/configs`、`/memory-warning`）；`sync` 在本地完成 `XChaCha20-Poly1305` + `Argon2id` 零知识加解密并通过原子本地存储或 `https://`（支持 `If-Match` 并发校验）同步。
 ## 各平台运行截图
 
 | iPhone 模拟器 | macOS 窗口 | Android 模拟器 |
@@ -51,7 +53,7 @@ cn proxy --profile profile.yaml --listen 127.0.0.1:1080 --enable-dns --control 1
 
 ## 代码仓库与验证
 
-[Rust 工作区](Cargo.toml)包括 `cn-ir`（Clash/Surge/Sing-box 导入、双向互转及覆写）、`cn-rules`（有序规则匹配与 `CNRB` v1 `memmap2` 索引）、`cn-dns`（Fake-IP 与 UDP/TCP/DoT 分流解析）、`cn-mesh`（WireGuard）、`cn-dataplane`（回环 Mixed 监听、`dialer-proxy` 多跳链、策略组、遥测、热重载及 SOCKS5/HTTP(S)/Trojan/SS-AEAD/VLESS 出站）、`cn-ffi`（原生调用接口）、`cn-sync`（离线加密）和 [`bins/cn`](bins/cn)。原生工程位于 [`apps/apple`](apps/apple) 与 [`apps/android`](apps/android)。
+[Rust 工作区](Cargo.toml)包括 `cn-ir`（Clash/Surge/Sing-box 导入、双向互转及覆写）、`cn-rules`（有序规则匹配与 `CNRB` v1 `memmap2` 索引）、`cn-dns`（支持内存压力回收的 Fake-IP 与 UDP/TCP/DoT 分流解析）、`cn-mesh`（WireGuard）、`cn-dataplane`（回环 Mixed TCP/UDP 监听、用户态 L3 UDP 包引擎、`dialer-proxy` 多跳链、WS/HTTPUpgrade 传输层、策略组、遥测、热重载、HTTP REST 控制器及 SOCKS5/HTTP(S)/Trojan/SS-AEAD/VLESS 出站）、`cn-ffi`（跨平台运行时/CNRB/隧道 C ABI）、`cn-sync`（`CNS1` 零知识加密、原子 CAS 存储与 HTTPS 同步）和 [`bins/cn`](bins/cn)。原生工程位于 [`apps/apple`](apps/apple) 与 [`apps/android`](apps/android)。
 
 | 工作流 | 验证内容 | 运行记录 |
 |---|---|---|

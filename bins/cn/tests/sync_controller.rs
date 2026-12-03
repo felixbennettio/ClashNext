@@ -320,6 +320,7 @@ fn cn_sync_cli_pushes_and_pulls_zero_knowledge_vault_with_cas_and_auth() {
 fn spawn_mock_http_and_socks5() -> (
     SocketAddr,
     SocketAddr,
+    SocketAddr,
     std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     std::sync::mpsc::Sender<()>,
 ) {
@@ -337,6 +338,10 @@ fn spawn_mock_http_and_socks5() -> (
     socks_std.set_nonblocking(true).unwrap();
     let socks_addr = socks_std.local_addr().unwrap();
 
+    let rejecting_std = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    rejecting_std.set_nonblocking(true).unwrap();
+    let rejecting_addr = rejecting_std.local_addr().unwrap();
+
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
     thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -347,6 +352,23 @@ fn spawn_mock_http_and_socks5() -> (
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let origin = tokio::net::TcpListener::from_std(origin_std).unwrap();
             let socks = tokio::net::TcpListener::from_std(socks_std).unwrap();
+            let rejecting = tokio::net::TcpListener::from_std(rejecting_std).unwrap();
+
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = rejecting.accept().await {
+                    tokio::spawn(async move {
+                        // Consume the greeting before explicitly rejecting its methods.
+                        let mut header = [0u8; 2];
+                        if stream.read_exact(&mut header).await.is_err() {
+                            return;
+                        }
+                        let mut methods = vec![0u8; usize::from(header[1])];
+                        if stream.read_exact(&mut methods).await.is_ok() {
+                            let _ = stream.write_all(&[5, 0xff]).await;
+                        }
+                    });
+                }
+            });
 
             tokio::spawn(async move {
                 while let Ok((mut s, _)) = origin.accept().await {
@@ -452,15 +474,14 @@ fn spawn_mock_http_and_socks5() -> (
         });
     });
 
-    (origin_addr, socks_addr, seen_targets, stop_tx)
+    (origin_addr, socks_addr, rejecting_addr, seen_targets, stop_tx)
 }
 
 #[test]
 fn prober_sniffer_smart_groups_and_connection_termination_work_end_to_end() {
-    let (origin_addr, socks_addr, seen_targets, stop_mock) = spawn_mock_http_and_socks5();
-    let dead_std = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let dead_port = dead_std.local_addr().unwrap().port();
-    drop(dead_std);
+    let (origin_addr, socks_addr, rejecting_addr, seen_targets, stop_mock) =
+        spawn_mock_http_and_socks5();
+    let dead_port = rejecting_addr.port();
 
     let profile_file = temp("p41-smart-sniff.yaml");
     let probe_url = format!("http://{origin_addr}/generate_204");
@@ -529,14 +550,14 @@ rules:
 
     // 3. Probe `s2-dead` (502) and `s1-live` (200) via REST `/proxies/:name/delay`
     let encoded_url = format!("http%3A%2F%2F127.0.0.1%3A{}%2Fgenerate_204", origin_addr.port());
-    let (dead_code, _) = http_req(
+    let (dead_code, dead_doc) = http_req(
         ctrl_addr,
         "GET",
-        &format!("/proxies/s2-dead/delay?url={encoded_url}&timeout=800"),
+        &format!("/proxies/s2-dead/delay?url={encoded_url}&timeout=3000"),
         Some("p41-secret"),
         None,
     );
-    assert_eq!(dead_code, 502);
+    assert_eq!(dead_code, 502, "{dead_doc}");
 
     let (live_code, live_delay) = http_req(
         ctrl_addr,

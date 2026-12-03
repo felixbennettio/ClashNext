@@ -988,3 +988,237 @@ fn cli_process_forwards_http_connect_trojan_and_shadowsocks_aead_without_direct_
     upstreams_thread.join().unwrap();
     daemon.stop();
 }
+
+#[test]
+fn mixed_inbound_and_chained_vless_tls_outbound_forward_end_to_end() {
+    use cn_dataplane::protocols::accept_vless_echo_once;
+    use cn_dns::test_pki::issue_localhost_chain;
+    use tokio_rustls::TlsAcceptor;
+
+    let chain = issue_localhost_chain("vless.cli.test", [31u8; 32], [32u8; 32]);
+    let ca_file =
+        std::env::temp_dir().join(format!("clashnext-vless-ca-{}.der", std::process::id()));
+    fs::write(&ca_file, &chain.ca_der).unwrap();
+    let _ca_guard = Profile(ca_file.clone());
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (relay_listener, vless_listener, origin_listener) = rt.block_on(async {
+        let r = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let v = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let o = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        (r, v, o)
+    });
+    let relay_port = relay_listener.local_addr().unwrap().port();
+    let vless_addr = vless_listener.local_addr().unwrap();
+    let vless_port = vless_addr.port();
+    let origin_port = origin_listener.local_addr().unwrap().port();
+    let acceptor = TlsAcceptor::from(chain.server_config());
+
+    let upstreams_thread = thread::spawn(move || {
+        rt.block_on(async move {
+            let relay_job = tokio::spawn(async move {
+                let (mut inbound, _) = tokio::time::timeout(WAIT, relay_listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut greet = [0u8; 2];
+                tokio::io::AsyncReadExt::read_exact(&mut inbound, &mut greet)
+                    .await
+                    .unwrap();
+                let mut methods = vec![0u8; usize::from(greet[1])];
+                tokio::io::AsyncReadExt::read_exact(&mut inbound, &mut methods)
+                    .await
+                    .unwrap();
+                tokio::io::AsyncWriteExt::write_all(&mut inbound, &[5, 0])
+                    .await
+                    .unwrap();
+
+                let mut hdr = [0u8; 5];
+                tokio::io::AsyncReadExt::read_exact(&mut inbound, &mut hdr)
+                    .await
+                    .unwrap();
+                assert_eq!(&hdr[..4], &[5, 1, 0, 3]);
+                let mut host = vec![0u8; usize::from(hdr[4])];
+                tokio::io::AsyncReadExt::read_exact(&mut inbound, &mut host)
+                    .await
+                    .unwrap();
+                assert_eq!(host, b"vless.cli.test");
+                let port = tokio::io::AsyncReadExt::read_u16(&mut inbound)
+                    .await
+                    .unwrap();
+                assert_eq!(port, vless_port);
+
+                let mut next = tokio::net::TcpStream::connect(vless_addr).await.unwrap();
+                tokio::io::AsyncWriteExt::write_all(
+                    &mut inbound,
+                    &[5, 0, 0, 1, 127, 0, 0, 1, 0, 1],
+                )
+                .await
+                .unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut next).await;
+            });
+
+            let vless_job = tokio::spawn(async move {
+                let (tcp, _) = tokio::time::timeout(WAIT, vless_listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let tls = acceptor.accept(tcp).await.unwrap();
+                let (host, port) =
+                    accept_vless_echo_once(tls, [0x11u8; 16], &[0xaa], b"VLESS+CHAIN:")
+                        .await
+                        .unwrap();
+                assert_eq!(host, "chained.cli.test");
+                assert_eq!(port, 8443);
+            });
+
+            let origin_job = tokio::spawn(async move {
+                let (mut conn, _) = tokio::time::timeout(WAIT, origin_listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 256];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = tokio::io::AsyncReadExt::read(&mut conn, &mut tmp)
+                        .await
+                        .unwrap();
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let head = String::from_utf8(buf).unwrap();
+                assert!(head.starts_with("GET /health?via=mixed HTTP/1.1\r\n"), "{head}");
+                assert!(!head.to_ascii_lowercase().contains("proxy-authorization"));
+                tokio::io::AsyncWriteExt::write_all(
+                    &mut conn,
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nALIVE",
+                )
+                .await
+                .unwrap();
+                let _ = tokio::io::AsyncWriteExt::shutdown(&mut conn).await;
+            });
+
+            relay_job.await.unwrap();
+            vless_job.await.unwrap();
+            origin_job.await.unwrap();
+        });
+    });
+
+    let sb_path =
+        std::env::temp_dir().join(format!("clashnext-vless-chain-{}.json", std::process::id()));
+    fs::write(
+        &sb_path,
+        format!(
+            r#"{{
+  "inbounds": [
+    {{ "type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 0 }}
+  ],
+  "outbounds": [
+    {{ "type": "direct", "tag": "DIRECT" }},
+    {{ "type": "block", "tag": "REJECT" }},
+    {{ "type": "socks", "tag": "hop1-socks", "server": "127.0.0.1", "server_port": {relay_port} }},
+    {{
+      "type": "vless",
+      "tag": "hop2-vless",
+      "server": "vless.cli.test",
+      "server_port": {vless_port},
+      "uuid": "11111111-1111-1111-1111-111111111111",
+      "detour": "hop1-socks",
+      "tls": {{ "enabled": true, "server_name": "vless.cli.test" }}
+    }}
+  ],
+  "route": {{
+    "rules": [
+      {{ "domain": ["chained.cli.test"], "outbound": "hop2-vless" }},
+      {{ "ip_cidr": ["127.0.0.1/32"], "outbound": "DIRECT" }}
+    ],
+    "final": "REJECT"
+  }}
+}}"#
+        ),
+    )
+    .unwrap();
+    let cfg = Profile(sb_path);
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cn"));
+    cmd.args([
+        "proxy",
+        "--format",
+        "singbox",
+        "--control",
+        "127.0.0.1:0",
+        "--profile",
+    ])
+    .arg(&cfg.0)
+    .arg("--tls-ca-cert")
+    .arg(&ca_file)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut daemon = Server(cmd.spawn().unwrap());
+    let stdout = daemon.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(BufReader::new(stdout).lines().next());
+    });
+    let ready_line = rx.recv_timeout(WAIT).unwrap().unwrap().unwrap();
+    let ready: Value = serde_json::from_str(&ready_line).unwrap();
+    let proxy_addr: SocketAddr = ready["listening"].as_str().unwrap().parse().unwrap();
+    let ctrl_addr: SocketAddr = ready["control"].as_str().unwrap().parse().unwrap();
+
+    // 1. HTTP CONNECT inbound -> 2-hop SOCKS5 + VLESS+TLS chain
+    let mut hc = TcpStream::connect_timeout(&proxy_addr, WAIT).unwrap();
+    hc.set_read_timeout(Some(WAIT)).unwrap();
+    hc.set_write_timeout(Some(WAIT)).unwrap();
+    hc.write_all(b"CONNECT chained.cli.test:8443 HTTP/1.1\r\nHost: chained.cli.test:8443\r\n\r\n")
+        .unwrap();
+    let mut established = [0u8; 39];
+    hc.read_exact(&mut established).unwrap();
+    assert_eq!(&established, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+    hc.write_all(b"mesh-hop").unwrap();
+    hc.shutdown(Shutdown::Write).unwrap();
+    let mut out = Vec::new();
+    hc.read_to_end(&mut out).unwrap();
+    assert_eq!(out, b"VLESS+CHAIN:mesh-hop");
+    drop(hc);
+
+    // 2. Plain HTTP forward proxy on the same mixed port
+    let mut hp = TcpStream::connect_timeout(&proxy_addr, WAIT).unwrap();
+    hp.set_read_timeout(Some(WAIT)).unwrap();
+    hp.set_write_timeout(Some(WAIT)).unwrap();
+    hp.write_all(
+        format!(
+            "GET http://127.0.0.1:{origin_port}/health?via=mixed HTTP/1.1\r\nProxy-Authorization: Basic dGVzdA==\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    out.clear();
+    hp.read_to_end(&mut out).unwrap();
+    let resp_text = String::from_utf8(out).unwrap();
+    assert!(resp_text.starts_with("HTTP/1.1 200 OK\r\n"), "{resp_text}");
+    assert!(resp_text.ends_with("\r\n\r\nALIVE"), "{resp_text}");
+    drop(hp);
+
+    // 3. Verify telemetry recorded both hops in the chain
+    let mut ctrl = TcpStream::connect_timeout(&ctrl_addr, WAIT).unwrap();
+    ctrl.set_read_timeout(Some(WAIT)).unwrap();
+    ctrl.set_write_timeout(Some(WAIT)).unwrap();
+    ctrl.write_all(b"{\"op\":\"stats\"}\n").unwrap();
+    let mut stats_line = String::new();
+    BufReader::new(ctrl).read_line(&mut stats_line).unwrap();
+    let stats: Value = serde_json::from_str(&stats_line).unwrap();
+    assert_eq!(stats["ok"], true);
+    assert_eq!(stats["stats"]["nodes"]["hop1-socks"]["success_count"], 1);
+    assert_eq!(stats["stats"]["nodes"]["hop2-vless"]["success_count"], 1);
+
+    upstreams_thread.join().unwrap();
+    daemon.stop();
+}

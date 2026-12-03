@@ -1,9 +1,10 @@
 //! Validated outbound table, policy groups (`Select` / `Fallback` / `UrlTest`),
-//! and SOCKS5 / HTTP(S) / Trojan / Shadowsocks AEAD outbound dispatch.
+//! `dialer-proxy` chain validation, and SOCKS5 / HTTP(S) / Trojan / Shadowsocks / VLESS dispatch.
 
 use crate::{
     protocols::{
-        BoxStream, HttpConnectUpstream, ShadowsocksUpstream, TrojanUpstream,
+        parse_node_endpoint, BoxStream, HttpConnectUpstream, ShadowsocksUpstream, TrojanUpstream,
+        UpstreamEndpoint, VlessUpstream,
     },
     telemetry::{FailureKind, Telemetry},
     Reply,
@@ -19,10 +20,7 @@ use std::{
     net::{IpAddr, SocketAddr},
 };
 use thiserror::Error;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const VERSION: u8 = 5;
 const CONNECT: u8 = 1;
@@ -33,7 +31,7 @@ const IPV4: u8 = 1;
 const DOMAIN: u8 = 3;
 const IPV6: u8 = 4;
 const MAX_GROUP_DEPTH: usize = 32;
-
+pub(crate) const MAX_CHAIN_HOPS: usize = 8;
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("{path}: {reason}")]
 pub struct ConfigError {
@@ -80,7 +78,7 @@ pub struct Socks5Credentials {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Socks5Upstream {
-    endpoint: SocketAddr,
+    endpoint: UpstreamEndpoint,
     auth: Option<Socks5Credentials>,
 }
 
@@ -100,28 +98,20 @@ impl DialFailure {
 }
 
 impl Socks5Upstream {
-    pub fn endpoint(&self) -> SocketAddr {
-        self.endpoint
+    pub fn direct_endpoint(&self) -> Option<SocketAddr> {
+        self.endpoint.direct_socket_addr()
+    }
+
+    pub(crate) fn upstream_endpoint(&self) -> &UpstreamEndpoint {
+        &self.endpoint
     }
 
     fn from_node(node: &OutboundNode) -> Result<Self, ConfigError> {
         let prefix = format!("proxies[{}]", node.name);
-        if node.dialer_proxy.is_some() {
-            return Err(ConfigError::new(
-                format!("{prefix}.dialer-proxy"),
-                "dialer-proxy chaining is not supported yet",
-            ));
-        }
         if node.tls.as_ref().is_some_and(|tls| tls.enabled) {
             return Err(ConfigError::new(
                 format!("{prefix}.tls"),
                 "TLS on SOCKS5 upstream is not supported yet",
-            ));
-        }
-        if node.tfo || node.mptcp || node.interface_name.is_some() || node.routing_mark.is_some() {
-            return Err(ConfigError::new(
-                prefix,
-                "custom socket options on SOCKS5 upstream are not supported yet",
             ));
         }
         let OutboundSettings::Socks {
@@ -141,18 +131,7 @@ impl Socks5Upstream {
                 "only SOCKS5 upstreams are supported",
             ));
         }
-        let ip: IpAddr = node.server.parse().map_err(|_| {
-            ConfigError::new(
-                format!("{prefix}.server"),
-                "SOCKS5 upstream server must be a numeric IP address",
-            )
-        })?;
-        if node.port == 0 || ip.is_unspecified() || ip.is_multicast() {
-            return Err(ConfigError::new(
-                format!("{prefix}.server"),
-                "invalid SOCKS5 upstream endpoint",
-            ));
-        }
+        let endpoint = parse_node_endpoint(node, "SOCKS5")?;
         let auth = match (username, password) {
             (None, None) => None,
             (Some(u), Some(p)) => {
@@ -174,16 +153,14 @@ impl Socks5Upstream {
                 ))
             }
         };
-        Ok(Self {
-            endpoint: SocketAddr::new(ip, node.port),
-            auth,
-        })
+        Ok(Self { endpoint, auth })
     }
 
-    pub(crate) async fn connect(
+    pub(crate) async fn connect_over_stream(
         &self,
+        mut stream: BoxStream,
         target: TargetAddr<'_>,
-    ) -> Result<(BoxStream, Option<SocketAddr>), DialFailure> {
+    ) -> Result<BoxStream, DialFailure> {
         if target.port == 0 {
             return Err(DialFailure::general());
         }
@@ -215,15 +192,6 @@ impl Socks5Upstream {
             }
         }
         request.extend_from_slice(&target.port.to_be_bytes());
-
-        let mut stream = TcpStream::connect(self.endpoint).await.map_err(|err| {
-            let reply = crate::map_connect_error(err);
-            DialFailure {
-                reply,
-                kind: FailureKind::from_reply(reply, false),
-            }
-        })?;
-        let local_addr = stream.local_addr().ok();
 
         let greeting: &[u8] = if self.auth.is_some() {
             &[VERSION, 2, NO_AUTH, USER_PASS_AUTH]
@@ -284,12 +252,13 @@ impl Socks5Upstream {
             .write_all(&request)
             .await
             .map_err(|_| DialFailure::general())?;
+        stream.flush().await.map_err(|_| DialFailure::general())?;
         read_connect_reply(&mut stream).await?;
-        Ok((Box::new(stream), local_addr))
+        Ok(stream)
     }
 }
 
-async fn read_connect_reply(stream: &mut TcpStream) -> Result<(), DialFailure> {
+async fn read_connect_reply(stream: &mut BoxStream) -> Result<(), DialFailure> {
     let mut header = [0u8; 4];
     stream
         .read_exact(&mut header)
@@ -350,17 +319,24 @@ pub(crate) enum RouteAction {
     Http(HttpConnectUpstream),
     Trojan(TrojanUpstream),
     Shadowsocks(ShadowsocksUpstream),
+    Vless(VlessUpstream),
 }
 
 impl RouteAction {
-    pub(crate) fn upstream_endpoint(&self) -> Option<SocketAddr> {
+    pub(crate) fn upstream_endpoint(&self) -> Option<&UpstreamEndpoint> {
         match self {
             Self::Direct | Self::Reject => None,
-            Self::Socks5(u) => Some(u.endpoint()),
-            Self::Http(u) => Some(u.endpoint()),
-            Self::Trojan(u) => Some(u.endpoint()),
-            Self::Shadowsocks(u) => Some(u.endpoint()),
+            Self::Socks5(u) => Some(u.upstream_endpoint()),
+            Self::Http(u) => Some(u.upstream_endpoint()),
+            Self::Trojan(u) => Some(u.upstream_endpoint()),
+            Self::Shadowsocks(u) => Some(u.upstream_endpoint()),
+            Self::Vless(u) => Some(u.upstream_endpoint()),
         }
+    }
+
+    pub(crate) fn direct_socket_addr(&self) -> Option<SocketAddr> {
+        self.upstream_endpoint()
+            .and_then(UpstreamEndpoint::direct_socket_addr)
     }
 }
 
@@ -369,14 +345,17 @@ impl fmt::Debug for RouteAction {
         match self {
             Self::Direct => f.write_str("Direct"),
             Self::Reject => f.write_str("Reject"),
-            Self::Socks5(u) => f.debug_tuple("Socks5").field(&u.endpoint()).finish(),
-            Self::Http(u) => f.debug_tuple("Http").field(&u.endpoint()).finish(),
-            Self::Trojan(u) => f.debug_tuple("Trojan").field(&u.endpoint()).finish(),
-            Self::Shadowsocks(u) => f.debug_tuple("Shadowsocks").field(&u.endpoint()).finish(),
+            Self::Socks5(u) => f.debug_tuple("Socks5").field(u.upstream_endpoint()).finish(),
+            Self::Http(u) => f.debug_tuple("Http").field(u.upstream_endpoint()).finish(),
+            Self::Trojan(u) => f.debug_tuple("Trojan").field(u.upstream_endpoint()).finish(),
+            Self::Shadowsocks(u) => f
+                .debug_tuple("Shadowsocks")
+                .field(u.upstream_endpoint())
+                .finish(),
+            Self::Vless(u) => f.debug_tuple("Vless").field(u.upstream_endpoint()).finish(),
         }
     }
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum GroupStrategy {
     Select { default: String },
@@ -477,11 +456,14 @@ impl OutboundTable {
                 &format!("rules[{index}].target"),
                 &mut visiting,
                 0,
+                0,
             )?;
         }
+        table.verify_chain_bounds()?;
         Ok(table)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compile_target(
         &mut self,
         profile: &IrProfile,
@@ -489,12 +471,19 @@ impl OutboundTable {
         target: &str,
         origin_path: &str,
         visiting: &mut HashSet<String>,
-        depth: usize,
+        group_depth: usize,
+        chain_depth: usize,
     ) -> Result<(), ConfigError> {
-        if depth > MAX_GROUP_DEPTH {
+        if group_depth > MAX_GROUP_DEPTH {
             return Err(ConfigError::new(
                 origin_path,
                 "proxy group nesting exceeds maximum depth",
+            ));
+        }
+        if chain_depth > MAX_CHAIN_HOPS {
+            return Err(ConfigError::new(
+                origin_path,
+                "dialer-proxy chain exceeds maximum depth",
             ));
         }
         if self.nodes.contains_key(target) || self.groups.contains_key(target) {
@@ -503,19 +492,42 @@ impl OutboundTable {
         if !visiting.insert(target.to_owned()) {
             return Err(ConfigError::new(
                 origin_path,
-                "routing cycle detected in proxy groups",
+                "routing cycle detected in proxy groups or dialer-proxy chain",
             ));
         }
         let result = if let Some(group) = profile.find_group(target) {
             let compiled = CompiledGroup::from_ir(group)?;
             let group_path = format!("proxy-groups[{}].proxies", group.name);
             for member in &compiled.members {
-                self.compile_target(profile, roots, member, &group_path, visiting, depth + 1)?;
+                self.compile_target(
+                    profile,
+                    roots,
+                    member,
+                    &group_path,
+                    visiting,
+                    group_depth + 1,
+                    chain_depth,
+                )?;
             }
             self.groups.insert(target.to_owned(), compiled);
             Ok(())
         } else if let Some(node) = profile.find_node(target) {
             let action = compile_node(node, roots)?;
+            if let Some((via, _)) = action
+                .upstream_endpoint()
+                .and_then(UpstreamEndpoint::detour_target)
+            {
+                let detour_path = format!("proxies[{}].dialer-proxy", node.name);
+                self.compile_target(
+                    profile,
+                    roots,
+                    via,
+                    &detour_path,
+                    visiting,
+                    group_depth,
+                    chain_depth + 1,
+                )?;
+            }
             self.nodes.insert(target.to_owned(), action);
             Ok(())
         } else {
@@ -525,12 +537,78 @@ impl OutboundTable {
         result
     }
 
+    fn verify_chain_bounds(&self) -> Result<(), ConfigError> {
+        let mut memo = HashMap::new();
+        for (name, action) in &self.nodes {
+            let hops = self.compute_max_hops(name, &mut memo);
+            if hops > MAX_CHAIN_HOPS {
+                return Err(ConfigError::new(
+                    format!("proxies[{name}].dialer-proxy"),
+                    "dialer-proxy chain exceeds maximum depth",
+                ));
+            }
+            if let Some((via, _)) = action
+                .upstream_endpoint()
+                .and_then(UpstreamEndpoint::detour_target)
+            {
+                if !self.has_reachable_proxy_hop(via, 0) {
+                    return Err(ConfigError::new(
+                        format!("proxies[{name}].dialer-proxy"),
+                        "dialer-proxy must reference at least one proxy outbound",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn compute_max_hops(&self, target: &str, memo: &mut HashMap<String, usize>) -> usize {
+        if let Some(&cached) = memo.get(target) {
+            return cached;
+        }
+        let hops = if let Some(action) = self.nodes.get(target) {
+            match action.upstream_endpoint() {
+                None => 0,
+                Some(UpstreamEndpoint::Direct(_)) => 1,
+                Some(UpstreamEndpoint::Detour { via, .. }) => {
+                    1usize.saturating_add(self.compute_max_hops(via, memo))
+                }
+            }
+        } else if let Some(group) = self.groups.get(target) {
+            group
+                .members
+                .iter()
+                .map(|m| self.compute_max_hops(m, memo))
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        memo.insert(target.to_owned(), hops);
+        hops
+    }
+
+    fn has_reachable_proxy_hop(&self, target: &str, depth: usize) -> bool {
+        if depth > MAX_GROUP_DEPTH {
+            return false;
+        }
+        if let Some(action) = self.nodes.get(target) {
+            return action.upstream_endpoint().is_some();
+        }
+        if let Some(group) = self.groups.get(target) {
+            return group
+                .members
+                .iter()
+                .any(|m| self.has_reachable_proxy_hop(m, depth + 1));
+        }
+        false
+    }
+
     pub(crate) fn proxy_node_names(&self) -> impl Iterator<Item = &str> {
         self.nodes
             .iter()
             .filter_map(|(name, action)| action.upstream_endpoint().map(|_| name.as_str()))
     }
-
     pub(crate) fn default_selections(&self) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
         for (name, group) in &self.groups {
@@ -695,9 +773,20 @@ impl OutboundTable {
             return (false, None);
         }
         if let Some(action) = self.nodes.get(member) {
-            return match action {
-                RouteAction::Direct | RouteAction::Reject => (true, Some(0)),
-                _ => telemetry.node_health_and_rtt(member),
+            return match action.upstream_endpoint() {
+                None => (true, Some(0)),
+                Some(UpstreamEndpoint::Direct(_)) => telemetry.node_health_and_rtt(member),
+                Some(UpstreamEndpoint::Detour { via, .. }) => {
+                    let (self_healthy, self_rtt) = telemetry.node_health_and_rtt(member);
+                    let (via_healthy, via_rtt) =
+                        self.member_health_and_rtt(via, selections, telemetry, depth + 1);
+                    let combined_rtt = match (self_rtt, via_rtt) {
+                        (Some(ms), _) => Some(ms),
+                        (None, Some(ms)) => Some(ms),
+                        (None, None) => None,
+                    };
+                    (self_healthy && via_healthy, combined_rtt)
+                }
             };
         }
         let Some(group) = self.groups.get(member) else {
@@ -730,7 +819,7 @@ impl OutboundTable {
 
     pub(crate) fn ensure_not_listener(&self, listener: SocketAddr) -> io::Result<()> {
         for action in self.nodes.values() {
-            if action.upstream_endpoint() == Some(listener) {
+            if action.direct_socket_addr() == Some(listener) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "outbound upstream points to listener",
@@ -768,6 +857,9 @@ fn compile_node(node: &OutboundNode, roots: &RootCertStore) -> Result<RouteActio
         OutboundSettings::Shadowsocks { .. } => Ok(RouteAction::Shadowsocks(
             ShadowsocksUpstream::from_node(node)?,
         )),
+        OutboundSettings::Vless { .. } => {
+            Ok(RouteAction::Vless(VlessUpstream::from_node(node, roots)?))
+        }
         _ => Err(ConfigError::new(
             format!("proxies[{}].type", node.name),
             "outbound protocol is not supported by this dataplane",

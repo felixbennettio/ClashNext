@@ -1,7 +1,7 @@
-//! Native outbound connectors for HTTP/HTTPS CONNECT, Trojan, and Shadowsocks AEAD.
+//! Native outbound connectors for HTTP/HTTPS CONNECT, Trojan, Shadowsocks AEAD, and VLESS,
+//! composable over direct TCP sockets or multi-hop `BoxStream` proxy chains (`dialer-proxy`).
 
 use crate::{
-    map_connect_error,
     outbound::{ConfigError, DialFailure, TargetAddr, TargetHost},
     telemetry::FailureKind,
     Reply,
@@ -23,14 +23,14 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
+    task::{ready, Context, Poll},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,
 };
 use tokio_rustls::TlsConnector;
-
+use uuid::Uuid;
 pub(crate) trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
 
@@ -42,22 +42,125 @@ const ATYP_IPV6: u8 = 4;
 const SS_TAG_LEN: usize = 16;
 const SS_MAX_PAYLOAD: usize = 0x3fff;
 
-pub(crate) fn parse_numeric_node_endpoint(
+const VLESS_VERSION: u8 = 0x00;
+const VLESS_CMD_TCP: u8 = 0x01;
+const VLESS_ATYP_IPV4: u8 = 0x01;
+const VLESS_ATYP_DOMAIN: u8 = 0x02;
+const VLESS_ATYP_IPV6: u8 = 0x03;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EndpointHost {
+    Ip(IpAddr),
+    Domain(String),
+}
+
+impl EndpointHost {
+    pub(crate) fn as_target_host(&self) -> TargetHost<'_> {
+        match self {
+            Self::Ip(ip) => TargetHost::Ip(*ip),
+            Self::Domain(name) => TargetHost::Domain(name.as_str()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpstreamEndpoint {
+    Direct(SocketAddr),
+    Detour {
+        via: String,
+        host: EndpointHost,
+        port: u16,
+    },
+}
+
+impl UpstreamEndpoint {
+    pub fn direct_socket_addr(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Direct(addr) => Some(*addr),
+            Self::Detour { .. } => None,
+        }
+    }
+
+    pub(crate) fn host(&self) -> EndpointHost {
+        match self {
+            Self::Direct(addr) => EndpointHost::Ip(addr.ip()),
+            Self::Detour { host, .. } => host.clone(),
+        }
+    }
+
+    pub(crate) fn detour_target(&self) -> Option<(&str, TargetAddr<'_>)> {
+        match self {
+            Self::Direct(_) => None,
+            Self::Detour { via, host, port } => Some((
+                via.as_str(),
+                TargetAddr {
+                    host: host.as_target_host(),
+                    port: *port,
+                },
+            )),
+        }
+    }
+}
+
+pub(crate) fn parse_node_endpoint(
     node: &OutboundNode,
     proto_label: &'static str,
-) -> Result<SocketAddr, ConfigError> {
+) -> Result<UpstreamEndpoint, ConfigError> {
     let prefix = format!("proxies[{}]", node.name);
-    if node.dialer_proxy.is_some() {
-        return Err(ConfigError::new(
-            format!("{prefix}.dialer-proxy"),
-            "dialer-proxy chaining is not supported yet",
-        ));
-    }
     if node.tfo || node.mptcp || node.interface_name.is_some() || node.routing_mark.is_some() {
         return Err(ConfigError::new(
             prefix,
             "custom socket options on outbound nodes are not supported yet",
         ));
+    }
+    if node.port == 0 {
+        return Err(ConfigError::new(
+            format!("{prefix}.port"),
+            "invalid outbound endpoint",
+        ));
+    }
+    if let Some(via) = &node.dialer_proxy {
+        let via_trimmed = via.trim();
+        if via_trimmed.is_empty() {
+            return Err(ConfigError::new(
+                format!("{prefix}.dialer-proxy"),
+                "dialer-proxy must not be blank",
+            ));
+        }
+        if matches!(via_trimmed, "DIRECT" | "REJECT") {
+            return Err(ConfigError::new(
+                format!("{prefix}.dialer-proxy"),
+                "dialer-proxy must reference a proxy node or group, not DIRECT or REJECT",
+            ));
+        }
+        let host = if let Ok(ip) = node.server.parse::<IpAddr>() {
+            if ip.is_unspecified() || ip.is_multicast() {
+                return Err(ConfigError::new(
+                    format!("{prefix}.server"),
+                    "invalid outbound endpoint",
+                ));
+            }
+            EndpointHost::Ip(ip)
+        } else {
+            if node.server.is_empty()
+                || node.server.len() > 255
+                || !node
+                    .server
+                    .bytes()
+                    .all(|b| b.is_ascii_graphic() && !matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
+            {
+                return Err(ConfigError::new(
+                    format!("{prefix}.server"),
+                    "invalid outbound server host",
+                ));
+            }
+            EndpointHost::Domain(node.server.clone())
+        };
+        return Ok(UpstreamEndpoint::Detour {
+            via: via_trimmed.to_owned(),
+            host,
+            port: node.port,
+        });
     }
     let ip: IpAddr = node.server.parse().map_err(|_| {
         ConfigError::new(
@@ -68,13 +171,13 @@ pub(crate) fn parse_numeric_node_endpoint(
             },
         )
     })?;
-    if node.port == 0 || ip.is_unspecified() || ip.is_multicast() {
+    if ip.is_unspecified() || ip.is_multicast() {
         return Err(ConfigError::new(
             format!("{prefix}.server"),
             "invalid outbound endpoint",
         ));
     }
-    Ok(SocketAddr::new(ip, node.port))
+    Ok(UpstreamEndpoint::Direct(SocketAddr::new(ip, node.port)))
 }
 
 #[derive(Clone)]
@@ -86,7 +189,7 @@ pub(crate) struct CompiledTls {
 impl CompiledTls {
     pub(crate) fn from_opts(
         node_name: &str,
-        ip: IpAddr,
+        host: &EndpointHost,
         tls: &TlsOpts,
         roots: &RootCertStore,
     ) -> Result<Self, ConfigError> {
@@ -112,7 +215,11 @@ impl CompiledTls {
                     "TLS SNI must not be empty",
                 ))
             }
-            None => ServerName::IpAddress(ip.into()),
+            None => match host {
+                EndpointHost::Ip(ip) => ServerName::IpAddress((*ip).into()),
+                EndpointHost::Domain(domain) => ServerName::try_from(domain.clone())
+                    .map_err(|_| ConfigError::new(format!("{prefix}.sni"), "invalid TLS server name"))?,
+            },
         };
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut client_cfg = ClientConfig::builder_with_provider(provider)
@@ -129,14 +236,16 @@ impl CompiledTls {
         })
     }
 
-    async fn wrap(&self, tcp: TcpStream) -> Result<tokio_rustls::client::TlsStream<TcpStream>, DialFailure> {
-        self.connector
-            .connect(self.server_name.clone(), tcp)
+    pub(crate) async fn wrap_stream(&self, stream: BoxStream) -> Result<BoxStream, DialFailure> {
+        let tls = self
+            .connector
+            .connect(self.server_name.clone(), stream)
             .await
             .map_err(|_| DialFailure {
                 reply: Reply::GeneralFailure,
                 kind: FailureKind::ProtocolError,
-            })
+            })?;
+        Ok(Box::new(tls))
     }
 }
 
@@ -147,7 +256,7 @@ pub(crate) struct PrefixedStream<S> {
 }
 
 impl<S> PrefixedStream<S> {
-    fn new(prefix: Vec<u8>, inner: S) -> Self {
+    pub(crate) fn new(prefix: Vec<u8>, inner: S) -> Self {
         Self {
             prefix,
             offset: 0,
@@ -198,21 +307,25 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
 
 #[derive(Clone)]
 pub struct HttpConnectUpstream {
-    endpoint: SocketAddr,
+    endpoint: UpstreamEndpoint,
     auth_header: Option<String>,
     tls: Option<CompiledTls>,
 }
 
 impl HttpConnectUpstream {
-    pub fn endpoint(&self) -> SocketAddr {
-        self.endpoint
+    pub fn direct_endpoint(&self) -> Option<SocketAddr> {
+        self.endpoint.direct_socket_addr()
+    }
+
+    pub(crate) fn upstream_endpoint(&self) -> &UpstreamEndpoint {
+        &self.endpoint
     }
 
     pub(crate) fn from_node(
         node: &OutboundNode,
         roots: &RootCertStore,
     ) -> Result<Self, ConfigError> {
-        let endpoint = parse_numeric_node_endpoint(node, "HTTP")?;
+        let endpoint = parse_node_endpoint(node, "HTTP")?;
         let prefix = format!("proxies[{}]", node.name);
         let OutboundSettings::Http { username, password } = &node.settings else {
             return Err(ConfigError::new(
@@ -246,7 +359,7 @@ impl HttpConnectUpstream {
         let tls = match &node.tls {
             Some(opts) if opts.enabled => Some(CompiledTls::from_opts(
                 &node.name,
-                endpoint.ip(),
+                &endpoint.host(),
                 opts,
                 roots,
             )?),
@@ -259,10 +372,11 @@ impl HttpConnectUpstream {
         })
     }
 
-    pub(crate) async fn connect(
+    pub(crate) async fn connect_over_stream(
         &self,
+        stream: BoxStream,
         target: TargetAddr<'_>,
-    ) -> Result<(BoxStream, Option<SocketAddr>), DialFailure> {
+    ) -> Result<BoxStream, DialFailure> {
         if target.port == 0 {
             return Err(DialFailure {
                 reply: Reply::GeneralFailure,
@@ -287,24 +401,13 @@ impl HttpConnectUpstream {
             }
         };
 
-        let tcp = TcpStream::connect(self.endpoint).await.map_err(|err| {
-            let reply = map_connect_error(err);
-            DialFailure {
-                reply,
-                kind: FailureKind::from_reply(reply, false),
-            }
-        })?;
-        let local_addr = tcp.local_addr().ok();
-
         let stream: BoxStream = match &self.tls {
-            Some(tls) => Box::new(tls.wrap(tcp).await?),
-            None => Box::new(tcp),
+            Some(tls) => tls.wrap_stream(stream).await?,
+            None => stream,
         };
-        let stream = negotiate_http_connect(stream, &authority, self.auth_header.as_deref()).await?;
-        Ok((stream, local_addr))
+        negotiate_http_connect(stream, &authority, self.auth_header.as_deref()).await
     }
 }
-
 async fn negotiate_http_connect(
     mut stream: BoxStream,
     authority: &str,
@@ -401,21 +504,25 @@ async fn negotiate_http_connect(
 
 #[derive(Clone)]
 pub struct TrojanUpstream {
-    endpoint: SocketAddr,
+    endpoint: UpstreamEndpoint,
     credential_hex: [u8; 56],
     tls: CompiledTls,
 }
 
 impl TrojanUpstream {
-    pub fn endpoint(&self) -> SocketAddr {
-        self.endpoint
+    pub fn direct_endpoint(&self) -> Option<SocketAddr> {
+        self.endpoint.direct_socket_addr()
+    }
+
+    pub(crate) fn upstream_endpoint(&self) -> &UpstreamEndpoint {
+        &self.endpoint
     }
 
     pub(crate) fn from_node(
         node: &OutboundNode,
         roots: &RootCertStore,
     ) -> Result<Self, ConfigError> {
-        let endpoint = parse_numeric_node_endpoint(node, "Trojan")?;
+        let endpoint = parse_node_endpoint(node, "Trojan")?;
         let prefix = format!("proxies[{}]", node.name);
         let OutboundSettings::Trojan {
             password,
@@ -445,7 +552,7 @@ impl TrojanUpstream {
                 "Trojan requires TLS",
             ));
         };
-        let tls = CompiledTls::from_opts(&node.name, endpoint.ip(), tls_opts, roots)?;
+        let tls = CompiledTls::from_opts(&node.name, &endpoint.host(), tls_opts, roots)?;
         let digest = Sha224::digest(password.as_bytes());
         let encoded = hex::encode(digest);
         let mut credential_hex = [0u8; 56];
@@ -457,20 +564,13 @@ impl TrojanUpstream {
         })
     }
 
-    pub(crate) async fn connect(
+    pub(crate) async fn connect_over_stream(
         &self,
+        stream: BoxStream,
         target: TargetAddr<'_>,
-    ) -> Result<(BoxStream, Option<SocketAddr>), DialFailure> {
+    ) -> Result<BoxStream, DialFailure> {
         let addr_wire = encode_socks5_target(target)?;
-        let tcp = TcpStream::connect(self.endpoint).await.map_err(|err| {
-            let reply = map_connect_error(err);
-            DialFailure {
-                reply,
-                kind: FailureKind::from_reply(reply, false),
-            }
-        })?;
-        let local_addr = tcp.local_addr().ok();
-        let mut tls = self.tls.wrap(tcp).await?;
+        let mut tls = self.tls.wrap_stream(stream).await?;
 
         let mut header = Vec::with_capacity(56 + 2 + 1 + addr_wire.len() + 2);
         header.extend_from_slice(&self.credential_hex);
@@ -487,10 +587,9 @@ impl TrojanUpstream {
             reply: Reply::GeneralFailure,
             kind: FailureKind::GeneralFailure,
         })?;
-        Ok((Box::new(tls), local_addr))
+        Ok(tls)
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShadowsocksCipher {
     Aes128Gcm,
@@ -533,18 +632,22 @@ impl ShadowsocksCipher {
 
 #[derive(Clone)]
 pub struct ShadowsocksUpstream {
-    endpoint: SocketAddr,
+    endpoint: UpstreamEndpoint,
     cipher: ShadowsocksCipher,
     master_key: Arc<[u8]>,
 }
 
 impl ShadowsocksUpstream {
-    pub fn endpoint(&self) -> SocketAddr {
-        self.endpoint
+    pub fn direct_endpoint(&self) -> Option<SocketAddr> {
+        self.endpoint.direct_socket_addr()
+    }
+
+    pub(crate) fn upstream_endpoint(&self) -> &UpstreamEndpoint {
+        &self.endpoint
     }
 
     pub(crate) fn from_node(node: &OutboundNode) -> Result<Self, ConfigError> {
-        let endpoint = parse_numeric_node_endpoint(node, "Shadowsocks")?;
+        let endpoint = parse_node_endpoint(node, "Shadowsocks")?;
         let prefix = format!("proxies[{}]", node.name);
         if node.tls.as_ref().is_some_and(|t| t.enabled) {
             return Err(ConfigError::new(
@@ -590,19 +693,12 @@ impl ShadowsocksUpstream {
         })
     }
 
-    pub(crate) async fn connect(
+    pub(crate) async fn connect_over_stream(
         &self,
+        mut stream: BoxStream,
         target: TargetAddr<'_>,
-    ) -> Result<(BoxStream, Option<SocketAddr>), DialFailure> {
+    ) -> Result<BoxStream, DialFailure> {
         let addr_wire = encode_socks5_target(target)?;
-        let mut tcp = TcpStream::connect(self.endpoint).await.map_err(|err| {
-            let reply = map_connect_error(err);
-            DialFailure {
-                reply,
-                kind: FailureKind::from_reply(reply, false),
-            }
-        })?;
-        let local_addr = tcp.local_addr().ok();
 
         let rng = SystemRandom::new();
         let salt_len = self.cipher.salt_len();
@@ -614,15 +710,20 @@ impl ShadowsocksUpstream {
 
         let write_key = derive_aead_key(self.cipher, &self.master_key, &client_salt);
         let mut write_nonce = [0u8; 12];
-        let mut init_frame = Vec::with_capacity(salt_len + 2 + SS_TAG_LEN + addr_wire.len() + SS_TAG_LEN);
+        let mut init_frame =
+            Vec::with_capacity(salt_len + 2 + SS_TAG_LEN + addr_wire.len() + SS_TAG_LEN);
         init_frame.extend_from_slice(&client_salt);
         seal_ss_chunk(&write_key, &mut write_nonce, &addr_wire, &mut init_frame)?;
-        tcp.write_all(&init_frame).await.map_err(|_| DialFailure {
+        stream.write_all(&init_frame).await.map_err(|_| DialFailure {
+            reply: Reply::GeneralFailure,
+            kind: FailureKind::GeneralFailure,
+        })?;
+        stream.flush().await.map_err(|_| DialFailure {
             reply: Reply::GeneralFailure,
             kind: FailureKind::GeneralFailure,
         })?;
 
-        let (net_reader, mut net_writer) = tcp.into_split();
+        let (net_reader, mut net_writer) = tokio::io::split(stream);
         let (app_stream, tunnel_side) = tokio::io::duplex(32 * 1024);
         let (mut app_reader, mut app_writer) = tokio::io::split(tunnel_side);
 
@@ -670,10 +771,245 @@ impl ShadowsocksUpstream {
             let _ = app_writer.shutdown().await;
         });
 
-        Ok((Box::new(app_stream), local_addr))
+        Ok(Box::new(app_stream))
     }
 }
 
+#[derive(Clone)]
+pub struct VlessUpstream {
+    endpoint: UpstreamEndpoint,
+    uuid_bytes: [u8; 16],
+    tls: Option<CompiledTls>,
+}
+
+impl VlessUpstream {
+    pub fn direct_endpoint(&self) -> Option<SocketAddr> {
+        self.endpoint.direct_socket_addr()
+    }
+
+    pub(crate) fn upstream_endpoint(&self) -> &UpstreamEndpoint {
+        &self.endpoint
+    }
+
+    pub(crate) fn from_node(
+        node: &OutboundNode,
+        roots: &RootCertStore,
+    ) -> Result<Self, ConfigError> {
+        let endpoint = parse_node_endpoint(node, "VLESS")?;
+        let prefix = format!("proxies[{}]", node.name);
+        let OutboundSettings::Vless {
+            uuid,
+            flow,
+            transport,
+        } = &node.settings
+        else {
+            return Err(ConfigError::new(
+                format!("{prefix}.type"),
+                "expected VLESS outbound settings",
+            ));
+        };
+        if !matches!(transport, TransportOpts::Tcp) {
+            return Err(ConfigError::new(
+                format!("{prefix}.network"),
+                "non-TCP VLESS transport is not supported yet",
+            ));
+        }
+        if flow.as_deref().is_some_and(|f| !f.is_empty()) {
+            return Err(ConfigError::new(
+                format!("{prefix}.flow"),
+                "VLESS XTLS flow modes are not supported yet",
+            ));
+        }
+        let parsed_uuid = Uuid::parse_str(uuid)
+            .map_err(|_| ConfigError::new(format!("{prefix}.uuid"), "invalid VLESS UUID"))?;
+        let tls = match &node.tls {
+            Some(opts) if opts.enabled => Some(CompiledTls::from_opts(
+                &node.name,
+                &endpoint.host(),
+                opts,
+                roots,
+            )?),
+            _ => None,
+        };
+        Ok(Self {
+            endpoint,
+            uuid_bytes: parsed_uuid.into_bytes(),
+            tls,
+        })
+    }
+
+    pub(crate) async fn connect_over_stream(
+        &self,
+        stream: BoxStream,
+        target: TargetAddr<'_>,
+    ) -> Result<BoxStream, DialFailure> {
+        let target_wire = encode_vless_target(target)?;
+        let mut stream: BoxStream = match &self.tls {
+            Some(tls) => tls.wrap_stream(stream).await?,
+            None => stream,
+        };
+
+        let mut header = Vec::with_capacity(1 + 16 + 1 + 1 + target_wire.len());
+        header.push(VLESS_VERSION);
+        header.extend_from_slice(&self.uuid_bytes);
+        header.push(0x00); // Addons protobuf length = 0
+        header.push(VLESS_CMD_TCP);
+        header.extend_from_slice(&target_wire);
+
+        stream.write_all(&header).await.map_err(|_| DialFailure {
+            reply: Reply::GeneralFailure,
+            kind: FailureKind::GeneralFailure,
+        })?;
+        stream.flush().await.map_err(|_| DialFailure {
+            reply: Reply::GeneralFailure,
+            kind: FailureKind::GeneralFailure,
+        })?;
+        Ok(Box::new(VlessStream::new(stream)))
+    }
+}
+
+enum VlessReadState {
+    Header { buf: [u8; 2], filled: usize },
+    Addons { remaining: usize },
+    Payload,
+}
+
+struct VlessStream<S> {
+    state: VlessReadState,
+    inner: S,
+}
+
+impl<S> VlessStream<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            state: VlessReadState::Header {
+                buf: [0u8; 2],
+                filled: 0,
+            },
+            inner,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for VlessStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        loop {
+            match this.state {
+                VlessReadState::Header {
+                    buf: ref mut hdr,
+                    ref mut filled,
+                } => {
+                    while *filled < 2 {
+                        let mut rb = ReadBuf::new(&mut hdr[*filled..]);
+                        ready!(Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
+                        let n = rb.filled().len();
+                        if n == 0 {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "EOF before VLESS response header",
+                            )));
+                        }
+                        *filled += n;
+                    }
+                    if hdr[0] != VLESS_VERSION {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid VLESS response version",
+                        )));
+                    }
+                    let addons_len = usize::from(hdr[1]);
+                    this.state = if addons_len == 0 {
+                        VlessReadState::Payload
+                    } else {
+                        VlessReadState::Addons {
+                            remaining: addons_len,
+                        }
+                    };
+                }
+                VlessReadState::Addons { ref mut remaining } => {
+                    let mut discard = [0u8; 256];
+                    while *remaining > 0 {
+                        let step = (*remaining).min(discard.len());
+                        let mut rb = ReadBuf::new(&mut discard[..step]);
+                        ready!(Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
+                        let n = rb.filled().len();
+                        if n == 0 {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "EOF inside VLESS response addons",
+                            )));
+                        }
+                        *remaining -= n;
+                    }
+                    this.state = VlessReadState::Payload;
+                }
+                VlessReadState::Payload => {
+                    return Pin::new(&mut this.inner).poll_read(cx, buf);
+                }
+            }
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for VlessStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut this.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+fn encode_vless_target(target: TargetAddr<'_>) -> Result<Vec<u8>, DialFailure> {
+    if target.port == 0 {
+        return Err(DialFailure {
+            reply: Reply::GeneralFailure,
+            kind: FailureKind::GeneralFailure,
+        });
+    }
+    let mut out = Vec::with_capacity(260);
+    out.extend_from_slice(&target.port.to_be_bytes());
+    match target.host {
+        TargetHost::Ip(IpAddr::V4(ip)) => {
+            out.push(VLESS_ATYP_IPV4);
+            out.extend_from_slice(&ip.octets());
+        }
+        TargetHost::Domain(name) => {
+            let len = u8::try_from(name.len()).map_err(|_| DialFailure {
+                reply: Reply::AddressTypeNotSupported,
+                kind: FailureKind::ProtocolError,
+            })?;
+            if len == 0 || !name.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(DialFailure {
+                    reply: Reply::AddressTypeNotSupported,
+                    kind: FailureKind::ProtocolError,
+                });
+            }
+            out.push(VLESS_ATYP_DOMAIN);
+            out.push(len);
+            out.extend_from_slice(name.as_bytes());
+        }
+        TargetHost::Ip(IpAddr::V6(ip)) => {
+            out.push(VLESS_ATYP_IPV6);
+            out.extend_from_slice(&ip.octets());
+        }
+    }
+    Ok(out)
+}
 pub(crate) fn encode_socks5_target(target: TargetAddr<'_>) -> Result<Vec<u8>, DialFailure> {
     if target.port == 0 {
         return Err(DialFailure {
@@ -923,4 +1259,97 @@ fn parse_socks5_target_slice(buf: &[u8]) -> io::Result<(String, u16, usize)> {
             "unsupported SS ATYP",
         )),
     }
+}
+
+/// Test helper accepting one VLESS v0 TCP session (over plain TCP or TLS), verifying the 16-byte
+/// UUID, returning a response header with `response_addons`, and echoing received chunks prefixed with `tag`.
+#[doc(hidden)]
+pub async fn accept_vless_echo_once<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    expected_uuid: [u8; 16],
+    response_addons: &[u8],
+    tag: &[u8],
+) -> io::Result<(String, u16)> {
+    let ver = stream.read_u8().await?;
+    if ver != VLESS_VERSION {
+        let _ = stream.shutdown().await;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported VLESS version",
+        ));
+    }
+    let mut uuid = [0u8; 16];
+    stream.read_exact(&mut uuid).await?;
+    if uuid != expected_uuid {
+        let _ = stream.shutdown().await;
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "VLESS UUID mismatch",
+        ));
+    }
+    let addons_len = usize::from(stream.read_u8().await?);
+    if addons_len > 0 {
+        let mut discard = vec![0u8; addons_len];
+        stream.read_exact(&mut discard).await?;
+    }
+    let cmd = stream.read_u8().await?;
+    if cmd != VLESS_CMD_TCP {
+        let _ = stream.shutdown().await;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported VLESS command",
+        ));
+    }
+    let port = stream.read_u16().await?;
+    let atyp = stream.read_u8().await?;
+    let host = match atyp {
+        VLESS_ATYP_IPV4 => {
+            let mut b = [0u8; 4];
+            stream.read_exact(&mut b).await?;
+            Ipv4Addr::from(b).to_string()
+        }
+        VLESS_ATYP_DOMAIN => {
+            let len = usize::from(stream.read_u8().await?);
+            let mut b = vec![0u8; len];
+            stream.read_exact(&mut b).await?;
+            String::from_utf8(b)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid VLESS domain"))?
+        }
+        VLESS_ATYP_IPV6 => {
+            let mut b = [0u8; 16];
+            stream.read_exact(&mut b).await?;
+            Ipv6Addr::from(b).to_string()
+        }
+        _ => {
+            let _ = stream.shutdown().await;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported VLESS ATYP",
+            ));
+        }
+    };
+
+    let resp_addons_len = u8::try_from(response_addons.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "response_addons too long"))?;
+    let mut resp_hdr = Vec::with_capacity(2 + response_addons.len());
+    resp_hdr.push(VLESS_VERSION);
+    resp_hdr.push(resp_addons_len);
+    resp_hdr.extend_from_slice(response_addons);
+    stream.write_all(&resp_hdr).await?;
+    stream.flush().await?;
+
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let mut out = Vec::with_capacity(tag.len() + n);
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&buf[..n]);
+        stream.write_all(&out).await?;
+        stream.flush().await?;
+    }
+    let _ = stream.shutdown().await;
+    Ok((host, port))
 }

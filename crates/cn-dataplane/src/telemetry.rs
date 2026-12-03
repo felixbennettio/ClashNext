@@ -141,7 +141,7 @@ impl Telemetry {
         self.active_connections.fetch_add(1, Ordering::Relaxed);
         SessionGuard {
             telemetry: Arc::clone(self),
-            node: None,
+            leases: Vec::new(),
         }
     }
 
@@ -149,7 +149,7 @@ impl Telemetry {
         self.rejected_connections.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn record_node_success(&self, name: &str, rtt: Duration) -> Arc<NodeMetrics> {
+    pub(crate) fn record_node_success(&self, name: &str, rtt: Duration) -> NodeLease {
         let metrics = self.node(name);
         metrics.success_count.fetch_add(1, Ordering::Relaxed);
         metrics.healthy.store(true, Ordering::Relaxed);
@@ -158,7 +158,7 @@ impl Telemetry {
         metrics.has_rtt.store(true, Ordering::Relaxed);
         *metrics.last_error.write() = None;
         metrics.active_connections.fetch_add(1, Ordering::Relaxed);
-        metrics
+        NodeLease(metrics)
     }
 
     pub fn record_probe_rtt(&self, name: &str, rtt: Duration) {
@@ -215,14 +215,22 @@ impl Telemetry {
     }
 }
 
+pub(crate) struct NodeLease(Arc<NodeMetrics>);
+
+impl Drop for NodeLease {
+    fn drop(&mut self) {
+        self.0.active_connections.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub(crate) struct SessionGuard {
     telemetry: Arc<Telemetry>,
-    node: Option<Arc<NodeMetrics>>,
+    leases: Vec<NodeLease>,
 }
 
 impl SessionGuard {
-    pub(crate) fn attach_node(&mut self, node: Arc<NodeMetrics>) {
-        self.node = Some(node);
+    pub(crate) fn attach_leases(&mut self, leases: Vec<NodeLease>) {
+        self.leases.extend(leases);
     }
 }
 
@@ -231,9 +239,7 @@ impl Drop for SessionGuard {
         self.telemetry
             .active_connections
             .fetch_sub(1, Ordering::Relaxed);
-        if let Some(node) = self.node.take() {
-            node.active_connections.fetch_sub(1, Ordering::Relaxed);
-        }
+        self.leases.clear();
     }
 }
 

@@ -446,7 +446,9 @@ async fn read_ws_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Optio
     let mut hdr = [0u8; 2];
     match reader.read(&mut hdr[..1]).await? {
         0 => return Ok(None),
-        1 => reader.read_exact(&mut hdr[1..]).await?,
+        1 => {
+            reader.read_exact(&mut hdr[1..]).await?;
+        }
         _ => unreachable!(),
     }
     let opcode = hdr[0] & 0x0f;

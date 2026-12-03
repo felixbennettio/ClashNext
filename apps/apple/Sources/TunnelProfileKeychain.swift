@@ -36,19 +36,26 @@ struct TunnelProfileKeychain: Sendable {
         remove(account: item.account)
     }
 
+    func removeReplaced(reference: Data) -> Bool {
+        var attributes = query(account: nil)
+        attributes[kSecValuePersistentRef as String] = reference
+        let status = SecItemDelete(attributes as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
+
     private func remove(account: String) -> Bool {
         let status = SecItemDelete(query(account: account) as CFDictionary)
         return status == errSecSuccess || status == errSecItemNotFound
     }
 
-    private func query(account: String) -> [String: Any] {
+    private func query(account: String?) -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: "zone.routeforge.clashnext.tunnel.profile",
             kSecAttrAccessGroup as String: accessGroup,
-            kSecAttrAccount as String: account,
             kSecAttrSynchronizable as String: false
         ]
+        if let account { query[kSecAttrAccount as String] = account }
         #if os(macOS)
         query[kSecUseDataProtectionKeychain as String] = true
         #endif

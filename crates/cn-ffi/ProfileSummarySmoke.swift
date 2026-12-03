@@ -38,7 +38,13 @@ checkOffice(route)
 func openSession(_ profile: String, _ name: String) -> OpaquePointer? {
     Array(profile.utf8).withUnsafeBufferPointer { bytes in
         Array(name.utf8).withUnsafeBufferPointer { node in
-            cn_session_open(bytes.baseAddress, bytes.count, node.baseAddress, node.count)
+            var opened = CNSplitRoute()
+            let handle = cn_session_open_with_route(bytes.baseAddress, bytes.count, node.baseAddress, node.count, &opened)
+            if handle != nil {
+                precondition(opened.endpoint == (127, 0, 0, 1) && opened.interface_addr == (10, 2, 3, 4))
+                precondition(opened.routed_host == (10, 9, 8, 7) && opened.port == 51820 && opened.mtu == 1380)
+            }
+            return handle
         }
     }
 }

@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main, dev/apple-core]
+    branches: [main]
 permissions:
   contents: read
 jobs:
@@ -48,7 +48,7 @@ jobs:
           fi
           entries=$(unzip -Z1 "$apk")
           for abi in arm64-v8a x86_64; do
-            grep -Eq "^lib/$abi/[^/]+\\.so$" <<< "$entries"
+            grep -Fxq "lib/$abi/libcn_profile_jni.so" <<< "$entries"
           done
       - name: Allow the runner to use KVM
         run: |

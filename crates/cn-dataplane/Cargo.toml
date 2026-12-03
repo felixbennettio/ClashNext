@@ -6,8 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-cn-rules.workspace = true
-tokio.workspace = true
-
-[dev-dependencies]
 cn-ir.workspace = true
+cn-rules.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

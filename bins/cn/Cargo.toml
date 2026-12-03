@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+cn-dataplane.workspace = true
 cn-ir.workspace = true
 cn-rules.workspace = true
 cn-dns.workspace = true

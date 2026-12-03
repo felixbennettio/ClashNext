@@ -1,15 +1,17 @@
-//! A bounded SOCKS5 TCP CONNECT relay with loopback sockets on both ends.
+//! A bounded SOCKS5 TCP CONNECT relay with explicit static outbounds.
 //!
-//! Requests require a `DIRECT` decision from the supplied rule table. Native
-//! IPv4 and IPv6 loopback literals are supported. The domain form `localhost`
-//! (with an optional trailing dot) maps to `127.0.0.1` without DNS. Rules see
-//! the requested domain, when present, and the actual destination IP, when
-//! known. Process metadata is unavailable.
+//! Inbound listeners bind loopback addresses only. `DIRECT` routes remain
+//! restricted to loopback destinations (`127.0.0.1`, `::1`, and `localhost`
+//! without DNS). Rules targeting a validated static `SOCKS5` upstream forward
+//! the requested literal IP or domain verbatim over TCP `CONNECT` and never
+//! fall back to `DIRECT` on authentication, policy, or upstream errors.
 
+pub mod outbound;
 pub mod packet;
 pub mod udp;
 
 use cn_rules::{Decision, Query, RuleTable};
+use outbound::{OutboundTable, RouteAction, TargetAddr, TargetHost};
 use std::{
     future::Future,
     io,
@@ -45,12 +47,24 @@ impl Default for Limits {
 pub struct Socks5Server {
     listener: TcpListener,
     rules: Arc<RuleTable>,
+    outbounds: Arc<OutboundTable>,
     limits: Limits,
 }
 
 impl Socks5Server {
-    /// Bind a native loopback address. Port zero selects an ephemeral port.
+    /// Bind a native loopback address with `DIRECT` (loopback-only) and `REJECT`.
+    /// Port zero selects an ephemeral port.
     pub async fn bind(addr: SocketAddr, rules: Arc<RuleTable>, limits: Limits) -> io::Result<Self> {
+        Self::bind_with_outbounds(addr, rules, Arc::new(OutboundTable::direct_only()), limits).await
+    }
+
+    /// Bind a native loopback address and route matched sessions through `outbounds`.
+    pub async fn bind_with_outbounds(
+        addr: SocketAddr,
+        rules: Arc<RuleTable>,
+        outbounds: Arc<OutboundTable>,
+        limits: Limits,
+    ) -> io::Result<Self> {
         if !addr.ip().is_loopback() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -63,9 +77,15 @@ impl Socks5Server {
                 "SOCKS5 handshake timeout must be positive",
             ));
         }
+        if addr.port() != 0 {
+            outbounds.ensure_not_listener(addr)?;
+        }
+        let listener = TcpListener::bind(addr).await?;
+        outbounds.ensure_not_listener(listener.local_addr()?)?;
         Ok(Self {
-            listener: TcpListener::bind(addr).await?,
+            listener,
             rules,
+            outbounds,
             limits,
         })
     }
@@ -80,6 +100,7 @@ impl Socks5Server {
         let Self {
             listener,
             rules,
+            outbounds,
             limits,
         } = self;
         let mut sessions = JoinSet::new();
@@ -96,6 +117,7 @@ impl Socks5Server {
                                 client,
                                 peer.port(),
                                 Arc::clone(&rules),
+                                Arc::clone(&outbounds),
                                 limits,
                             ));
                         }
@@ -120,7 +142,8 @@ const DOMAIN: u8 = 3;
 const IPV6: u8 = 4;
 
 #[repr(u8)]
-enum Reply {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reply {
     Succeeded = 0,
     GeneralFailure = 1,
     NotAllowed = 2,
@@ -128,6 +151,14 @@ enum Reply {
     ConnectionRefused = 5,
     CommandNotSupported = 7,
     AddressTypeNotSupported = 8,
+}
+
+pub(crate) fn map_connect_error(error: io::Error) -> Reply {
+    match error.kind() {
+        io::ErrorKind::ConnectionRefused => Reply::ConnectionRefused,
+        io::ErrorKind::PermissionDenied => Reply::NotAllowed,
+        _ => Reply::GeneralFailure,
+    }
 }
 
 enum Host {
@@ -140,8 +171,14 @@ struct Request {
     port: u16,
 }
 
-async fn serve_client(mut client: TcpStream, src_port: u16, rules: Arc<RuleTable>, limits: Limits) {
-    let opening = handshake(&mut client, src_port, &rules);
+async fn serve_client(
+    mut client: TcpStream,
+    src_port: u16,
+    rules: Arc<RuleTable>,
+    outbounds: Arc<OutboundTable>,
+    limits: Limits,
+) {
+    let opening = handshake(&mut client, src_port, &rules, &outbounds);
     if let Ok(Ok(Some(mut upstream))) = timeout(limits.handshake_timeout, opening).await {
         // EOF shuts down the opposite write half while the reverse copy continues.
         let _ = copy_bidirectional(&mut client, &mut upstream).await;
@@ -152,6 +189,7 @@ async fn handshake(
     client: &mut TcpStream,
     src_port: u16,
     rules: &RuleTable,
+    outbounds: &OutboundTable,
 ) -> io::Result<Option<TcpStream>> {
     let mut greeting = [0; 2];
     client.read_exact(&mut greeting).await?;
@@ -168,12 +206,12 @@ async fn handshake(
     client.write_all(&[VERSION, NO_AUTH]).await?;
 
     let upstream = match read_request(client).await? {
-        Ok(request) => connect(request, src_port, rules).await,
+        Ok(request) => connect(request, src_port, rules, outbounds).await,
         Err(reply) => Err(reply),
     };
     match upstream {
         Ok(upstream) => {
-            send_reply(client, Reply::Succeeded, Some(upstream.local_addr()?)).await?;
+            send_reply(client, Reply::Succeeded, upstream.local_addr().ok()).await?;
             Ok(Some(upstream))
         }
         Err(reply) => {
@@ -228,7 +266,12 @@ async fn read_request(client: &mut TcpStream) -> io::Result<Result<Request, Repl
     Ok(Ok(Request { host, port }))
 }
 
-async fn connect(request: Request, src_port: u16, rules: &RuleTable) -> Result<TcpStream, Reply> {
+async fn connect(
+    request: Request,
+    src_port: u16,
+    rules: &RuleTable,
+    outbounds: &OutboundTable,
+) -> Result<TcpStream, Reply> {
     let (domain, destination) = match &request.host {
         Host::Ip(ip) => (None, Some(*ip)),
         Host::Domain(name) => {
@@ -248,21 +291,34 @@ async fn connect(request: Request, src_port: u16, rules: &RuleTable) -> Result<T
         network: Some("tcp"),
         ..Query::default()
     });
-    if !matches!(decision, Decision::Matched { target: "DIRECT", .. }) {
+    let Decision::Matched { target, .. } = decision else {
         return Err(Reply::NotAllowed);
+    };
+    match outbounds.action(target) {
+        Some(RouteAction::Direct) => {
+            let ip = destination.ok_or(Reply::HostUnreachable)?;
+            if !ip.is_loopback() {
+                return Err(Reply::NotAllowed);
+            }
+            TcpStream::connect(SocketAddr::new(ip, request.port))
+                .await
+                .map_err(map_connect_error)
+        }
+        Some(RouteAction::Socks5(upstream)) => {
+            let target = match &request.host {
+                Host::Ip(ip) => TargetAddr {
+                    host: TargetHost::Ip(*ip),
+                    port: request.port,
+                },
+                Host::Domain(name) => TargetAddr {
+                    host: TargetHost::Domain(name.as_str()),
+                    port: request.port,
+                },
+            };
+            upstream.connect(target).await
+        }
+        Some(RouteAction::Reject) | None => Err(Reply::NotAllowed),
     }
-    let ip = destination.ok_or(Reply::HostUnreachable)?;
-    if !ip.is_loopback() {
-        return Err(Reply::NotAllowed);
-    }
-
-    TcpStream::connect(SocketAddr::new(ip, request.port))
-        .await
-        .map_err(|error| match error.kind() {
-            io::ErrorKind::ConnectionRefused => Reply::ConnectionRefused,
-            io::ErrorKind::PermissionDenied => Reply::NotAllowed,
-            _ => Reply::GeneralFailure,
-        })
 }
 
 async fn send_reply(
@@ -294,7 +350,10 @@ async fn send_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cn_ir::model::{RuleSpec, RuleType};
+    use cn_ir::{
+        clash::import_clash_yaml,
+        model::{RuleSpec, RuleType},
+    };
     use tokio::{sync::oneshot, task::JoinHandle};
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -314,6 +373,28 @@ mod tests {
         let server = Socks5Server::bind(
             SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             Arc::new(RuleTable::compile(rules).unwrap()),
+            Limits::default(),
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr().unwrap();
+        let (stop, shutdown) = oneshot::channel();
+        let task = tokio::spawn(server.serve(async move {
+            let _ = shutdown.await;
+        }));
+        (addr, stop, task)
+    }
+
+    async fn start_profile_proxy(
+        yaml: &str,
+    ) -> (SocketAddr, oneshot::Sender<()>, JoinHandle<io::Result<()>>) {
+        let profile = import_clash_yaml(yaml).unwrap();
+        let rules = Arc::new(RuleTable::compile(&profile.rules).unwrap());
+        let outbounds = Arc::new(OutboundTable::from_profile(&profile).unwrap());
+        let server = Socks5Server::bind_with_outbounds(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            rules,
+            outbounds,
             Limits::default(),
         )
         .await
@@ -440,5 +521,186 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn forwards_matched_domain_through_authenticated_socks5_upstream() {
+        timeout(TEST_TIMEOUT, async {
+            let backend = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let backend_addr = backend.local_addr().unwrap();
+            let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let upstream_addr = upstream.local_addr().unwrap();
+
+            let upstream_task = tokio::spawn(async move {
+                let (mut inbound, _) = upstream.accept().await.unwrap();
+                let mut greet = [0u8; 4];
+                inbound.read_exact(&mut greet).await.unwrap();
+                assert_eq!(greet, [5, 2, 0, 2]);
+                inbound.write_all(&[5, 2]).await.unwrap();
+
+                assert_eq!(inbound.read_u8().await.unwrap(), 1);
+                let ulen = usize::from(inbound.read_u8().await.unwrap());
+                let mut uname = vec![0u8; ulen];
+                inbound.read_exact(&mut uname).await.unwrap();
+                let plen = usize::from(inbound.read_u8().await.unwrap());
+                let mut pass = vec![0u8; plen];
+                inbound.read_exact(&mut pass).await.unwrap();
+                assert_eq!(uname, b"operator");
+                assert_eq!(pass, b" hunter2 ");
+                inbound.write_all(&[1, 0]).await.unwrap();
+
+                let mut head = [0u8; 5];
+                inbound.read_exact(&mut head).await.unwrap();
+                assert_eq!(&head[..4], &[5, 1, 0, 3]);
+                let mut domain = vec![0u8; usize::from(head[4])];
+                inbound.read_exact(&mut domain).await.unwrap();
+                assert_eq!(domain, b"service.internal.test");
+                let dst_port = inbound.read_u16().await.unwrap();
+                assert_eq!(dst_port, backend_addr.port());
+
+                let mut target = TcpStream::connect(backend_addr).await.unwrap();
+                let egress_local = target.local_addr().unwrap();
+                // Reply with an IPv6 bound address (22 bytes) to verify variable-length reply parsing.
+                let mut reply = vec![5, 0, 0, 4];
+                reply.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+                reply.extend_from_slice(&egress_local.port().to_be_bytes());
+                inbound.write_all(&reply).await.unwrap();
+                let _ = copy_bidirectional(&mut inbound, &mut target).await;
+                egress_local
+            });
+
+            let backend_task = tokio::spawn(async move {
+                let (mut conn, peer) = backend.accept().await.unwrap();
+                let mut req = Vec::new();
+                conn.read_to_end(&mut req).await.unwrap();
+                assert_eq!(req, b"hello-via-socks");
+                let response = format!("from={peer}");
+                conn.write_all(response.as_bytes()).await.unwrap();
+                conn.shutdown().await.unwrap();
+                peer
+            });
+
+            let yaml = format!(
+                "proxies:\n  - name: edge\n    type: socks5\n    server: 127.0.0.1\n    port: {}\n    username: operator\n    password: ' hunter2 '\nrules:\n  - DOMAIN,service.internal.test,edge\n  - MATCH,REJECT\n",
+                upstream_addr.port()
+            );
+            let (proxy, stop, proxy_task) = start_profile_proxy(&yaml).await;
+
+            let mut client = negotiate(proxy).await;
+            let mut addr_wire = vec![3, b"service.internal.test".len() as u8];
+            addr_wire.extend_from_slice(b"service.internal.test");
+            let reply = request(&mut client, &addr_wire, backend_addr.port()).await;
+            assert_eq!(reply[1], 0);
+            client.write_all(b"hello-via-socks").await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut body = String::new();
+            client.read_to_string(&mut body).await.unwrap();
+
+            let egress_local = upstream_task.await.unwrap();
+            let observed_peer = backend_task.await.unwrap();
+            assert_eq!(observed_peer, egress_local);
+            assert_eq!(body, format!("from={egress_local}"));
+
+            stop.send(()).unwrap();
+            proxy_task.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn upstream_auth_or_transport_failures_never_fall_back_to_direct() {
+        timeout(TEST_TIMEOUT, async {
+            let direct_trap = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let trap_port = direct_trap.local_addr().unwrap().port();
+            let auth_reject_srv = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let auth_port = auth_reject_srv.local_addr().unwrap().port();
+
+            let reject_task = tokio::spawn(async move {
+                let (mut inbound, _) = auth_reject_srv.accept().await.unwrap();
+                let mut greet = [0u8; 4];
+                inbound.read_exact(&mut greet).await.unwrap();
+                inbound.write_all(&[5, 2]).await.unwrap();
+                let mut hdr = [0u8; 2];
+                inbound.read_exact(&mut hdr).await.unwrap();
+                let mut u = vec![0u8; usize::from(hdr[1])];
+                inbound.read_exact(&mut u).await.unwrap();
+                let plen = usize::from(inbound.read_u8().await.unwrap());
+                let mut p = vec![0u8; plen];
+                inbound.read_exact(&mut p).await.unwrap();
+                inbound.write_all(&[1, 1]).await.unwrap();
+            });
+
+            let closed_probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let closed_port = closed_probe.local_addr().unwrap().port();
+            drop(closed_probe);
+
+            let yaml = format!(
+                "proxies:\n  - name: bad-auth\n    type: socks5\n    server: 127.0.0.1\n    port: {auth_port}\n    username: user\n    password: wrong\n  - name: dead-up\n    type: socks5\n    server: 127.0.0.1\n    port: {closed_port}\nrules:\n  - DOMAIN,auth.internal.test,bad-auth\n  - MATCH,dead-up\n"
+            );
+            let (proxy, stop, task) = start_profile_proxy(&yaml).await;
+
+            // 1. Auth rejection targeting a reachable loopback port must not connect directly.
+            let mut c1 = negotiate(proxy).await;
+            let r1 = request(&mut c1, b"\x03\x12auth.internal.test", trap_port).await;
+            assert_eq!(r1[1], Reply::NotAllowed as u8);
+            reject_task.await.unwrap();
+
+            // 2. Offline upstream targeting the exact trap IP:port must never connect directly.
+            let mut c2 = negotiate(proxy).await;
+            let r2 = request(&mut c2, &[1, 127, 0, 0, 1], trap_port).await;
+            assert_eq!(r2[1], Reply::ConnectionRefused as u8);
+
+            assert!(
+                timeout(Duration::from_millis(50), direct_trap.accept())
+                    .await
+                    .is_err()
+            );
+            stop.send(()).unwrap();
+            task.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn profile_compilation_rejects_unsupported_targets_and_options() {
+        for (yaml, expected_reason) in [
+            (
+                "mode: global\nrules: ['MATCH,DIRECT']",
+                "proxy requires rule mode",
+            ),
+            (
+                "proxies:\n  - {name: edge, type: socks5, server: example.org, port: 1080}\nrules: ['MATCH,edge']",
+                "numeric IP address",
+            ),
+            (
+                "proxies:\n  - {name: edge, type: socks4, server: 127.0.0.1, port: 1080}\nrules: ['MATCH,edge']",
+                "only SOCKS5",
+            ),
+            (
+                "proxies:\n  - {name: edge, type: socks5, server: 127.0.0.1, port: 1080, tls: true}\nrules: ['MATCH,edge']",
+                "TLS on SOCKS5",
+            ),
+            (
+                "proxies:\n  - {name: edge, type: socks5, server: 127.0.0.1, port: 1080, username: only-user}\nrules: ['MATCH,edge']",
+                "both username and password",
+            ),
+            (
+                "proxies:\n  - {name: edge, type: http, server: 127.0.0.1, port: 8080}\nrules: ['MATCH,edge']",
+                "not supported",
+            ),
+            (
+                "proxies:\n  - {name: edge, type: socks5, server: 127.0.0.1, port: 1080}\nproxy-groups:\n  - {name: Auto, type: select, proxies: [edge]}\nrules: ['MATCH,Auto']",
+                "proxy groups are not supported",
+            ),
+        ] {
+            let profile = import_clash_yaml(yaml).unwrap();
+            let err = OutboundTable::from_profile(&profile).unwrap_err();
+            assert!(
+                err.to_string().contains(expected_reason),
+                "expected '{expected_reason}' in '{err}'"
+            );
+        }
     }
 }

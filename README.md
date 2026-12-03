@@ -4,11 +4,11 @@ English · [简体中文](README.zh-CN.md) · [Roadmap](docs/ROADMAP.md) · [Tar
 
 [![Rust and Apple CI on main](https://github.com/felixbennettio/ClashNext/actions/workflows/cn-ir.yml/badge.svg?branch=main)](https://github.com/felixbennettio/ClashNext/actions/workflows/cn-ir.yml)
 
-ClashNext is a Rust routing project with native Apple and Android clients. Today you can inspect a profile, explain a route and run a split DNS resolver. The Apple hosts also embed a single-peer WireGuard packet tunnel for one private IPv4 host (`/32`). **Forwarding through the signed system VPN has not been verified on a Mac or iPhone.** Importing a node is not evidence that its protocol can carry traffic.
+ClashNext is a Rust routing project with native Apple and Android clients. Today you can inspect a profile, explain a route, run a split DNS resolver and relay matched TCP `CONNECT` sessions through an explicit static `SOCKS5` upstream on loopback. The Apple hosts also embed a single-peer WireGuard packet tunnel for one private IPv4 host (`/32`). **Forwarding through the signed system VPN has not been verified on a Mac or iPhone.** Importing a node is not evidence that its protocol can carry traffic.
 
 ## Try the CLI
 
-With a built `cn` binary, run either command against a local profile:
+With a built `cn` binary, run these commands against a local profile:
 
 ```bash
 cn why example.org --profile profile.yaml
@@ -33,6 +33,12 @@ dns:
 
 The listener is loopback-only and does not change system DNS. Truncated UDP replies retry over TCP at the same upstream. Encrypted upstreams are rejected, not downgraded. [Windows/Linux process tests](https://github.com/felixbennettio/ClashNext/actions/runs/46868694369).
 
+```bash
+cn proxy --profile profile.yaml --listen 127.0.0.1:1080
+```
+
+`proxy` binds a loopback SOCKS5 listener and routes TCP `CONNECT` requests using the same ordered rules as `why`. Static `socks5` nodes (with optional username/password), loopback `DIRECT` and `REJECT` are supported; proxy groups, non-loopback `DIRECT` and unimplemented outbound protocols are rejected rather than falling back to direct connections.
+
 ## Platform previews
 
 | iPhone simulator | macOS window | Android emulator |
@@ -44,7 +50,7 @@ These are profile inspectors. Android has no VPN service yet; Windows and Linux 
 
 ## Repository and verification
 
-The [workspace](Cargo.toml) contains `cn-ir` (profile import/overrides), `cn-rules` (ordered matching), `cn-dns`, `cn-mesh` (WireGuard), `cn-dataplane` (bounded loopback relay), `cn-ffi` (native interfaces), `cn-sync` (offline vault encryption), and [`bins/cn`](bins/cn). Native apps live in [`apps/apple`](apps/apple) and [`apps/android`](apps/android).
+The [workspace](Cargo.toml) contains `cn-ir` (profile import/overrides), `cn-rules` (ordered matching), `cn-dns`, `cn-mesh` (WireGuard), `cn-dataplane` (SOCKS5 loopback listener and static SOCKS5 upstream relay), `cn-ffi` (native interfaces), `cn-sync` (offline vault encryption), and [`bins/cn`](bins/cn). Native apps live in [`apps/apple`](apps/apple) and [`apps/android`](apps/android).
 
 | Workflow | What it verifies | Run history |
 |---|---|---|

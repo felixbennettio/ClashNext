@@ -63,9 +63,7 @@ cn-rules = { path = "crates/cn-rules" }
 cn-dns = { path = "crates/cn-dns" }
 cn-mesh = { path = "crates/cn-mesh" }
 cn-dataplane = { path = "crates/cn-dataplane" }
-cn-updater = { path = "crates/cn-updater" }
 cn-sync = { path = "crates/cn-sync" }
-cn-core = { path = "crates/cn-core" }
 cn-ffi = { path = "crates/cn-ffi" }
 
 [profile.release]

@@ -3,11 +3,15 @@
 use crate::{
     map_connect_error,
     outbound::{
-        ConfigError, DialFailure, OutboundTable, RouteAction, SelectionError, TargetAddr,
-        TargetHost, MAX_CHAIN_HOPS,
+        hash_target_addr, ConfigError, DialFailure, OutboundTable, RouteAction, SelectionError,
+        TargetAddr, TargetHost, MAX_CHAIN_HOPS,
     },
+    prober::ProbeError,
     protocols::{bind_udp_matching, BoxStream, UpstreamEndpoint},
-    telemetry::{FailureKind, NodeLease, SessionGuard, Telemetry, TelemetrySnapshot},
+    telemetry::{
+        ConnectionSnapshot, FailureKind, NodeLease, SessionGuard, Telemetry, TelemetrySnapshot,
+        TrafficWindowSnapshot,
+    },
     Host, Reply, Request,
 };
 use arc_swap::ArcSwap;
@@ -23,7 +27,10 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use thiserror::Error;
@@ -56,8 +63,8 @@ pub struct ProxyRuntime {
     tls_roots: RwLock<RootCertStore>,
     telemetry: Arc<Telemetry>,
     listener_addr: RwLock<Option<SocketAddr>>,
+    sniff_enabled: AtomicBool,
 }
-
 impl ProxyRuntime {
     pub fn new(rules: Arc<RuleTable>, outbounds: Arc<OutboundTable>) -> Arc<Self> {
         Self::new_with_roots(rules, outbounds, webpki_root_store())
@@ -78,6 +85,7 @@ impl ProxyRuntime {
             tls_roots: RwLock::new(roots),
             telemetry,
             listener_addr: RwLock::new(None),
+            sniff_enabled: AtomicBool::new(false),
         })
     }
 
@@ -231,14 +239,143 @@ impl ProxyRuntime {
         Arc::clone(&self.policy.load().rules)
     }
 
-    /// Shrinks dynamic in-memory caches (such as the Fake-IP pool) in response to
+    /// Shrinks dynamic in-memory caches (Fake-IP pool and traffic ring buffer) in response to
     /// OS memory-pressure notifications (`NEPacketTunnelProvider` / `onTrimMemory`).
     pub fn on_memory_warning(&self) -> usize {
+        let dns_evicted = self
+            .dns
+            .read()
+            .as_ref()
+            .map_or(0, SharedDns::on_memory_warning);
+        dns_evicted.saturating_add(self.telemetry.shrink_on_memory_warning())
+    }
+
+    pub fn set_sniff_enabled(&self, enabled: bool) {
+        self.sniff_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn sniff_enabled(&self) -> bool {
+        self.sniff_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn active_connections(&self) -> Vec<ConnectionSnapshot> {
+        self.telemetry.active_connections_list()
+    }
+
+    pub fn close_connection(&self, id: u64) -> bool {
+        self.telemetry.close_connection(id)
+    }
+
+    pub fn close_all_connections(&self) -> usize {
+        self.telemetry.close_all_connections()
+    }
+
+    pub fn sample_traffic(&self) -> TrafficWindowSnapshot {
+        self.telemetry.sample_traffic_window()
+    }
+
+    pub(crate) fn policy_arc(&self) -> Arc<CompiledPolicy> {
+        self.policy.load_full()
+    }
+
+    pub(crate) fn tls_roots_clone(&self) -> RootCertStore {
+        self.tls_roots.read().clone()
+    }
+
+    pub(crate) fn is_fake_ip(&self, ip: IpAddr) -> bool {
         self.dns
             .read()
             .as_ref()
-            .map_or(0, SharedDns::on_memory_warning)
+            .and_then(|d| d.lookup_fake_ip_domain(ip))
+            .is_some()
     }
+
+    pub(crate) fn primary_candidate_leaf(
+        &self,
+        policy: &CompiledPolicy,
+        target_name: &str,
+    ) -> Option<String> {
+        let selections = self.selections.read();
+        policy
+            .outbounds
+            .resolve_candidates(target_name, &selections, &self.telemetry)
+            .into_iter()
+            .find(|(_, action)| action.upstream_endpoint().is_some())
+            .map(|(name, _)| name.to_owned())
+    }
+
+    pub(crate) async fn dial_named_target(
+        &self,
+        policy: &CompiledPolicy,
+        target_name: &str,
+        target_addr: TargetAddr<'_>,
+    ) -> Result<(BoxStream, Option<String>, Vec<NodeLease>), ProbeError> {
+        let hash_key = hash_target_addr(target_addr);
+        let candidates = {
+            let selections = self.selections.read();
+            policy.outbounds.resolve_candidates_hashed(
+                target_name,
+                &selections,
+                &self.telemetry,
+                hash_key,
+            )
+        };
+        if candidates.is_empty() {
+            return Err(ProbeError::Rejected);
+        }
+        let dns = self.dns.read().clone();
+        let mut saw_reject = false;
+        for (node_name, action) in candidates {
+            match action {
+                RouteAction::Reject => {
+                    saw_reject = true;
+                }
+                RouteAction::Direct => {
+                    let ip = match target_addr.host {
+                        TargetHost::Ip(ip) => ip,
+                        TargetHost::Domain(name) => {
+                            if name
+                                .strip_suffix('.')
+                                .unwrap_or(name)
+                                .eq_ignore_ascii_case("localhost")
+                            {
+                                IpAddr::V4(Ipv4Addr::LOCALHOST)
+                            } else if let Some(dns_handle) = dns.as_ref() {
+                                dns_handle
+                                    .resolve_ip_for_routing(name)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .ok_or(ProbeError::ConnectFailed)?
+                            } else {
+                                return Err(ProbeError::ConnectFailed);
+                            }
+                        }
+                    };
+                    if !ip.is_loopback() {
+                        return Err(ProbeError::Rejected);
+                    }
+                    if let Ok(tcp) = TcpStream::connect(SocketAddr::new(ip, target_addr.port)).await {
+                        return Ok((Box::new(tcp), None, Vec::new()));
+                    }
+                }
+                _ => {
+                    if let Ok((stream, _, leases)) = self
+                        .dial_route_action(policy, node_name, action, target_addr, 1)
+                        .await
+                    {
+                        return Ok((stream, Some(node_name.to_owned()), leases));
+                    }
+                }
+            }
+        }
+        if saw_reject {
+            Err(ProbeError::Rejected)
+        } else {
+            Err(ProbeError::ConnectFailed)
+        }
+    }
+
     pub fn select_group(&self, group: &str, member: &str) -> Result<(), SelectionError> {
         let policy = self.policy.load();
         policy.outbounds.validate_selection(group, member)?;
@@ -275,30 +412,40 @@ impl ProxyRuntime {
         src_port: u16,
         guard: &mut SessionGuard,
     ) -> Result<(BoxStream, Option<SocketAddr>), Reply> {
+        self.connect_request_with_sniff(request, None, src_port, guard)
+            .await
+    }
+
+    pub(crate) async fn connect_request_with_sniff(
+        &self,
+        request: Request,
+        sniffed_domain: Option<&str>,
+        src_port: u16,
+        guard: &mut SessionGuard,
+    ) -> Result<(BoxStream, Option<SocketAddr>), Reply> {
         let policy = self.policy.load_full();
         let dns = self.dns.read().clone();
 
-        // Step 1: If the inbound target is a synthetic Fake-IP, recover its original domain
-        // before rule evaluation and upstream proxy dialing.
-        let effective_host = match request.host {
+        // Step 1: Recover Fake-IP domain first; otherwise enrich raw-IP connections with
+        // sniffed TLS SNI / HTTP Host while preserving the original IP for CIDR/Direct.
+        let (domain_owned, mut destination): (Option<String>, Option<IpAddr>) = match request.host {
             Host::Ip(ip) => match dns.as_ref().and_then(|d| d.lookup_fake_ip_domain(ip)) {
-                Some(recovered) => Host::Domain(recovered),
-                None => Host::Ip(ip),
+                Some(recovered) => (Some(recovered), None),
+                None => match sniffed_domain {
+                    Some(sniffed) => (Some(sniffed.to_owned()), Some(ip)),
+                    None => (None, Some(ip)),
+                },
             },
-            Host::Domain(name) => Host::Domain(name),
-        };
-
-        let (domain, mut destination) = match &effective_host {
-            Host::Ip(ip) => (None, Some(*ip)),
             Host::Domain(name) => {
                 let ip = name
                     .strip_suffix('.')
-                    .unwrap_or(name)
+                    .unwrap_or(&name)
                     .eq_ignore_ascii_case("localhost")
                     .then_some(IpAddr::V4(Ipv4Addr::LOCALHOST));
-                (Some(name.as_str()), ip)
+                (Some(name), ip)
             }
         };
+        let domain = domain_owned.as_deref();
 
         let mut decision = policy.rules.evaluate(&Query {
             domain,
@@ -309,8 +456,7 @@ impl ProxyRuntime {
             ..Query::default()
         });
 
-        // Step 2: If an IP-CIDR rule requires an address (`NeedsAddress`), resolve on demand
-        // strictly along the domain's classified split-DNS route (never leaking across routes).
+        // Step 2: Route-isolated on-demand DNS resolution when an IP-CIDR rule requires an address.
         if matches!(decision, Decision::NeedsAddress { .. }) {
             let (Some(domain_name), Some(dns_handle)) = (domain, dns.as_ref()) else {
                 self.telemetry.record_rejected();
@@ -335,31 +481,52 @@ impl ProxyRuntime {
             }
         }
 
-        let Decision::Matched { target, .. } = decision else {
+        let Decision::Matched {
+            index: rule_idx,
+            kind: rule_kind,
+            target,
+        } = decision
+        else {
             self.telemetry.record_rejected();
             return Err(Reply::NotAllowed);
         };
 
+        let target_addr = match (domain, destination) {
+            (Some(name), _) => TargetAddr {
+                host: TargetHost::Domain(name),
+                port: request.port,
+            },
+            (None, Some(ip)) => TargetAddr {
+                host: TargetHost::Ip(ip),
+                port: request.port,
+            },
+            (None, None) => {
+                self.telemetry.record_rejected();
+                return Err(Reply::HostUnreachable);
+            }
+        };
+        let hash_key = hash_target_addr(target_addr);
+
         let candidates = {
             let selections = self.selections.read();
-            policy
-                .outbounds
-                .resolve_candidates(target, &selections, &self.telemetry)
+            policy.outbounds.resolve_candidates_hashed(
+                target,
+                &selections,
+                &self.telemetry,
+                hash_key,
+            )
         };
         if candidates.is_empty() {
             self.telemetry.record_rejected();
             return Err(Reply::NotAllowed);
         }
 
-        let target_addr = match &effective_host {
-            Host::Ip(ip) => TargetAddr {
-                host: TargetHost::Ip(*ip),
-                port: request.port,
-            },
-            Host::Domain(name) => TargetAddr {
-                host: TargetHost::Domain(name.as_str()),
-                port: request.port,
-            },
+        let rule_label = {
+            let kind_name = serde_json::to_value(rule_kind)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| format!("{rule_kind:?}"));
+            format!("{kind_name}[{rule_idx}]")
         };
 
         let mut last_failure = Reply::NotAllowed;
@@ -393,6 +560,20 @@ impl ProxyRuntime {
                     match TcpStream::connect(SocketAddr::new(resolved_ip, request.port)).await {
                         Ok(stream) => {
                             let local = stream.local_addr().ok();
+                            let chains = if target == "DIRECT" {
+                                vec!["DIRECT".to_string()]
+                            } else {
+                                vec!["DIRECT".to_string(), target.to_owned()]
+                            };
+                            guard.set_route_metadata(
+                                "tcp",
+                                src_port,
+                                Some(resolved_ip),
+                                request.port,
+                                domain.unwrap_or(""),
+                                rule_label,
+                                chains,
+                            );
                             return Ok((Box::new(stream), local));
                         }
                         Err(err) => {
@@ -407,6 +588,20 @@ impl ProxyRuntime {
                 {
                     Ok((stream, local, leases)) => {
                         guard.attach_leases(leases);
+                        let chains = if target == node_name {
+                            vec![node_name.to_owned()]
+                        } else {
+                            vec![node_name.to_owned(), target.to_owned()]
+                        };
+                        guard.set_route_metadata(
+                            "tcp",
+                            src_port,
+                            destination,
+                            request.port,
+                            domain.unwrap_or(""),
+                            rule_label,
+                            chains,
+                        );
                         return Ok((stream, local));
                     }
                     Err(DialFailure { reply, .. }) => {
@@ -616,17 +811,6 @@ impl ProxyRuntime {
             return Err(Reply::NotAllowed);
         };
 
-        let candidates = {
-            let selections = self.selections.read();
-            policy
-                .outbounds
-                .resolve_candidates(target, &selections, &self.telemetry)
-        };
-        if candidates.is_empty() {
-            self.telemetry.record_rejected();
-            return Err(Reply::NotAllowed);
-        }
-
         let target_addr = match &effective_host {
             Host::Ip(ip) => TargetAddr {
                 host: TargetHost::Ip(*ip),
@@ -637,7 +821,21 @@ impl ProxyRuntime {
                 port: request.port,
             },
         };
+        let hash_key = hash_target_addr(target_addr);
 
+        let candidates = {
+            let selections = self.selections.read();
+            policy.outbounds.resolve_candidates_hashed(
+                target,
+                &selections,
+                &self.telemetry,
+                hash_key,
+            )
+        };
+        if candidates.is_empty() {
+            self.telemetry.record_rejected();
+            return Err(Reply::NotAllowed);
+        }
         let mut last_failure = Reply::NotAllowed;
         for (node_name, action) in candidates {
             if !action.supports_udp() {

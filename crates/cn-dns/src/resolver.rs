@@ -45,17 +45,25 @@ pub enum UpstreamEndpoint {
         server_name: ServerName<'static>,
         connector: TlsConnector,
     },
+    Https {
+        addr: SocketAddr,
+        server_name: ServerName<'static>,
+        host_header: String,
+        path: String,
+        connector: TlsConnector,
+    },
 }
 
 impl UpstreamEndpoint {
     pub fn socket_addr(&self) -> SocketAddr {
         match self {
-            Self::UdpTcp(addr) | Self::Tls { addr, .. } => *addr,
+            Self::UdpTcp(addr) | Self::Tls { addr, .. } | Self::Https { addr, .. } => *addr,
         }
     }
 
-    /// Parses a numeric UDP/TCP endpoint (`127.0.0.1:53`, `udp://127.0.0.1:53`)
-    /// or an encrypted DNS-over-TLS endpoint (`tls://1.1.1.1:853#cloudflare-dns.com`).
+    /// Parses a numeric UDP/TCP endpoint (`127.0.0.1:53`, `udp://127.0.0.1:53`),
+    /// an encrypted DNS-over-TLS endpoint (`tls://1.1.1.1:853#cloudflare-dns.com`),
+    /// or an encrypted RFC 8484 DNS-over-HTTPS endpoint (`https://1.1.1.1/dns-query#cloudflare-dns.com`).
     pub fn parse(raw: &str, tls_connector: &TlsConnector) -> io::Result<Self> {
         if let Some(rest) = raw.strip_prefix("tls://") {
             let (addr_part, sni_part) = match rest.split_once('#') {
@@ -63,30 +71,60 @@ impl UpstreamEndpoint {
                 None => (rest, None),
             };
             let addr = parse_numeric_endpoint(addr_part, 853, "TLS DNS")?;
-            let server_name = match sni_part {
-                Some(sni) => {
-                    if sni.is_empty() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "empty TLS server name after '#'",
-                        ));
-                    }
-                    ServerName::try_from(sni.to_owned()).map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidInput, "invalid TLS server name")
-                    })?
-                }
-                None => ServerName::IpAddress(addr.ip().into()),
-            };
+            let server_name = parse_tls_server_name(addr, sni_part)?;
             return Ok(Self::Tls {
                 addr,
                 server_name,
                 connector: tls_connector.clone(),
             });
         }
+        if let Some(rest) = raw.strip_prefix("https://") {
+            let (before_hash, sni_part) = match rest.split_once('#') {
+                Some((a, s)) => (a, Some(s)),
+                None => (rest, None),
+            };
+            let (authority, path) = match before_hash.find('/') {
+                Some(idx) => (&before_hash[..idx], &before_hash[idx..]),
+                None => (before_hash, "/dns-query"),
+            };
+            if authority.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "HTTPS DNS upstream requires a numeric UDP/IP authority",
+                ));
+            }
+            if path.is_empty()
+                || !path.starts_with('/')
+                || path.bytes().any(|b| b <= b' ' || b >= 0x7f)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid HTTPS DNS path",
+                ));
+            }
+            let addr = parse_numeric_endpoint(authority, 443, "HTTPS/numeric UDP DNS")?;
+            let server_name = parse_tls_server_name(addr, sni_part)?;
+            let host_header = match sni_part {
+                Some(sni) if addr.port() == 443 => sni.to_owned(),
+                Some(sni) => format!("{sni}:{}", addr.port()),
+                None if addr.port() == 443 => match addr.ip() {
+                    IpAddr::V4(v4) => v4.to_string(),
+                    IpAddr::V6(v6) => format!("[{v6}]"),
+                },
+                None => addr.to_string(),
+            };
+            return Ok(Self::Https {
+                addr,
+                server_name,
+                host_header,
+                path: path.to_owned(),
+                connector: tls_connector.clone(),
+            });
+        }
         if raw.contains("://") && !raw.starts_with("udp://") {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "DNS upstream requires numeric UDP or tls://ip[:port][#sni]",
+                "DNS upstream requires numeric UDP, tls://ip[:port][#sni], or https://ip[:port]/path[#sni]",
             ));
         }
         let raw = raw.strip_prefix("udp://").unwrap_or(raw);
@@ -95,10 +133,33 @@ impl UpstreamEndpoint {
     }
 }
 
+fn parse_tls_server_name(
+    addr: SocketAddr,
+    sni_part: Option<&str>,
+) -> io::Result<ServerName<'static>> {
+    match sni_part {
+        Some(sni) => {
+            if sni.is_empty() || sni.bytes().any(|b| b <= b' ' || b >= 0x7f) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "empty or invalid TLS server name after '#'",
+                ));
+            }
+            ServerName::try_from(sni.to_owned())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid TLS server name"))
+        }
+        None => Ok(ServerName::IpAddress(addr.ip().into())),
+    }
+}
+
 fn parse_numeric_endpoint(raw: &str, default_port: u16, label: &'static str) -> io::Result<SocketAddr> {
+    let unbracketed = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw);
     let addr = raw
         .parse::<SocketAddr>()
-        .or_else(|_| raw.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, default_port)))
+        .or_else(|_| unbracketed.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, default_port)))
         .map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -164,6 +225,24 @@ pub(crate) async fn exchange_endpoint(
             server_name,
             connector,
         } => exchange_tls(*addr, server_name.clone(), connector, wire, request).await,
+        UpstreamEndpoint::Https {
+            addr,
+            server_name,
+            host_header,
+            path,
+            connector,
+        } => {
+            exchange_https(
+                *addr,
+                server_name.clone(),
+                host_header,
+                path,
+                connector,
+                wire,
+                request,
+            )
+            .await
+        }
     }
 }
 
@@ -301,6 +380,221 @@ async fn exchange_framed_stream<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         ));
     }
     Ok(reply)
+}
+
+const MAX_DOH_HEAD_BYTES: usize = 8 * 1024;
+const MAX_DOH_BODY_BYTES: usize = 65_535;
+
+async fn exchange_https(
+    endpoint: SocketAddr,
+    server_name: ServerName<'static>,
+    host_header: &str,
+    path: &str,
+    connector: &TlsConnector,
+    query: &[u8],
+    request: &Message,
+) -> io::Result<Vec<u8>> {
+    if query.is_empty() || query.len() > MAX_DOH_BODY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid DoH query length",
+        ));
+    }
+    let tcp = TcpStream::connect(endpoint).await?;
+    let mut tls = connector.connect(server_name, tcp).await?;
+    let req_head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/dns-message\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        query.len()
+    );
+    tls.write_all(req_head.as_bytes()).await?;
+    tls.write_all(query).await?;
+    tls.flush().await?;
+
+    let reply = read_doh_response(&mut tls).await?;
+    let _ = tls.shutdown().await;
+    if !matches_reply(&reply, request) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid DoH DNS response",
+        ));
+    }
+    Ok(reply)
+}
+
+async fn read_doh_response<S: AsyncReadExt + Unpin>(stream: &mut S) -> io::Result<Vec<u8>> {
+    let mut raw = Vec::with_capacity(512);
+    let mut chunk = [0u8; 1024];
+    let head_end = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if raw.len() >= MAX_DOH_HEAD_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "DoH response header too large",
+            ));
+        }
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "DoH response truncated before headers",
+            ));
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    };
+
+    let head_str = std::str::from_utf8(&raw[..head_end])
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "DoH headers not UTF-8"))?;
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing DoH status line"))?;
+    let mut status_parts = status_line.split_whitespace();
+    let version = status_parts.next().unwrap_or("");
+    let code = status_parts.next().unwrap_or("");
+    if !matches!(version, "HTTP/1.1" | "HTTP/1.0") || code != "200" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DoH upstream returned non-200 status",
+        ));
+    }
+
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut content_type_ok = false;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed DoH header",
+            ));
+        };
+        let kt = k.trim();
+        let vt = v.trim();
+        if kt.eq_ignore_ascii_case("content-type") {
+            let media = vt.split(';').next().unwrap_or(vt).trim();
+            if media.eq_ignore_ascii_case("application/dns-message") {
+                content_type_ok = true;
+            }
+        } else if kt.eq_ignore_ascii_case("content-length") {
+            let len = vt.parse::<usize>().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid DoH Content-Length")
+            })?;
+            if len > MAX_DOH_BODY_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "DoH body exceeds limit",
+                ));
+            }
+            content_length = Some(len);
+        } else if kt.eq_ignore_ascii_case("transfer-encoding")
+            && vt.to_ascii_lowercase().contains("chunked")
+        {
+            is_chunked = true;
+        }
+    }
+
+    if !content_type_ok {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DoH response missing application/dns-message Content-Type",
+        ));
+    }
+
+    let mut body_buf = raw[head_end..].to_vec();
+    if is_chunked {
+        loop {
+            if let Some(decoded) = try_decode_chunked(&body_buf)? {
+                return Ok(decoded);
+            }
+            if body_buf.len() > MAX_DOH_BODY_BYTES + 1024 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "DoH chunked body exceeds limit",
+                ));
+            }
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated DoH chunked body",
+                ));
+            }
+            body_buf.extend_from_slice(&chunk[..n]);
+        }
+    } else if let Some(expected) = content_length {
+        if body_buf.len() > expected {
+            body_buf.truncate(expected);
+            return Ok(body_buf);
+        }
+        while body_buf.len() < expected {
+            let need = (expected - body_buf.len()).min(chunk.len());
+            let n = stream.read(&mut chunk[..need]).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated DoH body",
+                ));
+            }
+            body_buf.extend_from_slice(&chunk[..n]);
+        }
+        Ok(body_buf)
+    } else {
+        while body_buf.len() <= MAX_DOH_BODY_BYTES {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                return Ok(body_buf);
+            }
+            body_buf.extend_from_slice(&chunk[..n]);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DoH body exceeds limit",
+        ))
+    }
+}
+
+fn try_decode_chunked(buf: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    let mut cursor = 0usize;
+    let mut out = Vec::new();
+    loop {
+        let Some(rel_crlf) = buf[cursor..].windows(2).position(|w| w == b"\r\n") else {
+            return Ok(None);
+        };
+        let line = std::str::from_utf8(&buf[cursor..cursor + rel_crlf])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
+        let hex_part = line.split(';').next().unwrap_or(line).trim();
+        let size = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
+        cursor += rel_crlf + 2;
+        if size == 0 {
+            if buf.len() < cursor + 2 {
+                return Ok(None);
+            }
+            return Ok(Some(out));
+        }
+        if out.len().saturating_add(size) > MAX_DOH_BODY_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "DoH chunked body exceeds limit",
+            ));
+        }
+        if buf.len() < cursor + size + 2 {
+            return Ok(None);
+        }
+        out.extend_from_slice(&buf[cursor..cursor + size]);
+        if &buf[cursor + size..cursor + size + 2] != b"\r\n" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing CRLF after chunk",
+            ));
+        }
+        cursor += size + 2;
+    }
 }
 
 #[cfg(test)]
@@ -494,6 +788,109 @@ mod tests {
             .is_err()
         );
         // Zero plaintext UDP downgrade attempts on the same port!
+        assert_eq!(
+            udp_trap.try_recv(&mut [0u8; 16]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn doh_https_upstream_verifies_certificate_and_serves_rfc8484_post() {
+        let chain = issue_localhost_chain("doh.internal.test", [51u8; 32], [62u8; 32]);
+        let acceptor = TlsAcceptor::from(chain.server_config());
+        let tcp_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let doh_addr = tcp_listener.local_addr().unwrap();
+        let udp_trap = UdpSocket::bind(doh_addr).await.unwrap();
+
+        let server = tokio::spawn(async move {
+            let (conn1, _) = tcp_listener.accept().await.unwrap();
+            let mut tls1 = acceptor.accept(conn1).await.unwrap();
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 512];
+            let head_end = loop {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                let n = tls1.read(&mut chunk).await.unwrap();
+                raw.extend_from_slice(&chunk[..n]);
+            };
+            let head = std::str::from_utf8(&raw[..head_end]).unwrap();
+            assert!(head.starts_with("POST /dns-query HTTP/1.1\r\n"));
+            assert!(head.to_ascii_lowercase().contains("content-type: application/dns-message"));
+            let clen: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length: "))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let mut qbuf = raw[head_end..].to_vec();
+            while qbuf.len() < clen {
+                let n = tls1.read(&mut chunk).await.unwrap();
+                qbuf.extend_from_slice(&chunk[..n]);
+            }
+            let mut decoder = BinDecoder::new(&qbuf[..clen]);
+            let req = Message::read(&mut decoder).unwrap();
+            let mut resp = Message::new();
+            resp.set_id(req.id())
+                .set_message_type(MessageType::Response)
+                .set_recursion_desired(true)
+                .set_recursion_available(true)
+                .add_query(req.queries()[0].clone())
+                .add_answer(hickory_proto::rr::Record::from_rdata(
+                    req.queries()[0].name().clone(),
+                    60,
+                    RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(198, 51, 100, 77))),
+                ));
+            let rbytes = resp.to_vec().unwrap();
+            let resp_head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                rbytes.len()
+            );
+            tls1.write_all(resp_head.as_bytes()).await.unwrap();
+            tls1.write_all(&rbytes).await.unwrap();
+            tls1.flush().await.unwrap();
+            let _ = tls1.shutdown().await;
+
+            // Second connection with mismatched SNI must fail TLS verification
+            let (conn2, _) = tcp_listener.accept().await.unwrap();
+            let _ = acceptor.accept(conn2).await;
+        });
+
+        let connector = tls_connector_from_roots(chain.root_store()).unwrap();
+        let ok_ep = UpstreamEndpoint::parse(
+            &format!("https://{doh_addr}/dns-query#doh.internal.test"),
+            &connector,
+        )
+        .unwrap();
+        let ip = query_first_ip(
+            &ok_ep,
+            "doh.example.org",
+            RecordType::A,
+            0x2468,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ip, Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))));
+
+        let bad_ep = UpstreamEndpoint::parse(
+            &format!("https://{doh_addr}/dns-query#wrong.internal.test"),
+            &connector,
+        )
+        .unwrap();
+        assert!(
+            query_first_ip(
+                &bad_ep,
+                "doh.example.org",
+                RecordType::A,
+                0x2469,
+                Duration::from_secs(3),
+            )
+            .await
+            .is_err()
+        );
         assert_eq!(
             udp_trap.try_recv(&mut [0u8; 16]).unwrap_err().kind(),
             io::ErrorKind::WouldBlock

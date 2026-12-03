@@ -272,7 +272,6 @@ impl ProxyRuntime {
 
         let mut last_failure = Reply::NotAllowed;
         for (node_name, action) in candidates {
-        for (node_name, action) in candidates {
             match action {
                 RouteAction::Reject => {
                     self.telemetry.record_rejected();

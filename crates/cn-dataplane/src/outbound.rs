@@ -316,9 +316,10 @@ impl Socks5Upstream {
         Socks5UdpSession::send(&socket, &target_wire, payload).await?;
 
         let mut recv_buf = vec![0; UDP_BUFFER_LEN];
+        let mut unexpected = [0u8; 1];
         let n = tokio::select! {
             res = socket.recv(&mut recv_buf) => res.map_err(|_| DialFailure::general())?,
-            _ = control.read(&mut [0u8; 1]) => return Err(DialFailure::general()),
+            _ = control.read(&mut unexpected) => return Err(DialFailure::general()),
         };
         Ok(Socks5UdpSession::reply_payload(&recv_buf[..n], None)?.to_vec())
     }

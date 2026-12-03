@@ -13,7 +13,7 @@ use crate::{
 use arc_swap::ArcSwap;
 use cn_dns::{configured::SharedDns, resolver::webpki_root_store};
 use cn_ir::model::IrProfile;
-use cn_rules::{CnrbError, CompileError as RuleCompileError, Decision, Query, RuleTable};
+use cn_rules::{cnrb::LoadError as CnrbLoadError, CompileError as RuleCompileError, Decision, Query, RuleTable};
 use parking_lot::RwLock;
 use rustls::RootCertStore;
 use std::{
@@ -37,7 +37,7 @@ pub enum RuntimeError {
     #[error(transparent)]
     Rules(#[from] RuleCompileError),
     #[error(transparent)]
-    Cnrb(#[from] CnrbError),
+    Cnrb(#[from] CnrbLoadError),
     #[error(transparent)]
     Outbound(#[from] ConfigError),
     #[error(transparent)]

@@ -10,6 +10,7 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use cn_ir::model::{OutboundNode, OutboundSettings, TlsOpts};
+use md5::{Digest as _, Md5};
 use ring::{
     aead::{
         Aad, Algorithm, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, AES_256_GCM, CHACHA20_POLY1305,

@@ -33,7 +33,8 @@ impl UdpResolvers {
         synthesize: bool,
         deadline: Duration,
     ) -> io::Result<Vec<u8>> {
-        match wire::handle(query, classifier, pool, synthesize)
+        let request = wire::parse_request(query).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid DNS question"))?;
+        match wire::handle_policy(query, &request, classifier, pool, true, |_| synthesize)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid DNS question"))?
         {
             Action::Reply(bytes) => Ok(bytes),
@@ -43,7 +44,7 @@ impl UdpResolvers {
                     DnsRoute::Domestic => self.domestic,
                     DnsRoute::Upstream => self.upstream,
                 };
-                timeout(deadline, exchange(endpoint, bytes))
+                timeout(deadline, exchange(endpoint, bytes, &request))
                     .await
                     .map_err(|_| {
                         io::Error::new(io::ErrorKind::TimedOut, "DNS resolver timed out")
@@ -53,8 +54,7 @@ impl UdpResolvers {
     }
 }
 
-pub(crate) async fn exchange(endpoint: SocketAddr, wire: &[u8]) -> io::Result<Vec<u8>> {
-    let request = Message::from_vec(wire).map_err(|_| io::ErrorKind::InvalidInput)?;
+pub(crate) async fn exchange(endpoint: SocketAddr, wire: &[u8], request: &Message) -> io::Result<Vec<u8>> {
     let local = match endpoint {
         SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
         SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
@@ -76,10 +76,10 @@ pub(crate) async fn exchange(endpoint: SocketAddr, wire: &[u8]) -> io::Result<Ve
                 if header.op_code() == request.op_code()
                     && Query::read(&mut decoder).ok().as_ref() == request.queries().first()
                 {
-                    return exchange_tcp(endpoint, wire, &request).await;
+                    return exchange_tcp(endpoint, wire, request).await;
                 }
             }
-        } else if matches_reply(data, &request) {
+        } else if matches_reply(data, request) {
             buf.truncate(n);
             return Ok(buf);
         }

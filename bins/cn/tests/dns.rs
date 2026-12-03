@@ -181,11 +181,23 @@ fn invalid_listeners_and_encrypted_transports_fail_before_readiness() {
         ("127.0.0.1:1053", "127.0.0.1:1053", "points to listener"),
     ] {
         let cfg=profile("invalid", &format!("dns:\n  listen: '{listen}'\n  nameserver: ['{up}']\n  direct-nameserver: ['127.0.0.1:53']\n"));
-        let out = Command::new(env!("CARGO_BIN_EXE_cn"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_cn"))
             .args(["dns", "--profile"])
             .arg(&cfg.0)
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
+        let deadline = std::time::Instant::now() + WAIT;
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("cn dns did not reject listen={listen}, nameserver={up} before timeout");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let out = child.wait_with_output().unwrap();
         assert!(!out.status.success());
         assert!(out.stdout.is_empty());
         assert!(String::from_utf8_lossy(&out.stderr).contains(why));

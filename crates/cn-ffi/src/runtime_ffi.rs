@@ -210,7 +210,7 @@ pub unsafe extern "C" fn cn_runtime_stats(
             bytes_uploaded: snap.bytes_uploaded,
             bytes_downloaded: snap.bytes_downloaded,
             active_connections: u32::try_from(snap.active_connections).unwrap_or(u32::MAX),
-            rule_count: u32::try_from(rules.len()).unwrap_or(u32::MAX),
+            rule_count: rules.header().rule_count,
         };
         unsafe { out.write(stats) };
         0

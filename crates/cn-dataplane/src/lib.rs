@@ -1775,10 +1775,6 @@ rules: ['MATCH,h9']
                 "not supported",
             ),
             (
-                "proxies:\n  - {name: edge, type: socks5, server: 127.0.0.1, port: 1080}\nproxy-groups:\n  - {name: LB, type: load-balance, proxies: [edge]}\nrules: ['MATCH,LB']",
-                "proxy group type is not supported",
-            ),
-            (
                 "proxies:\n  - {name: good, type: socks5, server: 127.0.0.1, port: 1080}\n  - {name: bad, type: ssr, server: 127.0.0.1, port: 8388, cipher: aes-256-cfb, password: sec, protocol: origin, obfs: plain}\nproxy-groups:\n  - {name: Auto, type: fallback, proxies: [good, bad]}\nrules: ['MATCH,Auto']",
                 "not supported",
             ),
@@ -1790,6 +1786,18 @@ rules: ['MATCH,h9']
                 "expected '{expected_reason}' in '{err}'"
             );
         }
+
+        let mut profile = import_clash_yaml(
+            "proxies:\n  - {name: edge, type: socks5, server: 127.0.0.1, port: 1080}\nproxy-groups:\n  - {name: LB, type: load-balance, proxies: [edge]}\nrules: ['MATCH,LB']",
+        )
+        .unwrap();
+        // Profiles supplied as IR can bypass the YAML importer's member check.
+        profile.groups[0].proxies.clear();
+        let err = OutboundTable::from_profile(&profile).unwrap_err();
+        assert!(
+            err.to_string().contains("proxy group requires at least one member"),
+            "unexpected error: {err}"
+        );
     }
 
     #[tokio::test]

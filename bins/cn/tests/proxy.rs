@@ -436,9 +436,9 @@ fn invalid_listeners_and_unsupported_outbounds_fail_before_readiness() {
         ),
         (
             "unsupported-group",
-            "proxies:\n  - {name: edge, type: socks5, server: 127.0.0.1, port: 1080}\nproxy-groups:\n  - {name: LB, type: load-balance, proxies: [edge]}\nrules:\n  - MATCH,LB\n",
+            "proxies:\n  - {name: edge, type: socks5, server: 127.0.0.1, port: 1080}\nproxy-groups:\n  - {name: Chain, type: relay, proxies: [edge]}\nrules:\n  - MATCH,Chain\n",
             vec!["--listen", "127.0.0.1:0"],
-            "proxy group type is not supported",
+            "unsupported group type",
         ),
     ];
 

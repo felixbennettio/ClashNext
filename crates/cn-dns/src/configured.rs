@@ -261,6 +261,17 @@ impl SharedDns {
         self.0.pool.lock().allocate(domain, family)
     }
 
+    /// Returns the total number of active Fake-IPv4 and Fake-IPv6 mappings.
+    pub fn fake_ip_count(&self) -> usize {
+        let pool = self.0.pool.lock();
+        pool.len(IpFamily::V4) + pool.len(IpFamily::V6)
+    }
+
+    /// Releases Fake-IP heap allocations in response to an OS memory-pressure warning.
+    pub fn on_memory_warning(&self) -> usize {
+        self.0.pool.lock().shrink_on_memory_warning()
+    }
+
     /// Resolves a hostname to a real IP address strictly through the route selected
     /// by [`DnsClassifier`], never falling back across domestic/upstream/MagicDNS routes.
     pub async fn resolve_ip_for_routing(&self, domain: &str) -> io::Result<Option<IpAddr>> {

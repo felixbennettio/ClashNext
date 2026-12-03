@@ -5,15 +5,105 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#define CN_FORMAT_CLASH 0u
+#define CN_FORMAT_SURGE 1u
+#define CN_FORMAT_SINGBOX 2u
+
+#define CN_WHY_MATCHED 0u
+#define CN_WHY_NEEDS_ADDRESS 1u
+#define CN_WHY_NO_MATCH 2u
+
 /* Outputs exclude built-in nodes and remain unchanged on failure. */
 uint32_t cn_profile_summary(const uint8_t *bytes, size_t len, uint32_t *nodes, uint32_t *groups, uint32_t *rules);
+
+/* Multi-format summary (`CN_FORMAT_CLASH`, `CN_FORMAT_SURGE`, `CN_FORMAT_SINGBOX`). */
+uint32_t cn_profile_summary_format(uint32_t format, const uint8_t *bytes, size_t len, uint32_t *nodes, uint32_t *groups, uint32_t *rules);
+
+/* Compiles ordered profile rules into a deterministic SHA-256 `CNRB` v1 binary file. */
+uint32_t cn_compile_cnrb_file(uint32_t format, const uint8_t *profile, size_t profile_len, const uint8_t *out_path, size_t out_path_len, uint32_t *rule_count);
+
+typedef struct {
+    uint32_t status;
+    uint32_t rule_index;
+    uint8_t target[64];
+    size_t target_len;
+} CNWhyResult;
+
+/* Evaluates a SHA-256-verified memory-mapped `CNRB` v1 file in O(log N) without DNS queries. */
+uint32_t cn_why_cnrb(const uint8_t *cnrb_path, size_t cnrb_path_len, const uint8_t *host, size_t host_len, uint16_t dst_port, int is_udp, CNWhyResult *out);
+
 /* IPv4 addresses are octets in wire order; port and MTU are host-order values. */
 typedef struct {
     uint8_t endpoint[4], interface_addr[4], routed_host[4];
     uint16_t port, mtu;
 } CNSplitRoute;
+
 /* Selects one UTF-8 node name; route is unchanged on failure. No keys are returned. */
 uint32_t cn_split_route(const uint8_t *bytes, size_t len, const uint8_t *name, size_t name_len, CNSplitRoute *route);
+
+#ifndef __ANDROID__
+typedef struct CNRuntimeHandle CNRuntimeHandle;
+
+typedef struct {
+    uint64_t total_connections;
+    uint64_t rejected_connections;
+    uint64_t bytes_uploaded;
+    uint64_t bytes_downloaded;
+    uint32_t active_connections;
+    uint32_t rule_count;
+} CNRuntimeStats;
+
+/* Opens a reloadable dataplane runtime (optionally backed by a memory-mapped `CNRB` file and/or loopback Mixed listener). */
+CNRuntimeHandle *cn_runtime_open(
+    uint32_t format,
+    const uint8_t *profile,
+    size_t profile_len,
+    const uint8_t *cnrb_path,
+    size_t cnrb_path_len,
+    int enable_dns,
+    uint16_t listen_port,
+    uint16_t *bound_port
+);
+
+uint32_t cn_runtime_select_group(
+    const CNRuntimeHandle *handle,
+    const uint8_t *group,
+    size_t group_len,
+    const uint8_t *member,
+    size_t member_len
+);
+
+uint32_t cn_runtime_reload(
+    const CNRuntimeHandle *handle,
+    uint32_t format,
+    const uint8_t *profile,
+    size_t profile_len,
+    const uint8_t *cnrb_path,
+    size_t cnrb_path_len
+);
+
+uint32_t cn_runtime_stats(const CNRuntimeHandle *handle, CNRuntimeStats *out);
+
+/* Shrinks dynamic caches (such as Fake-IP mappings) under OS memory pressure. */
+uint32_t cn_runtime_memory_warning(const CNRuntimeHandle *handle, size_t *evicted_entries);
+
+/* Routes a raw IPv4+UDP L3 packet through the runtime and writes the checksummed L3 reply frame. */
+uint32_t cn_runtime_exchange_ipv4_udp(
+    const CNRuntimeHandle *handle,
+    const uint8_t *frame,
+    size_t frame_len,
+    uint16_t mtu,
+    uint32_t timeout_ms,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len
+);
+
+/* Stops any background listener, releases the runtime, and clears `*handle`. */
+uint32_t cn_runtime_close(CNRuntimeHandle **handle);
+#endif
+
 #ifdef __APPLE__
 typedef struct CNMeshSession CNMeshSession;
 /* Serialize all calls on one queue. Open is local readiness, not a handshake. */
@@ -27,6 +117,7 @@ uint32_t cn_session_recv(CNMeshSession *session, uint8_t *packet, size_t capacit
 /* Consumes and clears the caller's sole owning handle. */
 uint32_t cn_session_stop(CNMeshSession **session);
 #endif
+
 #ifdef __cplusplus
 }
 #endif

@@ -81,3 +81,67 @@ for invalid in [[UInt8](), [0xff], Array("rules: ['MATCH,missing']".utf8)] {
     precondition(summary(invalid, &nodes, &groups, &rules) != 0)
     precondition(nodes == 1 && groups == 1 && rules == 2)
 }
+
+// Multi-format Sing-box JSON summary, CNRB mmap why, and unified runtime controller smoke checks
+let singboxJson = Array("""
+{"outbounds":[{"type":"direct","tag":"DIRECT"},{"type":"block","tag":"REJECT"},{"type":"socks","tag":"s1","server":"127.0.0.1","server_port":1080},{"type":"selector","tag":"Main","outbounds":["s1","DIRECT"]}],"route":{"rules":[{"domain_suffix":["corp.example"],"outbound":"Main"}],"final":"REJECT"}}
+""".utf8)
+precondition(
+    singboxJson.withUnsafeBufferPointer { buf in
+        cn_profile_summary_format(UInt32(CN_FORMAT_SINGBOX), buf.baseAddress, buf.count, &nodes, &groups, &rules)
+    } == 0
+)
+precondition(nodes == 1 && groups == 1 && rules == 2)
+
+let cnrbPath = NSTemporaryDirectory() + "clashnext-smoke-\(ProcessInfo.processInfo.processIdentifier).cnrb"
+defer { try? FileManager.default.removeItem(atPath: cnrbPath) }
+let cnrbPathBytes = Array(cnrbPath.utf8)
+var compiledRules: UInt32 = 0
+precondition(
+    singboxJson.withUnsafeBufferPointer { pBuf in
+        cnrbPathBytes.withUnsafeBufferPointer { pathBuf in
+            cn_compile_cnrb_file(UInt32(CN_FORMAT_SINGBOX), pBuf.baseAddress, pBuf.count, pathBuf.baseAddress, pathBuf.count, &compiledRules)
+        }
+    } == 0
+)
+precondition(compiledRules == 2)
+
+var whyOut = CNWhyResult()
+let queryHost = Array("api.corp.example".utf8)
+precondition(
+    cnrbPathBytes.withUnsafeBufferPointer { pathBuf in
+        queryHost.withUnsafeBufferPointer { hostBuf in
+            cn_why_cnrb(pathBuf.baseAddress, pathBuf.count, hostBuf.baseAddress, hostBuf.count, 443, 0, &whyOut)
+        }
+    } == 0
+)
+precondition(whyOut.status == CN_WHY_MATCHED && whyOut.rule_index == 0 && whyOut.target_len == 4)
+precondition(whyOut.status == UInt32(CN_WHY_MATCHED) && whyOut.rule_index == 0 && whyOut.target_len == 4)
+let matchedTarget = withUnsafeBytes(of: whyOut.target) { raw in
+    String(decoding: raw.prefix(whyOut.target_len), as: UTF8.self)
+}
+precondition(matchedTarget == "Main")
+
+var boundPort: UInt16 = 0
+var runtimeHandle: OpaquePointer? = singboxJson.withUnsafeBufferPointer { pBuf in
+    cnrbPathBytes.withUnsafeBufferPointer { pathBuf in
+        cn_runtime_open(UInt32(CN_FORMAT_SINGBOX), pBuf.baseAddress, pBuf.count, pathBuf.baseAddress, pathBuf.count, 0, 0, &boundPort)
+    }
+}
+precondition(runtimeHandle != nil && boundPort > 0)
+let groupBytes = Array("Main".utf8)
+let directBytes = Array("DIRECT".utf8)
+precondition(
+    groupBytes.withUnsafeBufferPointer { gBuf in
+        directBytes.withUnsafeBufferPointer { mBuf in
+            cn_runtime_select_group(runtimeHandle, gBuf.baseAddress, gBuf.count, mBuf.baseAddress, mBuf.count)
+        }
+    } == 0
+)
+var rtStats = CNRuntimeStats()
+precondition(cn_runtime_stats(runtimeHandle, &rtStats) == 0)
+precondition(rtStats.rule_count == 2 && rtStats.active_connections == 0)
+var evicted: Int = 99
+precondition(cn_runtime_memory_warning(runtimeHandle, &evicted) == 0 && evicted == 0)
+precondition(cn_runtime_close(&runtimeHandle) == 0 && runtimeHandle == nil)
+try? FileManager.default.removeItem(atPath: cnrbPath)

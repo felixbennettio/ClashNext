@@ -169,10 +169,7 @@ mod tests {
     #[tokio::test]
     async fn routes_fake_ip_l3_datagram_over_shadowsocks_udp_and_reconstructs_reply() {
         use crate::protocols::{accept_shadowsocks_udp_echo_once, ShadowsocksCipher};
-        use cn_dns::{
-            configured::SharedDns,
-            wire::{encode_query, RecordType, ResponseMessage},
-        };
+        use cn_dns::{configured::SharedDns, IpFamily};
 
         let (ss_sock, ss_addr) = listener().await;
         let ss_task = tokio::spawn(async move {
@@ -210,11 +207,12 @@ rules:
         );
         let profile = import_clash_yaml(&yaml).unwrap();
         let dns = SharedDns::from_config(&profile.dns).unwrap();
-        // Synthesize a Fake-IPv4 mapping for `udp.fakeip.test` via DNS wire query.
-        let q = encode_query(0x1234, "udp.fakeip.test", RecordType::A).unwrap();
-        let dns_resp_bytes = dns.handle_wire_query(&q).await.unwrap();
-        let parsed_dns = ResponseMessage::parse(&dns_resp_bytes).unwrap();
-        let fake_ip = parsed_dns.ipv4_answers()[0];
+        let IpAddr::V4(fake_ip) = dns
+            .allocate_fake_ip("udp.fakeip.test", IpFamily::V4)
+            .unwrap()
+        else {
+            unreachable!()
+        };
 
         let runtime = ProxyRuntime::from_profile_with_dns(&profile, dns).unwrap();
         let fake_dst = SocketAddrV4::new(fake_ip, 9053);

@@ -94,7 +94,6 @@ precondition(
 precondition(nodes == 1 && groups == 1 && rules == 2)
 
 let cnrbPath = NSTemporaryDirectory() + "clashnext-smoke-\(ProcessInfo.processInfo.processIdentifier).cnrb"
-defer { try? FileManager.default.removeItem(atPath: cnrbPath) }
 let cnrbPathBytes = Array(cnrbPath.utf8)
 var compiledRules: UInt32 = 0
 precondition(
@@ -115,7 +114,6 @@ precondition(
         }
     } == 0
 )
-precondition(whyOut.status == CN_WHY_MATCHED && whyOut.rule_index == 0 && whyOut.target_len == 4)
 precondition(whyOut.status == UInt32(CN_WHY_MATCHED) && whyOut.rule_index == 0 && whyOut.target_len == 4)
 let matchedTarget = withUnsafeBytes(of: whyOut.target) { raw in
     String(decoding: raw.prefix(whyOut.target_len), as: UTF8.self)

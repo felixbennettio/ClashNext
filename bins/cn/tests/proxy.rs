@@ -436,9 +436,9 @@ fn invalid_listeners_and_unsupported_outbounds_fail_before_readiness() {
         ),
         (
             "unsupported-group",
-            "proxies:\n  - {name: edge, type: socks5, server: 127.0.0.1, port: 1080}\nproxy-groups:\n  - {name: Auto, type: select, proxies: [edge]}\nrules:\n  - MATCH,Auto\n",
+            "proxies:\n  - {name: edge, type: socks5, server: 127.0.0.1, port: 1080}\nproxy-groups:\n  - {name: LB, type: load-balance, proxies: [edge]}\nrules:\n  - MATCH,LB\n",
             vec!["--listen", "127.0.0.1:0"],
-            "proxy groups are not supported",
+            "proxy group type is not supported",
         ),
     ];
 
@@ -470,4 +470,172 @@ fn invalid_listeners_and_unsupported_outbounds_fail_before_readiness() {
             "case `{name}` stderr `{stderr}` missing `{expected_reason}`"
         );
     }
+}
+
+fn control_call(control: SocketAddr, payload: Value) -> Value {
+    let mut stream = TcpStream::connect_timeout(&control, WAIT).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    stream.set_write_timeout(Some(WAIT)).unwrap();
+    let mut req = payload.to_string();
+    req.push('\n');
+    stream.write_all(req.as_bytes()).unwrap();
+    stream.shutdown(Shutdown::Write).unwrap();
+    let mut resp = String::new();
+    BufReader::new(stream).read_line(&mut resp).unwrap();
+    serde_json::from_str(&resp).unwrap()
+}
+
+#[test]
+fn live_group_selection_failover_stats_and_hot_reload_work_end_to_end() {
+    let up_a = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port_a = up_a.local_addr().unwrap().port();
+    let up_b = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port_b = up_b.local_addr().unwrap().port();
+
+    let dead_probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let dead_port = dead_probe.local_addr().unwrap().port();
+    drop(dead_probe);
+
+    let serve_tag = |listener: TcpListener, prefix: &'static [u8], expected_conns: usize| {
+        thread::spawn(move || {
+            for _ in 0..expected_conns {
+                let (mut conn, _) = accept_until(&listener).unwrap();
+                let mut greet = [0u8; 3];
+                conn.read_exact(&mut greet).unwrap();
+                conn.write_all(&[5, 0]).unwrap();
+                let mut hdr = [0u8; 4];
+                conn.read_exact(&mut hdr).unwrap();
+                let tail = match hdr[3] {
+                    1 => 6,
+                    4 => 18,
+                    3 => {
+                        let mut l = [0u8; 1];
+                        conn.read_exact(&mut l).unwrap();
+                        usize::from(l[0]) + 2
+                    }
+                    other => panic!("unexpected ATYP {other}"),
+                };
+                let mut rest = vec![0u8; tail];
+                conn.read_exact(&mut rest).unwrap();
+                conn.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 1]).unwrap();
+
+                let mut buf = [0u8; 32];
+                loop {
+                    let n = conn.read(&mut buf).unwrap();
+                    if n == 0 {
+                        let _ = conn.shutdown(Shutdown::Write);
+                        break;
+                    }
+                    conn.write_all(prefix).unwrap();
+                    conn.write_all(&buf[..n]).unwrap();
+                }
+            }
+        })
+    };
+
+    let handle_a = serve_tag(up_a, b"A:", 1);
+    let handle_b = serve_tag(up_b, b"B:", 3);
+
+    let cfg = profile(
+        "hot-reload",
+        &format!(
+            "mixed-port: 0\nproxies:\n  - {{name: primary-a, type: socks5, server: 127.0.0.1, port: {port_a}}}\n  - {{name: backup-b, type: socks5, server: 127.0.0.1, port: {port_b}}}\n  - {{name: dead-node, type: socks5, server: 127.0.0.1, port: {dead_port}}}\nproxy-groups:\n  - {{name: SelectGroup, type: select, proxies: [primary-a, backup-b]}}\n  - {{name: AutoFallback, type: fallback, proxies: [dead-node, backup-b]}}\nrules:\n  - DOMAIN,select.test,SelectGroup\n  - DOMAIN,fallback.test,AutoFallback\n  - MATCH,REJECT\n"
+        ),
+    );
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cn"));
+    cmd.args(["proxy", "--profile"])
+        .arg(&cfg.0)
+        .args(["--control", "127.0.0.1:0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut daemon = Server(cmd.spawn().unwrap());
+    let stdout = daemon.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(BufReader::new(stdout).lines().next());
+    });
+    let ready_line = rx.recv_timeout(WAIT).unwrap().unwrap().unwrap();
+    let ready: Value = serde_json::from_str(&ready_line).unwrap();
+    let proxy_addr: SocketAddr = ready["listening"].as_str().unwrap().parse().unwrap();
+    let control_addr: SocketAddr = ready["control"].as_str().unwrap().parse().unwrap();
+
+    // 1. Open and hold an active connection on `SelectGroup` -> `primary-a`.
+    let (mut held, rep) = socks5_connect(proxy_addr, &domain_wire("select.test"), 443);
+    assert_eq!(rep, 0);
+    held.write_all(b"keep").unwrap();
+    let mut out = [0u8; 6];
+    held.read_exact(&mut out).unwrap();
+    assert_eq!(&out, b"A:keep");
+
+    // 2. Switch `SelectGroup` to `backup-b` and verify `Fallback` records `connection_refused` on `dead-node`.
+    assert_eq!(
+        control_call(
+            control_addr,
+            json!({"op": "select", "group": "SelectGroup", "member": "backup-b"})
+        )["ok"],
+        true
+    );
+    let (mut c_sel, rep) = socks5_connect(proxy_addr, &domain_wire("select.test"), 443);
+    assert_eq!(rep, 0);
+    c_sel.write_all(b"sw").unwrap();
+    c_sel.shutdown(Shutdown::Write).unwrap();
+    let mut buf = Vec::new();
+    c_sel.read_to_end(&mut buf).unwrap();
+    assert_eq!(buf, b"B:sw");
+
+    let (mut c_fb, rep) = socks5_connect(proxy_addr, &domain_wire("fallback.test"), 443);
+    assert_eq!(rep, 0);
+    c_fb.write_all(b"fb").unwrap();
+    c_fb.shutdown(Shutdown::Write).unwrap();
+    buf.clear();
+    c_fb.read_to_end(&mut buf).unwrap();
+    assert_eq!(buf, b"B:fb");
+
+    let stats_resp = control_call(control_addr, json!({"op": "stats"}));
+    assert_eq!(stats_resp["ok"], true);
+    assert_eq!(
+        stats_resp["stats"]["nodes"]["dead-node"]["last_error"],
+        "connection_refused"
+    );
+    assert!(stats_resp["stats"]["bytes_uploaded"].as_u64().unwrap() >= 8);
+    assert!(stats_resp["stats"]["bytes_downloaded"].as_u64().unwrap() >= 14);
+
+    // 3. Write an invalid profile and trigger reload -> fails closed while preserving active rules and `held`.
+    fs::write(&cfg.0, "mode: global\nrules: ['MATCH,DIRECT']\n").unwrap();
+    let bad_reload = control_call(control_addr, json!({"op": "reload"}));
+    assert_eq!(bad_reload["ok"], false);
+
+    // 4. Write a valid updated profile and trigger atomic reload -> applies to new traffic without interrupting `held`.
+    fs::write(
+        &cfg.0,
+        format!(
+            "mixed-port: 0\nproxies:\n  - {{name: backup-b, type: socks5, server: 127.0.0.1, port: {port_b}}}\nrules:\n  - DOMAIN,select.test,REJECT\n  - DOMAIN,reloaded.test,backup-b\n  - MATCH,REJECT\n"
+        ),
+    )
+    .unwrap();
+    let ok_reload = control_call(control_addr, json!({"op": "reload"}));
+    assert_eq!(ok_reload["ok"], true, "{ok_reload}");
+
+    let (_, denied_rep) = socks5_connect(proxy_addr, &domain_wire("select.test"), 443);
+    assert_eq!(denied_rep, 2);
+
+    let (mut c_new, rep) = socks5_connect(proxy_addr, &domain_wire("reloaded.test"), 443);
+    assert_eq!(rep, 0);
+    c_new.write_all(b"ok").unwrap();
+    c_new.shutdown(Shutdown::Write).unwrap();
+    buf.clear();
+    c_new.read_to_end(&mut buf).unwrap();
+    assert_eq!(buf, b"B:ok");
+
+    // Pre-existing `held` connection is still alive!
+    held.write_all(b"done").unwrap();
+    held.shutdown(Shutdown::Write).unwrap();
+    buf.clear();
+    held.read_to_end(&mut buf).unwrap();
+    assert_eq!(buf, b"A:done");
+
+    handle_a.join().unwrap();
+    handle_b.join().unwrap();
+    daemon.stop();
 }

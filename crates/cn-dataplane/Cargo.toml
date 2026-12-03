@@ -6,7 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+arc-swap.workspace = true
 cn-ir.workspace = true
 cn-rules.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

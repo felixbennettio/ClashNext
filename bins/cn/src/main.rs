@@ -34,6 +34,8 @@ struct Cli {
 enum Command {
     /// Explain the first rule matching a destination, without issuing DNS queries.
     Why(Why),
+    /// Compile profile rules into a deterministic, SHA-256-verified `CNRB` v1 binary blob.
+    CompileRules(CompileRules),
     /// Serve profile-defined DNS over UDP and TCP on loopback until interrupted.
     Dns {
         #[arg(long)]
@@ -55,8 +57,11 @@ enum Format {
 #[derive(clap::Args)]
 struct Why {
     destination: String,
-    #[arg(long)]
-    profile: PathBuf,
+    #[arg(long, required_unless_present = "cnrb", conflicts_with = "cnrb")]
+    profile: Option<PathBuf>,
+    /// Evaluate directly against a memory-mapped `CNRB` v1 binary rule blob.
+    #[arg(long, conflicts_with = "profile")]
+    cnrb: Option<PathBuf>,
     #[arg(long, value_enum, default_value = "clash")]
     format: Format,
     #[arg(long)]
@@ -67,6 +72,16 @@ struct Why {
     process: Option<String>,
     #[arg(long)]
     network: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct CompileRules {
+    #[arg(long)]
+    profile: PathBuf,
+    #[arg(long, value_enum, default_value = "clash")]
+    format: Format,
+    #[arg(long)]
+    output: PathBuf,
 }
 
 #[derive(clap::Args)]
@@ -111,13 +126,7 @@ fn load_root_store(ca_der_path: Option<&Path>) -> Result<RootCertStore, String> 
     Ok(roots)
 }
 
-fn explain(args: &Why, text: &str) -> Result<Value, String> {
-    let p = load_ir(args.format, text)?;
-    use cn_ir::model::RoutingMode;
-    if p.mode != RoutingMode::Rule {
-        return Err("why requires rule mode".into());
-    }
-    let table = RuleTable::compile(&p.rules).map_err(|e| e.to_string())?;
+fn explain_table(args: &Why, table: &RuleTable) -> Result<Value, String> {
     let literal = args.destination.parse::<IpAddr>().ok();
     if literal.is_some() && args.ip.is_some() && literal != args.ip {
         return Err("conflicting destination addresses".into());
@@ -139,6 +148,16 @@ fn explain(args: &Why, text: &str) -> Result<Value, String> {
         Decision::NeedsAddress { index } => json!({"status":"needs_address","rule_index":index}),
         Decision::NoMatch => json!({"status":"no_match"}),
     })
+}
+
+fn explain(args: &Why, text: &str) -> Result<Value, String> {
+    let p = load_ir(args.format, text)?;
+    use cn_ir::model::RoutingMode;
+    if p.mode != RoutingMode::Rule {
+        return Err("why requires rule mode".into());
+    }
+    let table = RuleTable::compile(&p.rules).map_err(|e| e.to_string())?;
+    explain_table(args, &table)
 }
 
 fn read_profile(path: &Path) -> Result<String, String> {
@@ -227,7 +246,31 @@ async fn serve_control(
 
 fn run() -> Result<Option<Value>, String> {
     match Cli::parse().command {
-        Command::Why(args) => explain(&args, &read_profile(&args.profile)?).map(Some),
+        Command::Why(args) => {
+            if let Some(cnrb_path) = &args.cnrb {
+                let table = RuleTable::mmap_cnrb(cnrb_path, true).map_err(|e| e.to_string())?;
+                explain_table(&args, &table).map(Some)
+            } else {
+                let profile_path = args.profile.as_deref().ok_or("missing --profile")?;
+                explain(&args, &read_profile(profile_path)?).map(Some)
+            }
+        }
+        Command::CompileRules(args) => {
+            let p = load_ir(args.format, &read_profile(&args.profile)?)?;
+            if p.mode != cn_ir::model::RoutingMode::Rule {
+                return Err("compile-rules requires rule mode".into());
+            }
+            let table = RuleTable::compile(&p.rules).map_err(|e| e.to_string())?;
+            let bytes = table.as_cnrb_bytes();
+            fs::write(&args.output, bytes).map_err(|_| "cannot write CNRB output file")?;
+            let hdr = table.header();
+            Ok(Some(json!({
+                "rule_count": hdr.rule_count,
+                "payload_bytes": hdr.payload_len,
+                "total_bytes": bytes.len(),
+                "sha256": hdr.sha256_hex(),
+            })))
+        }
         Command::Dns {
             profile,
             tls_ca_cert,

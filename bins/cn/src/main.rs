@@ -495,9 +495,9 @@ fn run() -> Result<Option<Value>, String> {
                 runtime.attach_dns(Some(dns.clone()));
                 Some(dns)
             } else {
-            let effective_secret = args
                 None
             };
+            let effective_secret = args
                 .controller_secret
                 .clone()
                 .or_else(|| ir.controller_secret.clone());

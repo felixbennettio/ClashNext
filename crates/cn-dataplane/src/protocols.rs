@@ -2,13 +2,14 @@
 //! composable over direct TCP sockets or multi-hop `BoxStream` proxy chains (`dialer-proxy`).
 
 use crate::{
+    map_connect_error,
     outbound::{ConfigError, DialFailure, TargetAddr, TargetHost},
     telemetry::FailureKind,
+    ws::CompiledStreamTransport,
     Reply,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use cn_ir::model::{OutboundNode, OutboundSettings, TlsOpts, TransportOpts};
-use md5::{Digest as _, Md5};
+use cn_ir::model::{OutboundNode, OutboundSettings, TlsOpts};
 use ring::{
     aead::{
         Aad, Algorithm, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, AES_256_GCM, CHACHA20_POLY1305,
@@ -27,7 +28,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
-    net::TcpStream,
+    net::{TcpStream, UdpSocket},
 };
 use tokio_rustls::TlsConnector;
 use uuid::Uuid;
@@ -507,6 +508,8 @@ pub struct TrojanUpstream {
     endpoint: UpstreamEndpoint,
     credential_hex: [u8; 56],
     tls: CompiledTls,
+    transport: CompiledStreamTransport,
+    udp_enabled: bool,
 }
 
 impl TrojanUpstream {
@@ -516,6 +519,10 @@ impl TrojanUpstream {
 
     pub(crate) fn upstream_endpoint(&self) -> &UpstreamEndpoint {
         &self.endpoint
+    }
+
+    pub(crate) fn supports_udp(&self) -> bool {
+        self.udp_enabled
     }
 
     pub(crate) fn from_node(
@@ -534,12 +541,6 @@ impl TrojanUpstream {
                 "expected Trojan outbound settings",
             ));
         };
-        if !matches!(transport, TransportOpts::Tcp) {
-            return Err(ConfigError::new(
-                format!("{prefix}.network"),
-                "non-TCP Trojan transport is not supported yet",
-            ));
-        }
         if password.is_empty() {
             return Err(ConfigError::new(
                 format!("{prefix}.password"),
@@ -552,7 +553,14 @@ impl TrojanUpstream {
                 "Trojan requires TLS",
             ));
         };
-        let tls = CompiledTls::from_opts(&node.name, &endpoint.host(), tls_opts, roots)?;
+        let host = endpoint.host();
+        let tls = CompiledTls::from_opts(&node.name, &host, tls_opts, roots)?;
+        let compiled_transport = CompiledStreamTransport::from_opts(
+            &node.name,
+            &host,
+            tls_opts.sni.as_deref(),
+            transport,
+        )?;
         let digest = Sha224::digest(password.as_bytes());
         let encoded = hex::encode(digest);
         let mut credential_hex = [0u8; 56];
@@ -561,6 +569,8 @@ impl TrojanUpstream {
             endpoint,
             credential_hex,
             tls,
+            transport: compiled_transport,
+            udp_enabled: node.udp,
         })
     }
 
@@ -570,7 +580,8 @@ impl TrojanUpstream {
         target: TargetAddr<'_>,
     ) -> Result<BoxStream, DialFailure> {
         let addr_wire = encode_socks5_target(target)?;
-        let mut tls = self.tls.wrap_stream(stream).await?;
+        let tls = self.tls.wrap_stream(stream).await?;
+        let mut stream = self.transport.wrap_stream(tls).await?;
 
         let mut header = Vec::with_capacity(56 + 2 + 1 + addr_wire.len() + 2);
         header.extend_from_slice(&self.credential_hex);
@@ -579,17 +590,107 @@ impl TrojanUpstream {
         header.extend_from_slice(&addr_wire);
         header.extend_from_slice(b"\r\n");
 
-        tls.write_all(&header).await.map_err(|_| DialFailure {
+        stream.write_all(&header).await.map_err(|_| DialFailure {
             reply: Reply::GeneralFailure,
             kind: FailureKind::GeneralFailure,
         })?;
-        tls.flush().await.map_err(|_| DialFailure {
+        stream.flush().await.map_err(|_| DialFailure {
             reply: Reply::GeneralFailure,
             kind: FailureKind::GeneralFailure,
         })?;
-        Ok(tls)
+        Ok(stream)
+    }
+
+    pub(crate) async fn exchange_udp_over_stream(
+        &self,
+        stream: BoxStream,
+        target: TargetAddr<'_>,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, DialFailure> {
+        let payload_len = u16::try_from(payload.len()).map_err(|_| DialFailure {
+            reply: Reply::GeneralFailure,
+            kind: FailureKind::ProtocolError,
+        })?;
+        let addr_wire = encode_socks5_target(target)?;
+        let tls = self.tls.wrap_stream(stream).await?;
+        let mut stream = self.transport.wrap_stream(tls).await?;
+
+        let mut frame = Vec::with_capacity(
+            56 + 2 + 1 + addr_wire.len() + 2 + addr_wire.len() + 2 + 2 + payload.len(),
+        );
+        frame.extend_from_slice(&self.credential_hex);
+        frame.extend_from_slice(b"\r\n");
+        frame.push(0x03); // UDP ASSOCIATE
+        frame.extend_from_slice(&addr_wire);
+        frame.extend_from_slice(b"\r\n");
+        frame.extend_from_slice(&addr_wire);
+        frame.extend_from_slice(&payload_len.to_be_bytes());
+        frame.extend_from_slice(b"\r\n");
+        frame.extend_from_slice(payload);
+
+        stream.write_all(&frame).await.map_err(|_| DialFailure {
+            reply: Reply::GeneralFailure,
+            kind: FailureKind::GeneralFailure,
+        })?;
+        stream.flush().await.map_err(|_| DialFailure {
+            reply: Reply::GeneralFailure,
+            kind: FailureKind::GeneralFailure,
+        })?;
+
+        let atyp = stream.read_u8().await.map_err(|_| DialFailure {
+            reply: Reply::GeneralFailure,
+            kind: FailureKind::GeneralFailure,
+        })?;
+        let skip_len = match atyp {
+            ATYP_IPV4 => 4 + 2,
+            ATYP_IPV6 => 16 + 2,
+            ATYP_DOMAIN => {
+                let dlen = usize::from(stream.read_u8().await.map_err(|_| DialFailure {
+                    reply: Reply::GeneralFailure,
+                    kind: FailureKind::GeneralFailure,
+                })?);
+                dlen + 2
+            }
+            _ => {
+                return Err(DialFailure {
+                    reply: Reply::GeneralFailure,
+                    kind: FailureKind::ProtocolError,
+                })
+            }
+        };
+        let mut skip_buf = [0u8; 257];
+        stream
+            .read_exact(&mut skip_buf[..skip_len])
+            .await
+            .map_err(|_| DialFailure {
+                reply: Reply::GeneralFailure,
+                kind: FailureKind::GeneralFailure,
+            })?;
+        let resp_len = usize::from(stream.read_u16().await.map_err(|_| DialFailure {
+            reply: Reply::GeneralFailure,
+            kind: FailureKind::GeneralFailure,
+        })?);
+        let mut crlf = [0u8; 2];
+        stream.read_exact(&mut crlf).await.map_err(|_| DialFailure {
+            reply: Reply::GeneralFailure,
+            kind: FailureKind::GeneralFailure,
+        })?;
+        if &crlf != b"\r\n" {
+            return Err(DialFailure {
+                reply: Reply::GeneralFailure,
+                kind: FailureKind::ProtocolError,
+            });
+        }
+        let mut out = vec![0u8; resp_len];
+        stream.read_exact(&mut out).await.map_err(|_| DialFailure {
+            reply: Reply::GeneralFailure,
+            kind: FailureKind::GeneralFailure,
+        })?;
+        let _ = stream.shutdown().await;
+        Ok(out)
     }
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShadowsocksCipher {
     Aes128Gcm,
@@ -635,6 +736,7 @@ pub struct ShadowsocksUpstream {
     endpoint: UpstreamEndpoint,
     cipher: ShadowsocksCipher,
     master_key: Arc<[u8]>,
+    udp_enabled: bool,
 }
 
 impl ShadowsocksUpstream {
@@ -646,6 +748,9 @@ impl ShadowsocksUpstream {
         &self.endpoint
     }
 
+    pub(crate) fn supports_udp(&self) -> bool {
+        self.udp_enabled && self.endpoint.direct_socket_addr().is_some()
+    }
     pub(crate) fn from_node(node: &OutboundNode) -> Result<Self, ConfigError> {
         let endpoint = parse_node_endpoint(node, "Shadowsocks")?;
         let prefix = format!("proxies[{}]", node.name);
@@ -690,6 +795,7 @@ impl ShadowsocksUpstream {
             endpoint,
             cipher: parsed_cipher,
             master_key: Arc::from(master_key),
+            udp_enabled: node.udp,
         })
     }
 
@@ -773,6 +879,113 @@ impl ShadowsocksUpstream {
 
         Ok(Box::new(app_stream))
     }
+
+    pub(crate) async fn exchange_udp(
+        &self,
+        target: TargetAddr<'_>,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, DialFailure> {
+        let Some(server_addr) = self.endpoint.direct_socket_addr() else {
+            return Err(DialFailure {
+                reply: Reply::CommandNotSupported,
+                kind: FailureKind::ProtocolError,
+            });
+        };
+        if !self.udp_enabled || payload.len() > 65_000 {
+            return Err(DialFailure {
+                reply: Reply::CommandNotSupported,
+                kind: FailureKind::ProtocolError,
+            });
+        }
+        let addr_wire = encode_socks5_target(target)?;
+        let rng = SystemRandom::new();
+        let salt_len = self.cipher.salt_len();
+        let mut client_salt = vec![0u8; salt_len];
+        rng.fill(&mut client_salt).map_err(|_| DialFailure {
+            reply: Reply::GeneralFailure,
+            kind: FailureKind::GeneralFailure,
+        })?;
+        let write_key = derive_aead_key(self.cipher, &self.master_key, &client_salt);
+        let mut body = Vec::with_capacity(addr_wire.len() + payload.len() + SS_TAG_LEN);
+        body.extend_from_slice(&addr_wire);
+        body.extend_from_slice(payload);
+        write_key
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key([0u8; 12]),
+                Aad::empty(),
+                &mut body,
+            )
+            .map_err(|_| DialFailure {
+                reply: Reply::GeneralFailure,
+                kind: FailureKind::ProtocolError,
+            })?;
+        let mut packet = Vec::with_capacity(salt_len + body.len());
+        packet.extend_from_slice(&client_salt);
+        packet.extend_from_slice(&body);
+
+        let bind_addr = bind_udp_matching(server_addr);
+        let sock = UdpSocket::bind(bind_addr).await.map_err(|err| {
+            let reply = map_connect_error(err);
+            DialFailure {
+                reply,
+                kind: FailureKind::from_reply(reply, false),
+            }
+        })?;
+        sock.connect(server_addr).await.map_err(|err| {
+            let reply = map_connect_error(err);
+            DialFailure {
+                reply,
+                kind: FailureKind::from_reply(reply, false),
+            }
+        })?;
+        sock.send(&packet).await.map_err(|err| {
+            let reply = map_connect_error(err);
+            DialFailure {
+                reply,
+                kind: FailureKind::from_reply(reply, false),
+            }
+        })?;
+
+        let mut recv_buf = vec![0u8; 65_535];
+        let n = sock.recv(&mut recv_buf).await.map_err(|err| {
+            let reply = map_connect_error(err);
+            DialFailure {
+                reply,
+                kind: FailureKind::from_reply(reply, false),
+            }
+        })?;
+        if n < salt_len + SS_TAG_LEN + 7 || recv_buf[..salt_len] == client_salt[..] {
+            return Err(DialFailure {
+                reply: Reply::GeneralFailure,
+                kind: FailureKind::ProtocolError,
+            });
+        }
+        let read_key = derive_aead_key(self.cipher, &self.master_key, &recv_buf[..salt_len]);
+        let plain = read_key
+            .open_in_place(
+                Nonce::assume_unique_for_key([0u8; 12]),
+                Aad::empty(),
+                &mut recv_buf[salt_len..n],
+            )
+            .map_err(|_| DialFailure {
+                reply: Reply::GeneralFailure,
+                kind: FailureKind::ProtocolError,
+            })?;
+        let (_, _, consumed) = parse_socks5_target_slice(plain).map_err(|_| DialFailure {
+            reply: Reply::GeneralFailure,
+            kind: FailureKind::ProtocolError,
+        })?;
+        Ok(plain[consumed..].to_vec())
+    }
+}
+
+pub(crate) fn bind_udp_matching(remote: SocketAddr) -> SocketAddr {
+    match (remote.ip(), remote.ip().is_loopback()) {
+        (IpAddr::V4(_), true) => SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        (IpAddr::V4(_), false) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        (IpAddr::V6(_), true) => SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+        (IpAddr::V6(_), false) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+    }
 }
 
 #[derive(Clone)]
@@ -780,6 +993,7 @@ pub struct VlessUpstream {
     endpoint: UpstreamEndpoint,
     uuid_bytes: [u8; 16],
     tls: Option<CompiledTls>,
+    transport: CompiledStreamTransport,
 }
 
 impl VlessUpstream {
@@ -808,12 +1022,6 @@ impl VlessUpstream {
                 "expected VLESS outbound settings",
             ));
         };
-        if !matches!(transport, TransportOpts::Tcp) {
-            return Err(ConfigError::new(
-                format!("{prefix}.network"),
-                "non-TCP VLESS transport is not supported yet",
-            ));
-        }
         if flow.as_deref().is_some_and(|f| !f.is_empty()) {
             return Err(ConfigError::new(
                 format!("{prefix}.flow"),
@@ -822,19 +1030,28 @@ impl VlessUpstream {
         }
         let parsed_uuid = Uuid::parse_str(uuid)
             .map_err(|_| ConfigError::new(format!("{prefix}.uuid"), "invalid VLESS UUID"))?;
+        let host = endpoint.host();
         let tls = match &node.tls {
             Some(opts) if opts.enabled => Some(CompiledTls::from_opts(
                 &node.name,
-                &endpoint.host(),
+                &host,
                 opts,
                 roots,
             )?),
             _ => None,
         };
+        let sni = node
+            .tls
+            .as_ref()
+            .filter(|t| t.enabled)
+            .and_then(|t| t.sni.as_deref());
+        let compiled_transport =
+            CompiledStreamTransport::from_opts(&node.name, &host, sni, transport)?;
         Ok(Self {
             endpoint,
             uuid_bytes: parsed_uuid.into_bytes(),
             tls,
+            transport: compiled_transport,
         })
     }
 
@@ -844,10 +1061,11 @@ impl VlessUpstream {
         target: TargetAddr<'_>,
     ) -> Result<BoxStream, DialFailure> {
         let target_wire = encode_vless_target(target)?;
-        let mut stream: BoxStream = match &self.tls {
+        let stream: BoxStream = match &self.tls {
             Some(tls) => tls.wrap_stream(stream).await?,
             None => stream,
         };
+        let mut stream = self.transport.wrap_stream(stream).await?;
 
         let mut header = Vec::with_capacity(1 + 16 + 1 + 1 + target_wire.len());
         header.push(VLESS_VERSION);
@@ -1223,7 +1441,7 @@ pub async fn accept_shadowsocks_echo_once(
     Ok((host, port))
 }
 
-fn parse_socks5_target_slice(buf: &[u8]) -> io::Result<(String, u16, usize)> {
+pub(crate) fn parse_socks5_target_slice(buf: &[u8]) -> io::Result<(String, u16, usize)> {
     let Some(&atyp) = buf.first() else {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "empty SS header"));
     };
@@ -1351,5 +1569,61 @@ pub async fn accept_vless_echo_once<S: AsyncRead + AsyncWrite + Unpin>(
         stream.flush().await?;
     }
     let _ = stream.shutdown().await;
+    Ok((host, port))
+}
+
+/// Test helper accepting one Shadowsocks AEAD UDP datagram on `sock`, verifying AEAD integrity,
+/// decoding `(target_host, target_port)`, and sending back an AEAD-sealed UDP reply prefixed with `tag`.
+#[doc(hidden)]
+pub async fn accept_shadowsocks_udp_echo_once(
+    sock: &UdpSocket,
+    cipher: ShadowsocksCipher,
+    password: &str,
+    tag: &[u8],
+) -> io::Result<(String, u16)> {
+    let master_key = evp_bytes_to_key(password.as_bytes(), cipher.key_len());
+    let salt_len = cipher.salt_len();
+    let mut buf = vec![0u8; 65_535];
+    let (n, peer) = sock.recv_from(&mut buf).await?;
+    if n < salt_len + SS_TAG_LEN + 7 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated SS UDP packet",
+        ));
+    }
+    let client_salt = buf[..salt_len].to_vec();
+    let read_key = derive_aead_key(cipher, &master_key, &client_salt);
+    let plain = read_key
+        .open_in_place(
+            Nonce::assume_unique_for_key([0u8; 12]),
+            Aad::empty(),
+            &mut buf[salt_len..n],
+        )
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "SS UDP AEAD tag mismatch"))?;
+    let (host, port, consumed) = parse_socks5_target_slice(plain)?;
+    let addr_hdr = plain[..consumed].to_vec();
+    let req_payload = plain[consumed..].to_vec();
+
+    let rng = SystemRandom::new();
+    let mut server_salt = vec![0u8; salt_len];
+    rng.fill(&mut server_salt)
+        .map_err(|_| io::Error::other("RNG failure"))?;
+    let write_key = derive_aead_key(cipher, &master_key, &server_salt);
+    let mut reply_body =
+        Vec::with_capacity(addr_hdr.len() + tag.len() + req_payload.len() + SS_TAG_LEN);
+    reply_body.extend_from_slice(&addr_hdr);
+    reply_body.extend_from_slice(tag);
+    reply_body.extend_from_slice(&req_payload);
+    write_key
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key([0u8; 12]),
+            Aad::empty(),
+            &mut reply_body,
+        )
+        .map_err(|_| io::Error::other("SS UDP seal failed"))?;
+    let mut wire = Vec::with_capacity(salt_len + reply_body.len());
+    wire.extend_from_slice(&server_salt);
+    wire.extend_from_slice(&reply_body);
+    sock.send_to(&wire, peer).await?;
     Ok((host, port))
 }

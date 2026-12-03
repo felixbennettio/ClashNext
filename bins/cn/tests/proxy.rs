@@ -1222,3 +1222,165 @@ fn mixed_inbound_and_chained_vless_tls_outbound_forward_end_to_end() {
     upstreams_thread.join().unwrap();
     daemon.stop();
 }
+
+#[test]
+fn wss_vless_and_socks5_udp_associate_forward_across_cli_boundary() {
+    use cn_dataplane::{
+        protocols::{accept_shadowsocks_udp_echo_once, accept_vless_echo_once, ShadowsocksCipher},
+        ws::accept_ws_server_once,
+    };
+    use cn_dns::test_pki::issue_localhost_chain;
+    use tokio_rustls::TlsAcceptor;
+
+    let chain = issue_localhost_chain("wss.cli.test", [61u8; 32], [62u8; 32]);
+    let ca_file =
+        std::env::temp_dir().join(format!("clashnext-wss-ca-{}.der", std::process::id()));
+    fs::write(&ca_file, &chain.ca_der).unwrap();
+    let _ca_guard = Profile(ca_file.clone());
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (wss_listener, ss_udp_sock) = rt.block_on(async {
+        let w = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let u = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        (w, u)
+    });
+    let wss_port = wss_listener.local_addr().unwrap().port();
+    let ss_udp_port = ss_udp_sock.local_addr().unwrap().port();
+    let acceptor = TlsAcceptor::from(chain.server_config());
+
+    let upstreams_thread = thread::spawn(move || {
+        rt.block_on(async move {
+            let wss_job = tokio::spawn(async move {
+                let (tcp, _) = tokio::time::timeout(WAIT, wss_listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let tls = acceptor.accept(tcp).await.unwrap();
+                let (path, host, ws_stream) = accept_ws_server_once(tls).await.unwrap();
+                assert_eq!(path, "/cli-ws");
+                assert_eq!(host, "wss.cli.test");
+                let (dst_host, dst_port) =
+                    accept_vless_echo_once(ws_stream, [0x22u8; 16], &[], b"WSS:")
+                        .await
+                        .unwrap();
+                assert_eq!(dst_host, "wss-target.cli.test");
+                assert_eq!(dst_port, 443);
+            });
+
+            let udp_job = tokio::spawn(async move {
+                let (dst_host, dst_port) = tokio::time::timeout(
+                    WAIT,
+                    accept_shadowsocks_udp_echo_once(
+                        &ss_udp_sock,
+                        ShadowsocksCipher::ChaCha20IetfPoly1305,
+                        "cli-udp-pass",
+                        b"UDP:",
+                    ),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(dst_host, "udp-target.cli.test");
+                assert_eq!(dst_port, 5353);
+            });
+
+            wss_job.await.unwrap();
+            udp_job.await.unwrap();
+        });
+    });
+
+    let cfg = profile(
+        "wss-and-udp",
+        &format!(
+            "\
+mixed-port: 0
+proxies:
+  - name: vless-wss
+    type: vless
+    server: 127.0.0.1
+    port: {wss_port}
+    uuid: 22222222-2222-2222-2222-222222222222
+    tls: true
+    sni: wss.cli.test
+    network: ws
+    ws-opts:
+      path: /cli-ws
+  - name: ss-udp
+    type: ss
+    server: 127.0.0.1
+    port: {ss_udp_port}
+    cipher: chacha20-ietf-poly1305
+    password: cli-udp-pass
+    udp: true
+rules:
+  - DOMAIN,wss-target.cli.test,vless-wss
+  - DOMAIN,udp-target.cli.test,ss-udp
+  - MATCH,REJECT
+"
+        ),
+    );
+
+    let (mut daemon, proxy_addr) = spawn_proxy(
+        &cfg,
+        &["--tls-ca-cert", ca_file.to_str().unwrap()],
+    );
+
+    // 1. Exercise VLESS over WSS via HTTP CONNECT
+    let mut hc = TcpStream::connect_timeout(&proxy_addr, WAIT).unwrap();
+    hc.set_read_timeout(Some(WAIT)).unwrap();
+    hc.set_write_timeout(Some(WAIT)).unwrap();
+    hc.write_all(b"CONNECT wss-target.cli.test:443 HTTP/1.1\r\nHost: wss-target.cli.test:443\r\n\r\n")
+        .unwrap();
+    let mut established = [0u8; 39];
+    hc.read_exact(&mut established).unwrap();
+    assert_eq!(&established, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+    hc.write_all(b"ws-hello").unwrap();
+    hc.shutdown(Shutdown::Write).unwrap();
+    let mut out = Vec::new();
+    hc.read_to_end(&mut out).unwrap();
+    assert_eq!(out, b"WSS:ws-hello");
+    drop(hc);
+
+    // 2. Exercise SOCKS5 UDP ASSOCIATE -> Shadowsocks AEAD UDP
+    let mut s5_ctrl = TcpStream::connect_timeout(&proxy_addr, WAIT).unwrap();
+    s5_ctrl.set_read_timeout(Some(WAIT)).unwrap();
+    s5_ctrl.set_write_timeout(Some(WAIT)).unwrap();
+    s5_ctrl.write_all(&[5, 1, 0]).unwrap();
+    let mut greet = [0u8; 2];
+    s5_ctrl.read_exact(&mut greet).unwrap();
+    assert_eq!(greet, [5, 0]);
+    s5_ctrl
+        .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+        .unwrap();
+    let mut assoc = [0u8; 10];
+    s5_ctrl.read_exact(&mut assoc).unwrap();
+    assert_eq!(&assoc[..4], &[5, 0, 0, 1]);
+    let relay_port = u16::from_be_bytes([assoc[8], assoc[9]]);
+    let relay_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, relay_port));
+
+    let udp_cli = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    udp_cli.set_read_timeout(Some(WAIT)).unwrap();
+    udp_cli.set_write_timeout(Some(WAIT)).unwrap();
+    let dom = b"udp-target.cli.test";
+    let mut dgram = vec![0, 0, 0, 3, dom.len() as u8];
+    dgram.extend_from_slice(dom);
+    dgram.extend_from_slice(&5353u16.to_be_bytes());
+    let hdr_len = dgram.len();
+    dgram.extend_from_slice(b"datagram-payload");
+    udp_cli.send_to(&dgram, relay_addr).unwrap();
+
+    let mut rbuf = [0u8; 256];
+    let (rn, _) = udp_cli.recv_from(&mut rbuf).unwrap();
+    assert_eq!(&rbuf[hdr_len..rn], b"UDP:datagram-payload");
+    drop(s5_ctrl);
+
+    upstreams_thread.join().unwrap();
+    daemon.stop();
+}

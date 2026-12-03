@@ -196,6 +196,15 @@ impl Telemetry {
         }
     }
 
+    pub(crate) fn add_traffic(&self, uploaded: u64, downloaded: u64) {
+        if uploaded > 0 {
+            self.bytes_uploaded.fetch_add(uploaded, Ordering::Relaxed);
+        }
+        if downloaded > 0 {
+            self.bytes_downloaded.fetch_add(downloaded, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn snapshot(&self, selections: BTreeMap<String, String>) -> TelemetrySnapshot {
         let nodes = self
             .nodes

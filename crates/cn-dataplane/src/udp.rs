@@ -1,9 +1,13 @@
-//! Single request/reply UDP exchange for a configured IPv4 loopback service.
-use crate::packet::{Datagram, PacketError};
+//! Single request/reply UDP exchange for loopback services and userspace L3 IPv4+UDP packet routing.
+use crate::{
+    packet::{Datagram, PacketError},
+    runtime::ProxyRuntime,
+    Host, Reply, Request,
+};
 use cn_rules::{Decision, Query, RuleTable};
 use std::{
     io,
-    net::{Ipv4Addr, SocketAddrV4},
+    net::{IpAddr, Ipv4Addr, SocketAddrV4},
     time::Duration,
 };
 use tokio::{net::UdpSocket, time::timeout};
@@ -62,6 +66,36 @@ pub async fn exchange_loopback(
     .map_err(|_| ExchangeError::Timeout)?
 }
 
+pub async fn exchange_runtime(
+    frame: &[u8],
+    runtime: &ProxyRuntime,
+    mtu: u16,
+    deadline: Duration,
+) -> Result<Vec<u8>, ExchangeError> {
+    let d = Datagram::parse(frame).map_err(ExchangeError::Packet)?;
+    if frame.len() > usize::from(mtu) {
+        return Err(ExchangeError::Packet(PacketError::TooLarge));
+    }
+    if d.destination.port() == 0 {
+        return Err(ExchangeError::Denied);
+    }
+    let req = Request {
+        host: Host::Ip(IpAddr::V4(*d.destination.ip())),
+        port: d.destination.port(),
+    };
+    let reply_payload = timeout(
+        deadline,
+        runtime.exchange_udp_datagram(req, d.source.port(), d.payload, deadline),
+    )
+    .await
+    .map_err(|_| ExchangeError::Timeout)?
+    .map_err(|reply| match reply {
+        Reply::NotAllowed | Reply::CommandNotSupported => ExchangeError::Denied,
+        _ => ExchangeError::Io(io::Error::other("UDP upstream exchange failed")),
+    })?;
+    d.reply(&reply_payload, usize::from(mtu))
+        .map_err(ExchangeError::Packet)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,5 +165,76 @@ mod tests {
             Err(ExchangeError::Packet(PacketError::TooLarge))
         ));
         response.await.unwrap();
+    }
+    #[tokio::test]
+    async fn routes_fake_ip_l3_datagram_over_shadowsocks_udp_and_reconstructs_reply() {
+        use crate::protocols::{accept_shadowsocks_udp_echo_once, ShadowsocksCipher};
+        use cn_dns::{
+            configured::SharedDns,
+            wire::{encode_query, RecordType, ResponseMessage},
+        };
+
+        let (ss_sock, ss_addr) = listener().await;
+        let ss_task = tokio::spawn(async move {
+            accept_shadowsocks_udp_echo_once(
+                &ss_sock,
+                ShadowsocksCipher::ChaCha20IetfPoly1305,
+                "udp-ss-secret",
+                b"SSUDP:",
+            )
+            .await
+            .unwrap()
+        });
+
+        let yaml = format!(
+            "\
+dns:
+  enable: true
+  listen: '127.0.0.1:0'
+  enhanced-mode: fake-ip
+  nameserver: ['127.0.0.1:5353']
+  direct-nameserver: ['127.0.0.1:5353']
+proxies:
+  - name: ss-udp
+    type: ss
+    server: 127.0.0.1
+    port: {}
+    cipher: chacha20-ietf-poly1305
+    password: udp-ss-secret
+    udp: true
+rules:
+  - DOMAIN,udp.fakeip.test,ss-udp
+  - MATCH,REJECT
+",
+            ss_addr.port()
+        );
+        let profile = import_clash_yaml(&yaml).unwrap();
+        let dns = SharedDns::from_config(&profile.dns).unwrap();
+        // Synthesize a Fake-IPv4 mapping for `udp.fakeip.test` via DNS wire query.
+        let q = encode_query(0x1234, "udp.fakeip.test", RecordType::A).unwrap();
+        let dns_resp_bytes = dns.handle_wire_query(&q).await.unwrap();
+        let parsed_dns = ResponseMessage::parse(&dns_resp_bytes).unwrap();
+        let fake_ip = parsed_dns.ipv4_answers()[0];
+
+        let runtime = ProxyRuntime::from_profile_with_dns(&profile, dns).unwrap();
+        let fake_dst = SocketAddrV4::new(fake_ip, 9053);
+        let tun_src: SocketAddrV4 = "10.0.0.2:54000".parse().unwrap();
+        // Construct outbound L3 IPv4+UDP frame from `tun_src` -> `fake_dst`.
+        let l3_req = Datagram {
+            source: fake_dst,
+            destination: tun_src,
+            payload: &[],
+        }
+        .reply(b"hello-l3", 1500)
+        .unwrap();
+
+        let l3_reply_bytes = exchange_runtime(&l3_req, &runtime, 1500, WAIT)
+            .await
+            .unwrap();
+        let l3_reply = Datagram::parse(&l3_reply_bytes).unwrap();
+        assert_eq!(l3_reply.source, fake_dst);
+        assert_eq!(l3_reply.destination, tun_src);
+        assert_eq!(l3_reply.payload, b"SSUDP:hello-l3");
+        assert_eq!(ss_task.await.unwrap(), ("udp.fakeip.test".to_string(), 9053));
     }
 }

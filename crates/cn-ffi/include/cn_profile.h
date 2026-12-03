@@ -102,8 +102,9 @@ uint32_t cn_runtime_exchange_ipv4_udp(
 /* Stops any background listener, releases the runtime, and clears `*handle`. */
 uint32_t cn_runtime_close(CNRuntimeHandle **handle);
 
-/* Opens a Clash YAML TUN runtime. The optional UTF-8 CNRB path is NULL/0 when
- * unused. MTU must be 1280–9000, sniff must be 0 or 1. Returns 0 on failure. */
+/* Opens a Clash YAML TUN runtime. If DNS is enabled, configure one nameserver
+ * and one direct-nameserver. The optional UTF-8 CNRB path is NULL/0 when unused.
+ * MTU must be 1280–9000, sniff must be 0 or 1. Returns 0 on failure. */
 uint64_t cn_tun_open(const uint8_t *profile, size_t profile_len,
                      const uint8_t *cnrb_path, size_t cnrb_path_len,
                      uint16_t mtu, uint8_t sniff);

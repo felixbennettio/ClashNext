@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use cn_dataplane::{outbound::OutboundTable, Limits, Socks5Server};
+use cn_dataplane::{runtime::ProxyRuntime, Limits, Socks5Server};
 use cn_ir::{clash::import_clash_yaml, model::IrProfile, surge::import_surge_conf};
 use cn_rules::{Decision, Query, RuleTable};
 use serde_json::{json, Value};
@@ -10,6 +10,12 @@ use std::{
     path::PathBuf,
     process::ExitCode,
     sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    time::timeout,
 };
 
 #[derive(Parser)]
@@ -64,6 +70,9 @@ struct Proxy {
     /// Loopback bind address; defaults to 127.0.0.1:<mixed-port>.
     #[arg(long)]
     listen: Option<SocketAddr>,
+    /// Optional loopback JSON-line control socket (`stats`, `select`, `reload`).
+    #[arg(long)]
+    control: Option<SocketAddr>,
 }
 
 fn load_ir(format: Format, text: &str) -> Result<IrProfile, String> {
@@ -117,6 +126,77 @@ fn read_profile(path: &std::path::Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "profile is not UTF-8".into())
 }
 
+async fn handle_control_client(
+    stream: TcpStream,
+    runtime: Arc<ProxyRuntime>,
+    profile_path: PathBuf,
+    format: Format,
+) {
+    let _ = timeout(Duration::from_secs(5), async move {
+        let (reader, mut writer) = stream.into_split();
+        let mut bounded = BufReader::new(reader.take(64 * 1024));
+        let mut line = String::new();
+        if bounded.read_line(&mut line).await.ok().unwrap_or(0) == 0 {
+            return;
+        }
+        let response = match serde_json::from_str::<Value>(&line) {
+            Ok(cmd) => match cmd.get("op").and_then(Value::as_str) {
+                Some("stats") => json!({
+                    "ok": true,
+                    "stats": runtime.snapshot(),
+                }),
+                Some("select") => {
+                    let group = cmd.get("group").and_then(Value::as_str);
+                    let member = cmd.get("member").and_then(Value::as_str);
+                    match (group, member) {
+                        (Some(g), Some(m)) => match runtime.select_group(g, m) {
+                            Ok(()) => json!({"ok": true}),
+                            Err(e) => json!({"ok": false, "error": e.to_string()}),
+                        },
+                        _ => json!({"ok": false, "error": "select requires string group and member"}),
+                    }
+                }
+                Some("reload") => {
+                    let outcome = read_profile(&profile_path)
+                        .and_then(|text| load_ir(format, &text))
+                        .and_then(|ir| runtime.reload_profile(&ir).map_err(|e| e.to_string()));
+                    match outcome {
+                        Ok(()) => json!({"ok": true}),
+                        Err(e) => json!({"ok": false, "error": e}),
+                    }
+                }
+                _ => json!({"ok": false, "error": "unsupported control op"}),
+            },
+            Err(_) => json!({"ok": false, "error": "invalid control JSON"}),
+        };
+        let mut payload = response.to_string();
+        payload.push('\n');
+        let _ = writer.write_all(payload.as_bytes()).await;
+        let _ = writer.shutdown().await;
+    })
+    .await;
+}
+
+async fn serve_control(
+    listener: TcpListener,
+    runtime: Arc<ProxyRuntime>,
+    profile_path: PathBuf,
+    format: Format,
+) -> io::Result<()> {
+    loop {
+        let (stream, peer) = listener.accept().await?;
+        if !peer.ip().is_loopback() {
+            continue;
+        }
+        tokio::spawn(handle_control_client(
+            stream,
+            Arc::clone(&runtime),
+            profile_path.clone(),
+            format,
+        ));
+    }
+}
+
 fn run() -> Result<Option<Value>, String> {
     match Cli::parse().command {
         Command::Why(args) => explain(&args, &read_profile(&args.profile)?).map(Some),
@@ -139,24 +219,54 @@ fn run() -> Result<Option<Value>, String> {
         }
         Command::Proxy(args) => {
             let ir = load_ir(args.format, &read_profile(&args.profile)?)?;
-            if ir.allow_lan {
-                return Err("allow-lan is not supported; proxy listener must be loopback".into());
-            }
             let listen = args
                 .listen
                 .unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, ir.mixed_port)));
-            let rules = Arc::new(RuleTable::compile(&ir.rules).map_err(|e| e.to_string())?);
-            let outbounds = Arc::new(OutboundTable::from_profile(&ir).map_err(|e| e.to_string())?);
+            if let Some(ctrl) = args.control {
+                if !ctrl.ip().is_loopback() {
+                    return Err("control listener requires a loopback address".into());
+                }
+            }
+            let runtime = ProxyRuntime::from_profile(&ir).map_err(|e| e.to_string())?;
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())?
                 .block_on(async {
                     let server =
-                        Socks5Server::bind_with_outbounds(listen, rules, outbounds, Limits::default())
+                        Socks5Server::bind_runtime(listen, Arc::clone(&runtime), Limits::default())
                             .await?;
-                    println!("{}", json!({"listening": server.local_addr()?.to_string()}));
+                    let proxy_bound = server.local_addr()?;
+                    let control_listener = match args.control {
+                        Some(ctrl) => {
+                            if ctrl == proxy_bound {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    "control listener conflicts with proxy listener",
+                                ));
+                            }
+                            let bound = TcpListener::bind(ctrl).await?;
+                            Some(bound)
+                        }
+                        None => None,
+                    };
+                    let ready = match &control_listener {
+                        Some(ctrl) => json!({
+                            "listening": proxy_bound.to_string(),
+                            "control": ctrl.local_addr()?.to_string(),
+                        }),
+                        None => json!({"listening": proxy_bound.to_string()}),
+                    };
+                    println!("{ready}");
                     io::stdout().flush()?;
+                    if let Some(ctrl) = control_listener {
+                        let ctrl_runtime = Arc::clone(&runtime);
+                        let profile_path = args.profile.clone();
+                        let format = args.format;
+                        tokio::spawn(async move {
+                            let _ = serve_control(ctrl, ctrl_runtime, profile_path, format).await;
+                        });
+                    }
                     server.serve(std::future::pending()).await
                 })
                 .map_err(|e| e.to_string())?;

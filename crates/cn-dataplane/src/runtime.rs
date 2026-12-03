@@ -1,0 +1,236 @@
+//! Atomic policy hot-reload (`ArcSwap`) and stateful group/telemetry coordinator.
+
+use crate::{
+    map_connect_error,
+    outbound::{
+        ConfigError, DialFailure, OutboundTable, RouteAction, SelectionError, TargetAddr,
+        TargetHost,
+    },
+    telemetry::{FailureKind, SessionGuard, Telemetry, TelemetrySnapshot},
+    Host, Reply, Request,
+};
+use arc_swap::ArcSwap;
+use cn_ir::model::IrProfile;
+use cn_rules::{
+    CompileError as RuleCompileError, Decision, Query, RuleTable,
+};
+use parking_lot::RwLock;
+use std::{
+    collections::BTreeMap,
+    io,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use thiserror::Error;
+use tokio::net::TcpStream;
+
+#[derive(Debug, Error)]
+pub enum RuntimeError {
+    #[error(transparent)]
+    Rules(#[from] RuleCompileError),
+    #[error(transparent)]
+    Outbound(#[from] ConfigError),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+pub struct CompiledPolicy {
+    pub rules: Arc<RuleTable>,
+    pub outbounds: Arc<OutboundTable>,
+}
+
+pub struct ProxyRuntime {
+    policy: ArcSwap<CompiledPolicy>,
+    selections: RwLock<BTreeMap<String, String>>,
+    telemetry: Arc<Telemetry>,
+    listener_addr: RwLock<Option<SocketAddr>>,
+}
+
+impl ProxyRuntime {
+    pub fn new(rules: Arc<RuleTable>, outbounds: Arc<OutboundTable>) -> Arc<Self> {
+        let telemetry = Arc::new(Telemetry::new());
+        telemetry.ensure_nodes(outbounds.proxy_node_names());
+        let selections = outbounds.default_selections();
+        Arc::new(Self {
+            policy: ArcSwap::from_pointee(CompiledPolicy { rules, outbounds }),
+            selections: RwLock::new(selections),
+            telemetry,
+            listener_addr: RwLock::new(None),
+        })
+    }
+
+    pub fn from_profile(profile: &IrProfile) -> Result<Arc<Self>, RuntimeError> {
+        if profile.allow_lan {
+            return Err(RuntimeError::Outbound(ConfigError::new(
+                "profile.allow-lan",
+                "allow-lan is not supported; proxy listener must be loopback",
+            )));
+        }
+        let rules = Arc::new(RuleTable::compile(&profile.rules)?);
+        let outbounds = Arc::new(OutboundTable::from_profile(profile)?);
+        Ok(Self::new(rules, outbounds))
+    }
+
+    pub(crate) fn bind_listener(&self, listener: SocketAddr) -> io::Result<()> {
+        self.policy.load().outbounds.ensure_not_listener(listener)?;
+        *self.listener_addr.write() = Some(listener);
+        Ok(())
+    }
+
+    /// Atomically compiles and swaps in a new `IrProfile` without interrupting
+    /// active TCP sessions. If validation fails, the previous snapshot and
+    /// group selections remain untouched.
+    pub fn reload_profile(&self, profile: &IrProfile) -> Result<(), RuntimeError> {
+        if profile.allow_lan {
+            return Err(RuntimeError::Outbound(ConfigError::new(
+                "profile.allow-lan",
+                "allow-lan is not supported; proxy listener must be loopback",
+            )));
+        }
+        let rules = Arc::new(RuleTable::compile(&profile.rules)?);
+        let outbounds = Arc::new(OutboundTable::from_profile(profile)?);
+        if let Some(bound) = *self.listener_addr.read() {
+            outbounds.ensure_not_listener(bound)?;
+        }
+
+        self.telemetry.ensure_nodes(outbounds.proxy_node_names());
+        {
+            let mut selections = self.selections.write();
+            let mut next = outbounds.default_selections();
+            // Preserve runtime manual selections that remain valid members unless overridden.
+            for (group, previous_member) in selections.iter() {
+                if outbounds.validate_selection(group, previous_member).is_ok() {
+                    if let Some(ir_group) = profile.find_group(group) {
+                        if ir_group.selected.is_none() {
+                            next.insert(group.clone(), previous_member.clone());
+                        }
+                    }
+                }
+            }
+            *selections = next;
+        }
+        self.policy.store(Arc::new(CompiledPolicy { rules, outbounds }));
+        Ok(())
+    }
+
+    pub fn select_group(&self, group: &str, member: &str) -> Result<(), SelectionError> {
+        let policy = self.policy.load();
+        policy.outbounds.validate_selection(group, member)?;
+        self.selections
+            .write()
+            .insert(group.to_owned(), member.to_owned());
+        Ok(())
+    }
+
+    pub fn record_probe_rtt(&self, node: &str, rtt: Duration) {
+        self.telemetry.record_probe_rtt(node, rtt);
+    }
+
+    pub fn snapshot(&self) -> TelemetrySnapshot {
+        let selections = self.selections.read().clone();
+        self.telemetry.snapshot(selections)
+    }
+
+    pub(crate) fn telemetry(&self) -> &Arc<Telemetry> {
+        &self.telemetry
+    }
+
+    pub(crate) async fn connect_request(
+        &self,
+        request: Request,
+        src_port: u16,
+        guard: &mut SessionGuard,
+    ) -> Result<TcpStream, Reply> {
+        let policy = self.policy.load_full();
+        let (domain, destination) = match &request.host {
+            Host::Ip(ip) => (None, Some(*ip)),
+            Host::Domain(name) => {
+                let ip = name
+                    .strip_suffix('.')
+                    .unwrap_or(name)
+                    .eq_ignore_ascii_case("localhost")
+                    .then_some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+                (Some(name.as_str()), ip)
+            }
+        };
+        let decision = policy.rules.evaluate(&Query {
+            domain,
+            destination,
+            dst_port: Some(request.port),
+            src_port: Some(src_port),
+            network: Some("tcp"),
+            ..Query::default()
+        });
+        let Decision::Matched { target, .. } = decision else {
+            self.telemetry.record_rejected();
+            return Err(Reply::NotAllowed);
+        };
+
+        let candidates = {
+            let selections = self.selections.read();
+            policy
+                .outbounds
+                .resolve_candidates(target, &selections, &self.telemetry)
+        };
+        if candidates.is_empty() {
+            self.telemetry.record_rejected();
+            return Err(Reply::NotAllowed);
+        }
+
+        let target_addr = match &request.host {
+            Host::Ip(ip) => TargetAddr {
+                host: TargetHost::Ip(*ip),
+                port: request.port,
+            },
+            Host::Domain(name) => TargetAddr {
+                host: TargetHost::Domain(name.as_str()),
+                port: request.port,
+            },
+        };
+
+        let mut last_failure = Reply::NotAllowed;
+        for (node_name, action) in candidates {
+            match action {
+                RouteAction::Reject => {
+                    self.telemetry.record_rejected();
+                    return Err(Reply::NotAllowed);
+                }
+                RouteAction::Direct => {
+                    let Some(ip) = destination else {
+                        self.telemetry.record_rejected();
+                        return Err(Reply::HostUnreachable);
+                    };
+                    if !ip.is_loopback() {
+                        self.telemetry.record_rejected();
+                        return Err(Reply::NotAllowed);
+                    }
+                    match TcpStream::connect(SocketAddr::new(ip, request.port)).await {
+                        Ok(stream) => return Ok(stream),
+                        Err(err) => {
+                            last_failure = map_connect_error(err);
+                        }
+                    }
+                }
+                RouteAction::Socks5(upstream) => {
+                    let started = Instant::now();
+                    match upstream.connect(target_addr).await {
+                        Ok(stream) => {
+                            let node_metrics = self
+                                .telemetry
+                                .record_node_success(node_name, started.elapsed());
+                            guard.attach_node(node_metrics);
+                            return Ok(stream);
+                        }
+                        Err(DialFailure { reply, kind }) => {
+                            self.telemetry.record_node_failure(node_name, kind);
+                            last_failure = reply;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = FailureKind::TimedOut;
+        Err(last_failure)
+    }
+}

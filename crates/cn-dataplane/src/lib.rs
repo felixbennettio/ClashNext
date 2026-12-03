@@ -1,17 +1,21 @@
-//! A bounded SOCKS5 TCP CONNECT relay with explicit static outbounds.
+//! A bounded SOCKS5 TCP CONNECT relay with policy groups, telemetry, and atomic hot-reload.
 //!
 //! Inbound listeners bind loopback addresses only. `DIRECT` routes remain
 //! restricted to loopback destinations (`127.0.0.1`, `::1`, and `localhost`
-//! without DNS). Rules targeting a validated static `SOCKS5` upstream forward
-//! the requested literal IP or domain verbatim over TCP `CONNECT` and never
-//! fall back to `DIRECT` on authentication, policy, or upstream errors.
+//! without DNS). Rules targeting a validated `SOCKS5` node or `Select` /
+//! `Fallback` / `UrlTest` group forward the requested literal IP or domain
+//! verbatim over TCP `CONNECT` and never fall back to `DIRECT` unless `DIRECT`
+//! is explicitly configured as a group member.
 
 pub mod outbound;
 pub mod packet;
+pub mod runtime;
+pub mod telemetry;
 pub mod udp;
 
-use cn_rules::{Decision, Query, RuleTable};
-use outbound::{OutboundTable, RouteAction, TargetAddr, TargetHost};
+use cn_rules::RuleTable;
+use outbound::OutboundTable;
+use runtime::ProxyRuntime;
 use std::{
     future::Future,
     io,
@@ -20,6 +24,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use telemetry::SessionGuard;
 use tokio::{
     io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -46,8 +51,7 @@ impl Default for Limits {
 
 pub struct Socks5Server {
     listener: TcpListener,
-    rules: Arc<RuleTable>,
-    outbounds: Arc<OutboundTable>,
+    runtime: Arc<ProxyRuntime>,
     limits: Limits,
 }
 
@@ -65,6 +69,16 @@ impl Socks5Server {
         outbounds: Arc<OutboundTable>,
         limits: Limits,
     ) -> io::Result<Self> {
+        let runtime = ProxyRuntime::new(rules, outbounds);
+        Self::bind_runtime(addr, runtime, limits).await
+    }
+
+    /// Bind a native loopback address backed by an atomically reloadable [`ProxyRuntime`].
+    pub async fn bind_runtime(
+        addr: SocketAddr,
+        runtime: Arc<ProxyRuntime>,
+        limits: Limits,
+    ) -> io::Result<Self> {
         if !addr.ip().is_loopback() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -78,14 +92,14 @@ impl Socks5Server {
             ));
         }
         if addr.port() != 0 {
-            outbounds.ensure_not_listener(addr)?;
+            runtime.bind_listener(addr)?;
         }
         let listener = TcpListener::bind(addr).await?;
-        outbounds.ensure_not_listener(listener.local_addr()?)?;
+        let local_addr = listener.local_addr()?;
+        runtime.bind_listener(local_addr)?;
         Ok(Self {
             listener,
-            rules,
-            outbounds,
+            runtime,
             limits,
         })
     }
@@ -94,13 +108,16 @@ impl Socks5Server {
         self.listener.local_addr()
     }
 
+    pub fn runtime(&self) -> &Arc<ProxyRuntime> {
+        &self.runtime
+    }
+
     /// Accept clients until `shutdown` resolves or the listener fails.
     /// Closes the listener and cancels all accepted sessions before returning.
     pub async fn serve(self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
         let Self {
             listener,
-            rules,
-            outbounds,
+            runtime,
             limits,
         } = self;
         let mut sessions = JoinSet::new();
@@ -116,8 +133,7 @@ impl Socks5Server {
                             sessions.spawn(serve_client(
                                 client,
                                 peer.port(),
-                                Arc::clone(&rules),
-                                Arc::clone(&outbounds),
+                                Arc::clone(&runtime),
                                 limits,
                             ));
                         }
@@ -161,35 +177,36 @@ pub(crate) fn map_connect_error(error: io::Error) -> Reply {
     }
 }
 
-enum Host {
+pub(crate) enum Host {
     Ip(IpAddr),
     Domain(String),
 }
 
-struct Request {
-    host: Host,
-    port: u16,
+pub(crate) struct Request {
+    pub(crate) host: Host,
+    pub(crate) port: u16,
 }
 
 async fn serve_client(
     mut client: TcpStream,
     src_port: u16,
-    rules: Arc<RuleTable>,
-    outbounds: Arc<OutboundTable>,
+    runtime: Arc<ProxyRuntime>,
     limits: Limits,
 ) {
-    let opening = handshake(&mut client, src_port, &rules, &outbounds);
+    let mut guard = runtime.telemetry().enter_session();
+    let opening = handshake(&mut client, src_port, &runtime, &mut guard);
     if let Ok(Ok(Some(mut upstream))) = timeout(limits.handshake_timeout, opening).await {
+        let mut counted_client = runtime.telemetry().wrap_client_stream(client);
         // EOF shuts down the opposite write half while the reverse copy continues.
-        let _ = copy_bidirectional(&mut client, &mut upstream).await;
+        let _ = copy_bidirectional(&mut counted_client, &mut upstream).await;
     }
 }
 
 async fn handshake(
     client: &mut TcpStream,
     src_port: u16,
-    rules: &RuleTable,
-    outbounds: &OutboundTable,
+    runtime: &ProxyRuntime,
+    guard: &mut SessionGuard,
 ) -> io::Result<Option<TcpStream>> {
     let mut greeting = [0; 2];
     client.read_exact(&mut greeting).await?;
@@ -206,7 +223,7 @@ async fn handshake(
     client.write_all(&[VERSION, NO_AUTH]).await?;
 
     let upstream = match read_request(client).await? {
-        Ok(request) => connect(request, src_port, rules, outbounds).await,
+        Ok(request) => runtime.connect_request(request, src_port, guard).await,
         Err(reply) => Err(reply),
     };
     match upstream {
@@ -266,61 +283,6 @@ async fn read_request(client: &mut TcpStream) -> io::Result<Result<Request, Repl
     Ok(Ok(Request { host, port }))
 }
 
-async fn connect(
-    request: Request,
-    src_port: u16,
-    rules: &RuleTable,
-    outbounds: &OutboundTable,
-) -> Result<TcpStream, Reply> {
-    let (domain, destination) = match &request.host {
-        Host::Ip(ip) => (None, Some(*ip)),
-        Host::Domain(name) => {
-            let ip = name
-                .strip_suffix('.')
-                .unwrap_or(name)
-                .eq_ignore_ascii_case("localhost")
-                .then_some(IpAddr::V4(Ipv4Addr::LOCALHOST));
-            (Some(name.as_str()), ip)
-        }
-    };
-    let decision = rules.evaluate(&Query {
-        domain,
-        destination,
-        dst_port: Some(request.port),
-        src_port: Some(src_port),
-        network: Some("tcp"),
-        ..Query::default()
-    });
-    let Decision::Matched { target, .. } = decision else {
-        return Err(Reply::NotAllowed);
-    };
-    match outbounds.action(target) {
-        Some(RouteAction::Direct) => {
-            let ip = destination.ok_or(Reply::HostUnreachable)?;
-            if !ip.is_loopback() {
-                return Err(Reply::NotAllowed);
-            }
-            TcpStream::connect(SocketAddr::new(ip, request.port))
-                .await
-                .map_err(map_connect_error)
-        }
-        Some(RouteAction::Socks5(upstream)) => {
-            let target = match &request.host {
-                Host::Ip(ip) => TargetAddr {
-                    host: TargetHost::Ip(*ip),
-                    port: request.port,
-                },
-                Host::Domain(name) => TargetAddr {
-                    host: TargetHost::Domain(name.as_str()),
-                    port: request.port,
-                },
-            };
-            upstream.connect(target).await
-        }
-        Some(RouteAction::Reject) | None => Err(Reply::NotAllowed),
-    }
-}
-
 async fn send_reply(
     client: &mut TcpStream,
     reply: Reply,
@@ -350,6 +312,7 @@ async fn send_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::telemetry::FailureKind;
     use cn_ir::{
         clash::import_clash_yaml,
         model::{RuleSpec, RuleType},
@@ -387,14 +350,17 @@ mod tests {
 
     async fn start_profile_proxy(
         yaml: &str,
-    ) -> (SocketAddr, oneshot::Sender<()>, JoinHandle<io::Result<()>>) {
+    ) -> (
+        SocketAddr,
+        Arc<ProxyRuntime>,
+        oneshot::Sender<()>,
+        JoinHandle<io::Result<()>>,
+    ) {
         let profile = import_clash_yaml(yaml).unwrap();
-        let rules = Arc::new(RuleTable::compile(&profile.rules).unwrap());
-        let outbounds = Arc::new(OutboundTable::from_profile(&profile).unwrap());
-        let server = Socks5Server::bind_with_outbounds(
+        let runtime = ProxyRuntime::from_profile(&profile).unwrap();
+        let server = Socks5Server::bind_runtime(
             SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-            rules,
-            outbounds,
+            Arc::clone(&runtime),
             Limits::default(),
         )
         .await
@@ -404,7 +370,7 @@ mod tests {
         let task = tokio::spawn(server.serve(async move {
             let _ = shutdown.await;
         }));
-        (addr, stop, task)
+        (addr, runtime, stop, task)
     }
 
     async fn negotiate(proxy: SocketAddr) -> TcpStream {
@@ -424,6 +390,58 @@ mod tests {
         let mut reply = [0; 10];
         client.read_exact(&mut reply).await.unwrap();
         reply
+    }
+
+    async fn spawn_minimal_socks5_upstream(
+        listener: TcpListener,
+        tag: &'static [u8],
+    ) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = listener.accept().await {
+                let tag = tag;
+                tokio::spawn(async move {
+                    let mut greet = [0u8; 2];
+                    if inbound.read_exact(&mut greet).await.is_err() {
+                        return;
+                    }
+                    let mut methods = vec![0u8; usize::from(greet[1])];
+                    let _ = inbound.read_exact(&mut methods).await;
+                    let _ = inbound.write_all(&[5, 0]).await;
+
+                    let mut hdr = [0u8; 4];
+                    if inbound.read_exact(&mut hdr).await.is_err() {
+                        return;
+                    }
+                    let tail = match hdr[3] {
+                        1 => 6,
+                        4 => 18,
+                        3 => usize::from(inbound.read_u8().await.unwrap_or(0)) + 2,
+                        _ => return,
+                    };
+                    let mut rest = vec![0u8; tail];
+                    let _ = inbound.read_exact(&mut rest).await;
+                    let _ = inbound.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 1]).await;
+
+                    let mut buf = [0u8; 64];
+                    loop {
+                        let Ok(n) = inbound.read(&mut buf).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            let _ = inbound.shutdown().await;
+                            break;
+                        }
+                        let mut out = Vec::with_capacity(tag.len() + 1 + n);
+                        out.extend_from_slice(tag);
+                        out.push(b':');
+                        out.extend_from_slice(&buf[..n]);
+                        if inbound.write_all(&out).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        })
     }
 
     #[tokio::test]
@@ -560,7 +578,6 @@ mod tests {
 
                 let mut target = TcpStream::connect(backend_addr).await.unwrap();
                 let egress_local = target.local_addr().unwrap();
-                // Reply with an IPv6 bound address (22 bytes) to verify variable-length reply parsing.
                 let mut reply = vec![5, 0, 0, 4];
                 reply.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
                 reply.extend_from_slice(&egress_local.port().to_be_bytes());
@@ -584,7 +601,7 @@ mod tests {
                 "proxies:\n  - name: edge\n    type: socks5\n    server: 127.0.0.1\n    port: {}\n    username: operator\n    password: ' hunter2 '\nrules:\n  - DOMAIN,service.internal.test,edge\n  - MATCH,REJECT\n",
                 upstream_addr.port()
             );
-            let (proxy, stop, proxy_task) = start_profile_proxy(&yaml).await;
+            let (proxy, runtime, stop, proxy_task) = start_profile_proxy(&yaml).await;
 
             let mut client = negotiate(proxy).await;
             let mut addr_wire = vec![3, b"service.internal.test".len() as u8];
@@ -600,6 +617,11 @@ mod tests {
             let observed_peer = backend_task.await.unwrap();
             assert_eq!(observed_peer, egress_local);
             assert_eq!(body, format!("from={egress_local}"));
+
+            let snap = runtime.snapshot();
+            assert_eq!(snap.bytes_uploaded, b"hello-via-socks".len() as u64);
+            assert_eq!(snap.bytes_downloaded, body.len() as u64);
+            assert_eq!(snap.nodes["edge"].success_count, 1);
 
             stop.send(()).unwrap();
             proxy_task.await.unwrap().unwrap();
@@ -638,18 +660,26 @@ mod tests {
             let yaml = format!(
                 "proxies:\n  - name: bad-auth\n    type: socks5\n    server: 127.0.0.1\n    port: {auth_port}\n    username: user\n    password: wrong\n  - name: dead-up\n    type: socks5\n    server: 127.0.0.1\n    port: {closed_port}\nrules:\n  - DOMAIN,auth.internal.test,bad-auth\n  - MATCH,dead-up\n"
             );
-            let (proxy, stop, task) = start_profile_proxy(&yaml).await;
+            let (proxy, runtime, stop, task) = start_profile_proxy(&yaml).await;
 
-            // 1. Auth rejection targeting a reachable loopback port must not connect directly.
             let mut c1 = negotiate(proxy).await;
             let r1 = request(&mut c1, b"\x03\x12auth.internal.test", trap_port).await;
             assert_eq!(r1[1], Reply::NotAllowed as u8);
             reject_task.await.unwrap();
 
-            // 2. Offline upstream targeting the exact trap IP:port must never connect directly.
             let mut c2 = negotiate(proxy).await;
             let r2 = request(&mut c2, &[1, 127, 0, 0, 1], trap_port).await;
             assert_eq!(r2[1], Reply::ConnectionRefused as u8);
+
+            let snap = runtime.snapshot();
+            assert_eq!(
+                snap.nodes["bad-auth"].last_error,
+                Some(FailureKind::AuthenticationFailed)
+            );
+            assert_eq!(
+                snap.nodes["dead-up"].last_error,
+                Some(FailureKind::ConnectionRefused)
+            );
 
             assert!(
                 timeout(Duration::from_millis(50), direct_trap.accept())
@@ -658,6 +688,116 @@ mod tests {
             );
             stop.send(()).unwrap();
             task.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn select_fallback_urltest_and_atomic_hot_reload_preserve_active_sessions() {
+        timeout(TEST_TIMEOUT, async {
+            let up_a = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let port_a = up_a.local_addr().unwrap().port();
+            let task_a = spawn_minimal_socks5_upstream(up_a, b"A").await;
+
+            let up_b = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let port_b = up_b.local_addr().unwrap().port();
+            let task_b = spawn_minimal_socks5_upstream(up_b, b"B").await;
+
+            let dead_probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let dead_port = dead_probe.local_addr().unwrap().port();
+            drop(dead_probe);
+
+            let yaml = format!(
+                "proxies:\n  - {{name: node-a, type: socks5, server: 127.0.0.1, port: {port_a}}}\n  - {{name: node-b, type: socks5, server: 127.0.0.1, port: {port_b}}}\n  - {{name: node-dead, type: socks5, server: 127.0.0.1, port: {dead_port}}}\nproxy-groups:\n  - {{name: Manual, type: select, proxies: [node-a, node-b]}}\n  - {{name: Failover, type: fallback, proxies: [node-dead, node-b]}}\n  - {{name: Fastest, type: url-test, proxies: [node-a, node-b], tolerance: 20}}\nrules:\n  - DOMAIN,manual.test,Manual\n  - DOMAIN,failover.test,Failover\n  - DOMAIN,fast.test,Fastest\n  - MATCH,REJECT\n"
+            );
+            let (proxy, runtime, stop, proxy_task) = start_profile_proxy(&yaml).await;
+
+            // 1. Open and hold a long-lived session on `Manual` (defaults to `node-a`).
+            let mut held = negotiate(proxy).await;
+            assert_eq!(request(&mut held, b"\x03\x0bmanual.test", 443).await[1], 0);
+            held.write_all(b"one").await.unwrap();
+            let mut reply_buf = [0u8; 5];
+            held.read_exact(&mut reply_buf).await.unwrap();
+            assert_eq!(&reply_buf, b"A:one");
+            assert_eq!(runtime.snapshot().active_connections, 1);
+
+            // 2. Switch `Manual` to `node-b` at runtime; new session uses `node-b` while `held` stays on `node-a`.
+            runtime.select_group("Manual", "node-b").unwrap();
+            assert!(runtime.select_group("Manual", "nonexistent").is_err());
+            let mut switched = negotiate(proxy).await;
+            assert_eq!(
+                request(&mut switched, b"\x03\x0bmanual.test", 443).await[1],
+                0
+            );
+            switched.write_all(b"two").await.unwrap();
+            switched.read_exact(&mut reply_buf).await.unwrap();
+            assert_eq!(&reply_buf, b"B:two");
+            drop(switched);
+
+            // 3. `Failover` automatically skips `node-dead` (recording ConnectionRefused) and lands on `node-b`.
+            let mut fb = negotiate(proxy).await;
+            assert_eq!(request(&mut fb, b"\x03\x0dfailover.test", 443).await[1], 0);
+            fb.write_all(b"tri").await.unwrap();
+            fb.read_exact(&mut reply_buf).await.unwrap();
+            assert_eq!(&reply_buf, b"B:tri");
+            drop(fb);
+            assert_eq!(
+                runtime.snapshot().nodes["node-dead"].last_error,
+                Some(FailureKind::ConnectionRefused)
+            );
+
+            // 4. `Fastest` (`url-test`) picks lowest RTT beyond tolerance.
+            runtime.record_probe_rtt("node-a", Duration::from_millis(120));
+            runtime.record_probe_rtt("node-b", Duration::from_millis(25));
+            let mut fast = negotiate(proxy).await;
+            assert_eq!(request(&mut fast, b"\x03\x09fast.test", 443).await[1], 0);
+            fast.write_all(b"ivr").await.unwrap();
+            fast.read_exact(&mut reply_buf).await.unwrap();
+            assert_eq!(&reply_buf, b"B:ivr");
+            drop(fast);
+
+            // 5. Invalid reload is rejected and preserves previous snapshot; valid reload applies without dropping `held`.
+            let invalid_profile = import_clash_yaml(
+                "proxies:\n  - {name: unsupported, type: http, server: 127.0.0.1, port: 8080}\nrules: ['MATCH,unsupported']",
+            )
+            .unwrap();
+            assert!(runtime.reload_profile(&invalid_profile).is_err());
+
+            let reloaded_yaml = format!(
+                "proxies:\n  - {{name: node-b, type: socks5, server: 127.0.0.1, port: {port_b}}}\nrules:\n  - DOMAIN,manual.test,REJECT\n  - DOMAIN,new-route.test,node-b\n  - MATCH,REJECT\n"
+            );
+            runtime
+                .reload_profile(&import_clash_yaml(&reloaded_yaml).unwrap())
+                .unwrap();
+
+            // New connection to `manual.test` is now rejected under reloaded rules...
+            let mut denied_after = negotiate(proxy).await;
+            assert_eq!(
+                request(&mut denied_after, b"\x03\x0bmanual.test", 443).await[1],
+                Reply::NotAllowed as u8
+            );
+            // ...and `new-route.test` works immediately...
+            let mut fresh = negotiate(proxy).await;
+            assert_eq!(
+                request(&mut fresh, b"\x03\x0enew-route.test", 443).await[1],
+                0
+            );
+            fresh.write_all(b"new").await.unwrap();
+            fresh.read_exact(&mut reply_buf).await.unwrap();
+            assert_eq!(&reply_buf, b"B:new");
+            drop(fresh);
+
+            // ...while the pre-existing `held` connection on `node-a` continues uninterrupted!
+            held.write_all(b"end").await.unwrap();
+            held.read_exact(&mut reply_buf).await.unwrap();
+            assert_eq!(&reply_buf, b"A:end");
+            drop(held);
+
+            stop.send(()).unwrap();
+            proxy_task.await.unwrap().unwrap();
+            task_a.abort();
+            task_b.abort();
         })
         .await
         .unwrap();
@@ -691,8 +831,12 @@ mod tests {
                 "not supported",
             ),
             (
-                "proxies:\n  - {name: edge, type: socks5, server: 127.0.0.1, port: 1080}\nproxy-groups:\n  - {name: Auto, type: select, proxies: [edge]}\nrules: ['MATCH,Auto']",
-                "proxy groups are not supported",
+                "proxies:\n  - {name: edge, type: socks5, server: 127.0.0.1, port: 1080}\nproxy-groups:\n  - {name: LB, type: load-balance, proxies: [edge]}\nrules: ['MATCH,LB']",
+                "proxy group type is not supported",
+            ),
+            (
+                "proxies:\n  - {name: good, type: socks5, server: 127.0.0.1, port: 1080}\n  - {name: bad, type: http, server: 127.0.0.1, port: 8080}\nproxy-groups:\n  - {name: Auto, type: fallback, proxies: [good, bad]}\nrules: ['MATCH,Auto']",
+                "not supported",
             ),
         ] {
             let profile = import_clash_yaml(yaml).unwrap();

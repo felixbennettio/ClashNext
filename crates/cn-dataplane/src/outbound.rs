@@ -1,13 +1,19 @@
-//! Validated static outbound table and SOCKS5 TCP CONNECT client.
+//! Validated outbound table, policy groups (`Select` / `Fallback` / `UrlTest`),
+//! and SOCKS5 TCP CONNECT client.
 //!
 //! `DIRECT` stays restricted to loopback destinations in `lib.rs`; configured
 //! `SOCKS5` upstreams must use explicit numeric endpoints and never fall back
-//! to `DIRECT` on authentication, protocol, or transport failure.
+//! to `DIRECT` unless `DIRECT` is explicitly configured in a group's member list.
 
-use crate::Reply;
-use cn_ir::model::{IrProfile, OutboundNode, OutboundSettings, RoutingMode};
+use crate::{
+    telemetry::{FailureKind, Telemetry},
+    Reply,
+};
+use cn_ir::model::{
+    GroupKind, IrProfile, OutboundGroup, OutboundNode, OutboundSettings, RoutingMode,
+};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet},
     io,
     net::{IpAddr, SocketAddr},
 };
@@ -25,6 +31,7 @@ const AUTH_VERSION: u8 = 1;
 const IPV4: u8 = 1;
 const DOMAIN: u8 = 3;
 const IPV6: u8 = 4;
+const MAX_GROUP_DEPTH: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("{path}: {reason}")]
@@ -34,12 +41,22 @@ pub struct ConfigError {
 }
 
 impl ConfigError {
-    fn new(path: impl Into<String>, reason: &'static str) -> Self {
+    pub(crate) fn new(path: impl Into<String>, reason: &'static str) -> Self {
         Self {
             path: path.into(),
             reason,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SelectionError {
+    #[error("unknown proxy group `{0}`")]
+    UnknownGroup(String),
+    #[error("group `{0}` does not support manual selection")]
+    NotSelectable(String),
+    #[error("member `{member}` is not in group `{group}`")]
+    InvalidMember { group: String, member: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +81,21 @@ pub struct Socks5Credentials {
 pub struct Socks5Upstream {
     endpoint: SocketAddr,
     auth: Option<Socks5Credentials>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DialFailure {
+    pub reply: Reply,
+    pub kind: FailureKind,
+}
+
+impl DialFailure {
+    fn general() -> Self {
+        Self {
+            reply: Reply::GeneralFailure,
+            kind: FailureKind::GeneralFailure,
+        }
+    }
 }
 
 impl Socks5Upstream {
@@ -147,9 +179,9 @@ impl Socks5Upstream {
         })
     }
 
-    pub(crate) async fn connect(&self, target: TargetAddr<'_>) -> Result<TcpStream, Reply> {
+    pub(crate) async fn connect(&self, target: TargetAddr<'_>) -> Result<TcpStream, DialFailure> {
         if target.port == 0 {
-            return Err(Reply::GeneralFailure);
+            return Err(DialFailure::general());
         }
         let mut request = Vec::with_capacity(262);
         request.extend_from_slice(&[VERSION, CONNECT, 0]);
@@ -163,9 +195,15 @@ impl Socks5Upstream {
                 request.extend_from_slice(&ip.octets());
             }
             TargetHost::Domain(name) => {
-                let len = u8::try_from(name.len()).map_err(|_| Reply::AddressTypeNotSupported)?;
+                let len = u8::try_from(name.len()).map_err(|_| DialFailure {
+                    reply: Reply::AddressTypeNotSupported,
+                    kind: FailureKind::ProtocolError,
+                })?;
                 if len == 0 || !name.bytes().all(|b| b.is_ascii_graphic()) {
-                    return Err(Reply::AddressTypeNotSupported);
+                    return Err(DialFailure {
+                        reply: Reply::AddressTypeNotSupported,
+                        kind: FailureKind::ProtocolError,
+                    });
                 }
                 request.push(DOMAIN);
                 request.push(len);
@@ -174,9 +212,13 @@ impl Socks5Upstream {
         }
         request.extend_from_slice(&target.port.to_be_bytes());
 
-        let mut stream = TcpStream::connect(self.endpoint)
-            .await
-            .map_err(crate::map_connect_error)?;
+        let mut stream = TcpStream::connect(self.endpoint).await.map_err(|err| {
+            let reply = crate::map_connect_error(err);
+            DialFailure {
+                reply,
+                kind: FailureKind::from_reply(reply, false),
+            }
+        })?;
 
         let greeting: &[u8] = if self.auth.is_some() {
             &[VERSION, 2, NO_AUTH, USER_PASS_AUTH]
@@ -186,15 +228,18 @@ impl Socks5Upstream {
         stream
             .write_all(greeting)
             .await
-            .map_err(|_| Reply::GeneralFailure)?;
+            .map_err(|_| DialFailure::general())?;
 
         let mut choice = [0u8; 2];
         stream
             .read_exact(&mut choice)
             .await
-            .map_err(|_| Reply::GeneralFailure)?;
+            .map_err(|_| DialFailure::general())?;
         if choice[0] != VERSION {
-            return Err(Reply::GeneralFailure);
+            return Err(DialFailure {
+                reply: Reply::GeneralFailure,
+                kind: FailureKind::ProtocolError,
+            });
         }
         match (choice[1], &self.auth) {
             (NO_AUTH, _) => {}
@@ -209,37 +254,48 @@ impl Socks5Upstream {
                 stream
                     .write_all(&auth_frame)
                     .await
-                    .map_err(|_| Reply::GeneralFailure)?;
+                    .map_err(|_| DialFailure::general())?;
                 let mut status = [0u8; 2];
                 stream
                     .read_exact(&mut status)
                     .await
-                    .map_err(|_| Reply::GeneralFailure)?;
+                    .map_err(|_| DialFailure::general())?;
                 if status[0] != AUTH_VERSION || status[1] != 0 {
-                    return Err(Reply::NotAllowed);
+                    return Err(DialFailure {
+                        reply: Reply::NotAllowed,
+                        kind: FailureKind::AuthenticationFailed,
+                    });
                 }
             }
-            _ => return Err(Reply::NotAllowed),
+            _ => {
+                return Err(DialFailure {
+                    reply: Reply::NotAllowed,
+                    kind: FailureKind::AuthenticationFailed,
+                })
+            }
         }
 
         stream
             .write_all(&request)
             .await
-            .map_err(|_| Reply::GeneralFailure)?;
+            .map_err(|_| DialFailure::general())?;
         read_connect_reply(&mut stream).await?;
         Ok(stream)
     }
 }
 
-async fn read_connect_reply(stream: &mut TcpStream) -> Result<(), Reply> {
+async fn read_connect_reply(stream: &mut TcpStream) -> Result<(), DialFailure> {
     let mut header = [0u8; 4];
     stream
         .read_exact(&mut header)
         .await
-        .map_err(|_| Reply::GeneralFailure)?;
+        .map_err(|_| DialFailure::general())?;
     let [version, reply_code, reserved, atyp] = header;
     if version != VERSION || reserved != 0 {
-        return Err(Reply::GeneralFailure);
+        return Err(DialFailure {
+            reply: Reply::GeneralFailure,
+            kind: FailureKind::ProtocolError,
+        });
     }
     let tail_len = match atyp {
         IPV4 => 4 + 2,
@@ -249,27 +305,36 @@ async fn read_connect_reply(stream: &mut TcpStream) -> Result<(), Reply> {
                 stream
                     .read_u8()
                     .await
-                    .map_err(|_| Reply::GeneralFailure)?,
+                    .map_err(|_| DialFailure::general())?,
             );
             name_len + 2
         }
-        _ => return Err(Reply::GeneralFailure),
+        _ => {
+            return Err(DialFailure {
+                reply: Reply::GeneralFailure,
+                kind: FailureKind::ProtocolError,
+            })
+        }
     };
     let mut discard = [0u8; 257];
     stream
         .read_exact(&mut discard[..tail_len])
         .await
-        .map_err(|_| Reply::GeneralFailure)?;
+        .map_err(|_| DialFailure::general())?;
 
-    match reply_code {
-        0 => Ok(()),
-        2 => Err(Reply::NotAllowed),
-        3 | 4 => Err(Reply::HostUnreachable),
-        5 => Err(Reply::ConnectionRefused),
-        7 => Err(Reply::CommandNotSupported),
-        8 => Err(Reply::AddressTypeNotSupported),
-        _ => Err(Reply::GeneralFailure),
-    }
+    let reply = match reply_code {
+        0 => return Ok(()),
+        2 => Reply::NotAllowed,
+        3 | 4 => Reply::HostUnreachable,
+        5 => Reply::ConnectionRefused,
+        7 => Reply::CommandNotSupported,
+        8 => Reply::AddressTypeNotSupported,
+        _ => Reply::GeneralFailure,
+    };
+    Err(DialFailure {
+        reply,
+        kind: FailureKind::from_reply(reply, false),
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -279,23 +344,80 @@ pub(crate) enum RouteAction {
     Socks5(Socks5Upstream),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GroupStrategy {
+    Select { default: String },
+    Fallback,
+    UrlTest { tolerance_ms: u16 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CompiledGroup {
+    pub strategy: GroupStrategy,
+    pub members: Vec<String>,
+}
+
+impl CompiledGroup {
+    fn from_ir(group: &OutboundGroup) -> Result<Self, ConfigError> {
+        let prefix = format!("proxy-groups[{}]", group.name);
+        if group.proxies.is_empty() {
+            return Err(ConfigError::new(
+                format!("{prefix}.proxies"),
+                "proxy group requires at least one member",
+            ));
+        }
+        let strategy = match group.kind {
+            GroupKind::Select => {
+                let default = match &group.selected {
+                    Some(chosen) if group.proxies.contains(chosen) => chosen.clone(),
+                    Some(_) => {
+                        return Err(ConfigError::new(
+                            format!("{prefix}.selected"),
+                            "selected member is not in proxy group",
+                        ))
+                    }
+                    None => group.proxies[0].clone(),
+                };
+                GroupStrategy::Select { default }
+            }
+            GroupKind::Fallback => GroupStrategy::Fallback,
+            GroupKind::UrlTest => GroupStrategy::UrlTest {
+                tolerance_ms: group.tolerance_ms,
+            },
+            GroupKind::LoadBalance | GroupKind::SmartEwma => {
+                return Err(ConfigError::new(
+                    format!("{prefix}.type"),
+                    "proxy group type is not supported yet",
+                ))
+            }
+        };
+        Ok(Self {
+            strategy,
+            members: group.proxies.clone(),
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct OutboundTable {
-    actions: HashMap<String, RouteAction>,
+    nodes: HashMap<String, RouteAction>,
+    groups: HashMap<String, CompiledGroup>,
 }
 
 impl OutboundTable {
     /// Only permits `DIRECT` (loopback-bounded) and `REJECT`.
     pub fn direct_only() -> Self {
-        let mut actions = HashMap::with_capacity(2);
-        actions.insert("DIRECT".to_string(), RouteAction::Direct);
-        actions.insert("REJECT".to_string(), RouteAction::Reject);
-        Self { actions }
+        let mut nodes = HashMap::with_capacity(2);
+        nodes.insert("DIRECT".to_string(), RouteAction::Direct);
+        nodes.insert("REJECT".to_string(), RouteAction::Reject);
+        Self {
+            nodes,
+            groups: HashMap::new(),
+        }
     }
 
-    /// Compiles every route target referenced by `profile.rules` into a
-    /// validated static action. Groups and unimplemented protocols fail before
-    /// binding rather than degrading at runtime.
+    /// Compiles every route target and reachable group member referenced by
+    /// `profile.rules` into validated actions and acyclic policy groups.
     pub fn from_profile(profile: &IrProfile) -> Result<Self, ConfigError> {
         if profile.mode != RoutingMode::Rule {
             return Err(ConfigError::new(
@@ -304,60 +426,269 @@ impl OutboundTable {
             ));
         }
         let mut table = Self::direct_only();
+        let mut visiting = HashSet::new();
         for (index, rule) in profile.rules.iter().enumerate() {
-            let target = rule.target.as_str();
-            if table.actions.contains_key(target) {
-                continue;
-            }
-            if profile.find_group(target).is_some() {
-                return Err(ConfigError::new(
-                    format!("rules[{index}].target"),
-                    "proxy groups are not supported yet",
-                ));
-            }
-            let Some(node) = profile.find_node(target) else {
-                return Err(ConfigError::new(
-                    format!("rules[{index}].target"),
-                    "unknown route target",
-                ));
-            };
-            let action = match &node.settings {
-                OutboundSettings::Direct => {
-                    if node.dialer_proxy.is_some()
-                        || node.tfo
-                        || node.mptcp
-                        || node.interface_name.is_some()
-                        || node.routing_mark.is_some()
-                    {
-                        return Err(ConfigError::new(
-                            format!("proxies[{}]", node.name),
-                            "custom socket options on DIRECT are not supported",
-                        ));
-                    }
-                    RouteAction::Direct
-                }
-                OutboundSettings::Reject { .. } => RouteAction::Reject,
-                OutboundSettings::Socks { .. } => {
-                    RouteAction::Socks5(Socks5Upstream::from_node(node)?)
-                }
-                _ => {
-                    return Err(ConfigError::new(
-                        format!("proxies[{}].type", node.name),
-                        "outbound protocol is not supported by this dataplane",
-                    ))
-                }
-            };
-            table.actions.insert(target.to_owned(), action);
+            table.compile_target(
+                profile,
+                &rule.target,
+                &format!("rules[{index}].target"),
+                &mut visiting,
+                0,
+            )?;
         }
         Ok(table)
     }
 
-    pub(crate) fn action(&self, name: &str) -> Option<&RouteAction> {
-        self.actions.get(name)
+    fn compile_target(
+        &mut self,
+        profile: &IrProfile,
+        target: &str,
+        origin_path: &str,
+        visiting: &mut HashSet<String>,
+        depth: usize,
+    ) -> Result<(), ConfigError> {
+        if depth > MAX_GROUP_DEPTH {
+            return Err(ConfigError::new(
+                origin_path,
+                "proxy group nesting exceeds maximum depth",
+            ));
+        }
+        if self.nodes.contains_key(target) || self.groups.contains_key(target) {
+            return Ok(());
+        }
+        if !visiting.insert(target.to_owned()) {
+            return Err(ConfigError::new(
+                origin_path,
+                "routing cycle detected in proxy groups",
+            ));
+        }
+        let result = if let Some(group) = profile.find_group(target) {
+            let compiled = CompiledGroup::from_ir(group)?;
+            let group_path = format!("proxy-groups[{}].proxies", group.name);
+            for member in &compiled.members {
+                self.compile_target(profile, member, &group_path, visiting, depth + 1)?;
+            }
+            self.groups.insert(target.to_owned(), compiled);
+            Ok(())
+        } else if let Some(node) = profile.find_node(target) {
+            let action = compile_node(node)?;
+            self.nodes.insert(target.to_owned(), action);
+            Ok(())
+        } else {
+            Err(ConfigError::new(origin_path, "unknown route target"))
+        };
+        visiting.remove(target);
+        result
+    }
+
+    pub(crate) fn proxy_node_names(&self) -> impl Iterator<Item = &str> {
+        self.nodes.iter().filter_map(|(name, action)| {
+            matches!(action, RouteAction::Socks5(_)).then_some(name.as_str())
+        })
+    }
+
+    pub(crate) fn default_selections(&self) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for (name, group) in &self.groups {
+            if let GroupStrategy::Select { default } = &group.strategy {
+                out.insert(name.clone(), default.clone());
+            }
+        }
+        out
+    }
+
+    pub(crate) fn validate_selection(
+        &self,
+        group_name: &str,
+        member: &str,
+    ) -> Result<(), SelectionError> {
+        let Some(group) = self.groups.get(group_name) else {
+            return Err(SelectionError::UnknownGroup(group_name.to_owned()));
+        };
+        if !matches!(group.strategy, GroupStrategy::Select { .. }) {
+            return Err(SelectionError::NotSelectable(group_name.to_owned()));
+        }
+        if !group.members.iter().any(|m| m == member) {
+            return Err(SelectionError::InvalidMember {
+                group: group_name.to_owned(),
+                member: member.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Expands `target` into an ordered candidate list of leaf `(node_name, RouteAction)` pairs.
+    /// When `target` is a `Fallback` or `UrlTest` group, multiple candidates may be returned
+    /// in failover order; `Select` resolves strictly to its single active member.
+    pub(crate) fn resolve_candidates<'a>(
+        &'a self,
+        target: &'a str,
+        selections: &BTreeMap<String, String>,
+        telemetry: &Telemetry,
+    ) -> Vec<(&'a str, &'a RouteAction)> {
+        let mut out = Vec::new();
+        let mut seen_leaves = HashSet::new();
+        self.collect_candidates(target, selections, telemetry, 0, &mut seen_leaves, &mut out);
+        out
+    }
+
+    fn collect_candidates<'a>(
+        &'a self,
+        target: &'a str,
+        selections: &BTreeMap<String, String>,
+        telemetry: &Telemetry,
+        depth: usize,
+        seen_leaves: &mut HashSet<&'a str>,
+        out: &mut Vec<(&'a str, &'a RouteAction)>,
+    ) {
+        if depth > MAX_GROUP_DEPTH {
+            return;
+        }
+        if let Some(action) = self.nodes.get(target) {
+            if seen_leaves.insert(target) {
+                out.push((target, action));
+            }
+            return;
+        }
+        let Some(group) = self.groups.get(target) else {
+            return;
+        };
+        match &group.strategy {
+            GroupStrategy::Select { default } => {
+                let chosen = selections
+                    .get(target)
+                    .filter(|m| group.members.contains(m))
+                    .unwrap_or(default);
+                if let Some(member) = group.members.iter().find(|m| *m == chosen) {
+                    self.collect_candidates(
+                        member.as_str(),
+                        selections,
+                        telemetry,
+                        depth + 1,
+                        seen_leaves,
+                        out,
+                    );
+                }
+            }
+            GroupStrategy::Fallback => {
+                let mut healthy_members = Vec::with_capacity(group.members.len());
+                let mut unhealthy_members = Vec::new();
+                for member in &group.members {
+                    if self.member_looks_healthy(member, selections, telemetry, depth + 1) {
+                        healthy_members.push(member.as_str());
+                    } else {
+                        unhealthy_members.push(member.as_str());
+                    }
+                }
+                for member in healthy_members.into_iter().chain(unhealthy_members) {
+                    self.collect_candidates(
+                        member,
+                        selections,
+                        telemetry,
+                        depth + 1,
+                        seen_leaves,
+                        out,
+                    );
+                }
+            }
+            GroupStrategy::UrlTest { tolerance_ms } => {
+                let mut annotated: Vec<(usize, &str, bool, Option<u64>)> = group
+                    .members
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, m)| {
+                        let (healthy, rtt) =
+                            self.member_health_and_rtt(m, selections, telemetry, depth + 1);
+                        (idx, m.as_str(), healthy, rtt)
+                    })
+                    .collect();
+                let min_rtt = annotated
+                    .iter()
+                    .filter(|(_, _, healthy, _)| *healthy)
+                    .filter_map(|(_, _, _, rtt)| *rtt)
+                    .min();
+                let threshold = min_rtt.map(|best| best.saturating_add(u64::from(*tolerance_ms)));
+                annotated.sort_by_key(|&(idx, _, healthy, rtt)| {
+                    let health_rank = u8::from(!healthy);
+                    let tier_and_rtt = match (threshold, rtt) {
+                        (Some(limit), Some(ms)) if ms <= limit => (0u8, 0u64),
+                        (Some(_), Some(ms)) => (1u8, ms),
+                        (_, None) => (2u8, u64::MAX),
+                        (None, Some(ms)) => (0u8, ms),
+                    };
+                    (health_rank, tier_and_rtt.0, tier_and_rtt.1, idx)
+                });
+                for (_, member, _, _) in annotated {
+                    self.collect_candidates(
+                        member,
+                        selections,
+                        telemetry,
+                        depth + 1,
+                        seen_leaves,
+                        out,
+                    );
+                }
+            }
+        }
+    }
+
+    fn member_looks_healthy(
+        &self,
+        member: &str,
+        selections: &BTreeMap<String, String>,
+        telemetry: &Telemetry,
+        depth: usize,
+    ) -> bool {
+        self.member_health_and_rtt(member, selections, telemetry, depth)
+            .0
+    }
+
+    fn member_health_and_rtt(
+        &self,
+        member: &str,
+        selections: &BTreeMap<String, String>,
+        telemetry: &Telemetry,
+        depth: usize,
+    ) -> (bool, Option<u64>) {
+        if depth > MAX_GROUP_DEPTH {
+            return (false, None);
+        }
+        if let Some(action) = self.nodes.get(member) {
+            return match action {
+                RouteAction::Direct | RouteAction::Reject => (true, Some(0)),
+                RouteAction::Socks5(_) => telemetry.node_health_and_rtt(member),
+            };
+        }
+        let Some(group) = self.groups.get(member) else {
+            return (false, None);
+        };
+        match &group.strategy {
+            GroupStrategy::Select { default } => {
+                let chosen = selections
+                    .get(member)
+                    .filter(|m| group.members.contains(m))
+                    .unwrap_or(default);
+                self.member_health_and_rtt(chosen, selections, telemetry, depth + 1)
+            }
+            GroupStrategy::Fallback | GroupStrategy::UrlTest { .. } => {
+                let mut any_healthy = false;
+                let mut best_rtt: Option<u64> = None;
+                for sub in &group.members {
+                    let (h, rtt) = self.member_health_and_rtt(sub, selections, telemetry, depth + 1);
+                    if h {
+                        any_healthy = true;
+                        if let Some(ms) = rtt {
+                            best_rtt = Some(best_rtt.map_or(ms, |cur| cur.min(ms)));
+                        }
+                    }
+                }
+                (any_healthy, best_rtt)
+            }
+        }
     }
 
     pub(crate) fn ensure_not_listener(&self, listener: SocketAddr) -> io::Result<()> {
-        for action in self.actions.values() {
+        for action in self.nodes.values() {
             if let RouteAction::Socks5(upstream) = action {
                 if upstream.endpoint() == listener {
                     return Err(io::Error::new(
@@ -368,5 +699,30 @@ impl OutboundTable {
             }
         }
         Ok(())
+    }
+}
+
+fn compile_node(node: &OutboundNode) -> Result<RouteAction, ConfigError> {
+    match &node.settings {
+        OutboundSettings::Direct => {
+            if node.dialer_proxy.is_some()
+                || node.tfo
+                || node.mptcp
+                || node.interface_name.is_some()
+                || node.routing_mark.is_some()
+            {
+                return Err(ConfigError::new(
+                    format!("proxies[{}]", node.name),
+                    "custom socket options on DIRECT are not supported",
+                ));
+            }
+            Ok(RouteAction::Direct)
+        }
+        OutboundSettings::Reject { .. } => Ok(RouteAction::Reject),
+        OutboundSettings::Socks { .. } => Ok(RouteAction::Socks5(Socks5Upstream::from_node(node)?)),
+        _ => Err(ConfigError::new(
+            format!("proxies[{}].type", node.name),
+            "outbound protocol is not supported by this dataplane",
+        )),
     }
 }

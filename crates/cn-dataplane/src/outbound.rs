@@ -1,20 +1,21 @@
 //! Validated outbound table, policy groups (`Select` / `Fallback` / `UrlTest`),
-//! and SOCKS5 TCP CONNECT client.
-//!
-//! `DIRECT` stays restricted to loopback destinations in `lib.rs`; configured
-//! `SOCKS5` upstreams must use explicit numeric endpoints and never fall back
-//! to `DIRECT` unless `DIRECT` is explicitly configured in a group's member list.
+//! and SOCKS5 / HTTP(S) / Trojan / Shadowsocks AEAD outbound dispatch.
 
 use crate::{
+    protocols::{
+        BoxStream, HttpConnectUpstream, ShadowsocksUpstream, TrojanUpstream,
+    },
     telemetry::{FailureKind, Telemetry},
     Reply,
 };
+use cn_dns::resolver::webpki_root_store;
 use cn_ir::model::{
     GroupKind, IrProfile, OutboundGroup, OutboundNode, OutboundSettings, RoutingMode,
 };
+use rustls::RootCertStore;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    io,
+    fmt, io,
     net::{IpAddr, SocketAddr},
 };
 use thiserror::Error;
@@ -179,7 +180,10 @@ impl Socks5Upstream {
         })
     }
 
-    pub(crate) async fn connect(&self, target: TargetAddr<'_>) -> Result<TcpStream, DialFailure> {
+    pub(crate) async fn connect(
+        &self,
+        target: TargetAddr<'_>,
+    ) -> Result<(BoxStream, Option<SocketAddr>), DialFailure> {
         if target.port == 0 {
             return Err(DialFailure::general());
         }
@@ -219,6 +223,7 @@ impl Socks5Upstream {
                 kind: FailureKind::from_reply(reply, false),
             }
         })?;
+        let local_addr = stream.local_addr().ok();
 
         let greeting: &[u8] = if self.auth.is_some() {
             &[VERSION, 2, NO_AUTH, USER_PASS_AUTH]
@@ -280,7 +285,7 @@ impl Socks5Upstream {
             .await
             .map_err(|_| DialFailure::general())?;
         read_connect_reply(&mut stream).await?;
-        Ok(stream)
+        Ok((Box::new(stream), local_addr))
     }
 }
 
@@ -337,11 +342,39 @@ async fn read_connect_reply(stream: &mut TcpStream) -> Result<(), DialFailure> {
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) enum RouteAction {
     Direct,
     Reject,
     Socks5(Socks5Upstream),
+    Http(HttpConnectUpstream),
+    Trojan(TrojanUpstream),
+    Shadowsocks(ShadowsocksUpstream),
+}
+
+impl RouteAction {
+    pub(crate) fn upstream_endpoint(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Direct | Self::Reject => None,
+            Self::Socks5(u) => Some(u.endpoint()),
+            Self::Http(u) => Some(u.endpoint()),
+            Self::Trojan(u) => Some(u.endpoint()),
+            Self::Shadowsocks(u) => Some(u.endpoint()),
+        }
+    }
+}
+
+impl fmt::Debug for RouteAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Direct => f.write_str("Direct"),
+            Self::Reject => f.write_str("Reject"),
+            Self::Socks5(u) => f.debug_tuple("Socks5").field(&u.endpoint()).finish(),
+            Self::Http(u) => f.debug_tuple("Http").field(&u.endpoint()).finish(),
+            Self::Trojan(u) => f.debug_tuple("Trojan").field(&u.endpoint()).finish(),
+            Self::Shadowsocks(u) => f.debug_tuple("Shadowsocks").field(&u.endpoint()).finish(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -417,8 +450,17 @@ impl OutboundTable {
     }
 
     /// Compiles every route target and reachable group member referenced by
-    /// `profile.rules` into validated actions and acyclic policy groups.
+    /// `profile.rules` using the standard WebPKI TLS root store.
     pub fn from_profile(profile: &IrProfile) -> Result<Self, ConfigError> {
+        Self::from_profile_with_roots(profile, &webpki_root_store())
+    }
+
+    /// Compiles every route target and reachable group member referenced by
+    /// `profile.rules` using `roots` for TLS-backed outbounds (`HTTPS`, `Trojan`).
+    pub fn from_profile_with_roots(
+        profile: &IrProfile,
+        roots: &RootCertStore,
+    ) -> Result<Self, ConfigError> {
         if profile.mode != RoutingMode::Rule {
             return Err(ConfigError::new(
                 "profile.mode",
@@ -430,6 +472,7 @@ impl OutboundTable {
         for (index, rule) in profile.rules.iter().enumerate() {
             table.compile_target(
                 profile,
+                roots,
                 &rule.target,
                 &format!("rules[{index}].target"),
                 &mut visiting,
@@ -442,6 +485,7 @@ impl OutboundTable {
     fn compile_target(
         &mut self,
         profile: &IrProfile,
+        roots: &RootCertStore,
         target: &str,
         origin_path: &str,
         visiting: &mut HashSet<String>,
@@ -466,12 +510,12 @@ impl OutboundTable {
             let compiled = CompiledGroup::from_ir(group)?;
             let group_path = format!("proxy-groups[{}].proxies", group.name);
             for member in &compiled.members {
-                self.compile_target(profile, member, &group_path, visiting, depth + 1)?;
+                self.compile_target(profile, roots, member, &group_path, visiting, depth + 1)?;
             }
             self.groups.insert(target.to_owned(), compiled);
             Ok(())
         } else if let Some(node) = profile.find_node(target) {
-            let action = compile_node(node)?;
+            let action = compile_node(node, roots)?;
             self.nodes.insert(target.to_owned(), action);
             Ok(())
         } else {
@@ -482,9 +526,9 @@ impl OutboundTable {
     }
 
     pub(crate) fn proxy_node_names(&self) -> impl Iterator<Item = &str> {
-        self.nodes.iter().filter_map(|(name, action)| {
-            matches!(action, RouteAction::Socks5(_)).then_some(name.as_str())
-        })
+        self.nodes
+            .iter()
+            .filter_map(|(name, action)| action.upstream_endpoint().map(|_| name.as_str()))
     }
 
     pub(crate) fn default_selections(&self) -> BTreeMap<String, String> {
@@ -517,9 +561,6 @@ impl OutboundTable {
         Ok(())
     }
 
-    /// Expands `target` into an ordered candidate list of leaf `(node_name, RouteAction)` pairs.
-    /// When `target` is a `Fallback` or `UrlTest` group, multiple candidates may be returned
-    /// in failover order; `Select` resolves strictly to its single active member.
     pub(crate) fn resolve_candidates<'a>(
         &'a self,
         target: &'a str,
@@ -656,7 +697,7 @@ impl OutboundTable {
         if let Some(action) = self.nodes.get(member) {
             return match action {
                 RouteAction::Direct | RouteAction::Reject => (true, Some(0)),
-                RouteAction::Socks5(_) => telemetry.node_health_and_rtt(member),
+                _ => telemetry.node_health_and_rtt(member),
             };
         }
         let Some(group) = self.groups.get(member) else {
@@ -689,20 +730,18 @@ impl OutboundTable {
 
     pub(crate) fn ensure_not_listener(&self, listener: SocketAddr) -> io::Result<()> {
         for action in self.nodes.values() {
-            if let RouteAction::Socks5(upstream) = action {
-                if upstream.endpoint() == listener {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "SOCKS5 upstream points to listener",
-                    ));
-                }
+            if action.upstream_endpoint() == Some(listener) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "outbound upstream points to listener",
+                ));
             }
         }
         Ok(())
     }
 }
 
-fn compile_node(node: &OutboundNode) -> Result<RouteAction, ConfigError> {
+fn compile_node(node: &OutboundNode, roots: &RootCertStore) -> Result<RouteAction, ConfigError> {
     match &node.settings {
         OutboundSettings::Direct => {
             if node.dialer_proxy.is_some()
@@ -720,6 +759,15 @@ fn compile_node(node: &OutboundNode) -> Result<RouteAction, ConfigError> {
         }
         OutboundSettings::Reject { .. } => Ok(RouteAction::Reject),
         OutboundSettings::Socks { .. } => Ok(RouteAction::Socks5(Socks5Upstream::from_node(node)?)),
+        OutboundSettings::Http { .. } => {
+            Ok(RouteAction::Http(HttpConnectUpstream::from_node(node, roots)?))
+        }
+        OutboundSettings::Trojan { .. } => {
+            Ok(RouteAction::Trojan(TrojanUpstream::from_node(node, roots)?))
+        }
+        OutboundSettings::Shadowsocks { .. } => Ok(RouteAction::Shadowsocks(
+            ShadowsocksUpstream::from_node(node)?,
+        )),
         _ => Err(ConfigError::new(
             format!("proxies[{}].type", node.name),
             "outbound protocol is not supported by this dataplane",

@@ -430,7 +430,7 @@ fn invalid_listeners_and_unsupported_outbounds_fail_before_readiness() {
         ),
         (
             "unsupported-proto",
-            "proxies:\n  - {name: edge, type: http, server: 127.0.0.1, port: 8080}\nrules:\n  - MATCH,edge\n",
+            "proxies:\n  - {name: edge, type: ssr, server: 127.0.0.1, port: 8388, cipher: aes-256-cfb, password: sec, protocol: origin, obfs: plain}\nrules:\n  - MATCH,edge\n",
             vec!["--listen", "127.0.0.1:0"],
             "not supported",
         ),
@@ -807,5 +807,184 @@ fn fake_ip_domain_recovery_and_needs_address_dot_resolution_work_without_domesti
         ]
     );
     dot_thread.join().unwrap();
+    daemon.stop();
+}
+
+#[test]
+fn cli_process_forwards_http_connect_trojan_and_shadowsocks_aead_without_direct_leak() {
+    use cn_dataplane::protocols::{accept_shadowsocks_echo_once, ShadowsocksCipher};
+    use cn_dns::test_pki::issue_localhost_chain;
+    use sha2::{Digest as _, Sha224};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::TlsAcceptor;
+
+    let chain = issue_localhost_chain("proxy.tls.test", [71u8; 32], [81u8; 32]);
+    let ca_file =
+        std::env::temp_dir().join(format!("clashnext-proto-ca-{}.der", std::process::id()));
+    fs::write(&ca_file, &chain.ca_der).unwrap();
+    struct CaGuard(PathBuf);
+    impl Drop for CaGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let _ca_guard = CaGuard(ca_file.clone());
+
+    let direct_trap = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    direct_trap.set_nonblocking(true).unwrap();
+    let trap_port = direct_trap.local_addr().unwrap().port();
+
+    let http_std = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    http_std.set_nonblocking(true).unwrap();
+    let http_port = http_std.local_addr().unwrap().port();
+
+    let trojan_std = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    trojan_std.set_nonblocking(true).unwrap();
+    let trojan_port = trojan_std.local_addr().unwrap().port();
+
+    let ss_std = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    ss_std.set_nonblocking(true).unwrap();
+    let ss_port = ss_std.local_addr().unwrap().port();
+
+    let server_cfg = chain.server_config();
+    let upstreams_thread = thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let http_listener = tokio::net::TcpListener::from_std(http_std).unwrap();
+            let trojan_listener = tokio::net::TcpListener::from_std(trojan_std).unwrap();
+            let ss_listener = tokio::net::TcpListener::from_std(ss_std).unwrap();
+            let acceptor = TlsAcceptor::from(server_cfg);
+
+            let http_job = tokio::spawn(async move {
+                let (mut conn, _) = tokio::time::timeout(WAIT, http_listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut head = Vec::new();
+                let mut tmp = [0u8; 256];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = conn.read(&mut tmp).await.unwrap();
+                    head.extend_from_slice(&tmp[..n]);
+                }
+                let req_str = String::from_utf8(head).unwrap();
+                assert!(req_str.starts_with(&format!("CONNECT http.cli.test:{trap_port} HTTP/1.1\r\n")));
+                assert!(req_str.contains("Proxy-Authorization: Basic b3A6cHc=\r\n"));
+                conn.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                let mut body = Vec::new();
+                conn.read_to_end(&mut body).await.unwrap();
+                conn.write_all(b"HTTP:").await.unwrap();
+                conn.write_all(&body).await.unwrap();
+                let _ = conn.shutdown().await;
+            });
+
+            let trojan_job = tokio::spawn(async move {
+                // First connection: valid SNI & password
+                let (tcp1, _) = tokio::time::timeout(WAIT, trojan_listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut tls1 = acceptor.accept(tcp1).await.unwrap();
+                let mut cred = [0u8; 58];
+                tls1.read_exact(&mut cred).await.unwrap();
+                assert_eq!(
+                    &cred[..56],
+                    hex::encode(Sha224::digest(b"cli-trojan-key")).as_bytes()
+                );
+                let mut cmd_atyp_len = [0u8; 3];
+                tls1.read_exact(&mut cmd_atyp_len).await.unwrap();
+                assert_eq!(&cmd_atyp_len[..2], &[1, 3]);
+                let mut host = vec![0u8; usize::from(cmd_atyp_len[2])];
+                tls1.read_exact(&mut host).await.unwrap();
+                assert_eq!(host, b"trojan.cli.test");
+                let _ = tls1.read_u16().await.unwrap();
+                let mut crlf = [0u8; 2];
+                tls1.read_exact(&mut crlf).await.unwrap();
+                let mut body = Vec::new();
+                tls1.read_to_end(&mut body).await.unwrap();
+                tls1.write_all(b"TRJ:").await.unwrap();
+                tls1.write_all(&body).await.unwrap();
+                let _ = tls1.shutdown().await;
+
+                // Second connection: wrong SNI fails TLS handshake on client side
+                let (tcp2, _) = tokio::time::timeout(WAIT, trojan_listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let _ = acceptor.accept(tcp2).await;
+            });
+
+            let ss_job = tokio::spawn(async move {
+                let (tcp, _) = tokio::time::timeout(WAIT, ss_listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let (host, port) = accept_shadowsocks_echo_once(
+                    tcp,
+                    ShadowsocksCipher::Aes256Gcm,
+                    "cli-ss-secret",
+                    b"SS256:",
+                )
+                .await
+                .unwrap();
+                assert_eq!(host, "ss.cli.test");
+                assert_eq!(port, trap_port);
+            });
+
+            http_job.await.unwrap();
+            trojan_job.await.unwrap();
+            ss_job.await.unwrap();
+        });
+    });
+
+    let cfg = profile(
+        "multi-proto",
+        &format!(
+            "mixed-port: 0\nproxies:\n  - {{name: http-up, type: http, server: 127.0.0.1, port: {http_port}, username: op, password: pw}}\n  - {{name: trojan-up, type: trojan, server: 127.0.0.1, port: {trojan_port}, password: cli-trojan-key, sni: proxy.tls.test}}\n  - {{name: trojan-badsni, type: trojan, server: 127.0.0.1, port: {trojan_port}, password: cli-trojan-key, sni: wrong.tls.test}}\n  - {{name: ss-up, type: ss, server: 127.0.0.1, port: {ss_port}, cipher: aes-256-gcm, password: cli-ss-secret}}\nrules:\n  - DOMAIN,http.cli.test,http-up\n  - DOMAIN,trojan.cli.test,trojan-up\n  - DOMAIN,badsni.cli.test,trojan-badsni\n  - DOMAIN,ss.cli.test,ss-up\n  - MATCH,REJECT\n"
+        ),
+    );
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cn"));
+    cmd.args(["proxy", "--profile"])
+        .arg(&cfg.0)
+        .arg("--tls-ca-cert")
+        .arg(&ca_file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut daemon = Server(cmd.spawn().unwrap());
+    let stdout = daemon.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(BufReader::new(stdout).lines().next());
+    });
+    let ready_line = rx.recv_timeout(WAIT).unwrap().unwrap().unwrap();
+    let ready: Value = serde_json::from_str(&ready_line).unwrap();
+    let proxy_addr: SocketAddr = ready["listening"].as_str().unwrap().parse().unwrap();
+
+    for (domain, msg, expected) in [
+        ("http.cli.test", b"alpha".as_slice(), b"HTTP:alpha".as_slice()),
+        ("trojan.cli.test", b"beta".as_slice(), b"TRJ:beta".as_slice()),
+        ("ss.cli.test", b"gamma".as_slice(), b"SS256:gamma".as_slice()),
+    ] {
+        let (mut c, rep) = socks5_connect(proxy_addr, &domain_wire(domain), trap_port);
+        assert_eq!(rep, 0, "unexpected reply for {domain}");
+        c.write_all(msg).unwrap();
+        c.shutdown(Shutdown::Write).unwrap();
+        let mut buf = Vec::new();
+        c.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, expected);
+    }
+
+    // Mismatched SNI on Trojan must fail TLS handshake and never touch `direct_trap`.
+    let (_, bad_rep) = socks5_connect(proxy_addr, &domain_wire("badsni.cli.test"), trap_port);
+    assert_ne!(bad_rep, 0);
+
+    assert_eq!(
+        direct_trap.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    upstreams_thread.join().unwrap();
     daemon.stop();
 }

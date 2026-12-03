@@ -1,20 +1,23 @@
-//! A bounded SOCKS5 TCP CONNECT relay with policy groups, telemetry, and atomic hot-reload.
+//! A bounded SOCKS5 TCP CONNECT relay with policy groups, telemetry, atomic hot-reload,
+//! and native SOCKS5 / HTTP(S) CONNECT / Trojan / Shadowsocks AEAD outbounds.
 //!
 //! Inbound listeners bind loopback addresses only. `DIRECT` routes remain
 //! restricted to loopback destinations (`127.0.0.1`, `::1`, and `localhost`
-//! without DNS). Rules targeting a validated `SOCKS5` node or `Select` /
+//! without DNS). Rules targeting a validated proxy node or `Select` /
 //! `Fallback` / `UrlTest` group forward the requested literal IP or domain
-//! verbatim over TCP `CONNECT` and never fall back to `DIRECT` unless `DIRECT`
-//! is explicitly configured as a group member.
+//! verbatim and never fall back to `DIRECT` unless `DIRECT` is explicitly
+//! configured as a group member.
 
 pub mod outbound;
 pub mod packet;
+pub mod protocols;
 pub mod runtime;
 pub mod telemetry;
 pub mod udp;
 
 use cn_rules::RuleTable;
 use outbound::OutboundTable;
+use protocols::BoxStream;
 use runtime::ProxyRuntime;
 use std::{
     future::Future,
@@ -195,7 +198,7 @@ async fn serve_client(
 ) {
     let mut guard = runtime.telemetry().enter_session();
     let opening = handshake(&mut client, src_port, &runtime, &mut guard);
-    if let Ok(Ok(Some(mut upstream))) = timeout(limits.handshake_timeout, opening).await {
+    if let Ok(Ok(Some((mut upstream, _)))) = timeout(limits.handshake_timeout, opening).await {
         let mut counted_client = runtime.telemetry().wrap_client_stream(client);
         // EOF shuts down the opposite write half while the reverse copy continues.
         let _ = copy_bidirectional(&mut counted_client, &mut upstream).await;
@@ -207,7 +210,7 @@ async fn handshake(
     src_port: u16,
     runtime: &ProxyRuntime,
     guard: &mut SessionGuard,
-) -> io::Result<Option<TcpStream>> {
+) -> io::Result<Option<(BoxStream, Option<SocketAddr>)>> {
     let mut greeting = [0; 2];
     client.read_exact(&mut greeting).await?;
     if greeting[0] != VERSION {
@@ -227,9 +230,9 @@ async fn handshake(
         Err(reply) => Err(reply),
     };
     match upstream {
-        Ok(upstream) => {
-            send_reply(client, Reply::Succeeded, upstream.local_addr().ok()).await?;
-            Ok(Some(upstream))
+        Ok((upstream, local)) => {
+            send_reply(client, Reply::Succeeded, local).await?;
+            Ok(Some((upstream, local)))
         }
         Err(reply) => {
             send_reply(client, reply, None).await?;
@@ -312,12 +315,18 @@ async fn send_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::telemetry::FailureKind;
+    use crate::{
+        protocols::{accept_shadowsocks_echo_once, ShadowsocksCipher},
+        telemetry::FailureKind,
+    };
+    use cn_dns::test_pki::issue_localhost_chain;
     use cn_ir::{
         clash::import_clash_yaml,
         model::{RuleSpec, RuleType},
     };
+    use sha2::{Digest as _, Sha224};
     use tokio::{sync::oneshot, task::JoinHandle};
+    use tokio_rustls::TlsAcceptor;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -713,7 +722,6 @@ mod tests {
             );
             let (proxy, runtime, stop, proxy_task) = start_profile_proxy(&yaml).await;
 
-            // 1. Open and hold a long-lived session on `Manual` (defaults to `node-a`).
             let mut held = negotiate(proxy).await;
             assert_eq!(request(&mut held, b"\x03\x0bmanual.test", 443).await[1], 0);
             held.write_all(b"one").await.unwrap();
@@ -722,7 +730,6 @@ mod tests {
             assert_eq!(&reply_buf, b"A:one");
             assert_eq!(runtime.snapshot().active_connections, 1);
 
-            // 2. Switch `Manual` to `node-b` at runtime; new session uses `node-b` while `held` stays on `node-a`.
             runtime.select_group("Manual", "node-b").unwrap();
             assert!(runtime.select_group("Manual", "nonexistent").is_err());
             let mut switched = negotiate(proxy).await;
@@ -735,7 +742,6 @@ mod tests {
             assert_eq!(&reply_buf, b"B:two");
             drop(switched);
 
-            // 3. `Failover` automatically skips `node-dead` (recording ConnectionRefused) and lands on `node-b`.
             let mut fb = negotiate(proxy).await;
             assert_eq!(request(&mut fb, b"\x03\x0dfailover.test", 443).await[1], 0);
             fb.write_all(b"tri").await.unwrap();
@@ -747,7 +753,6 @@ mod tests {
                 Some(FailureKind::ConnectionRefused)
             );
 
-            // 4. `Fastest` (`url-test`) picks lowest RTT beyond tolerance.
             runtime.record_probe_rtt("node-a", Duration::from_millis(120));
             runtime.record_probe_rtt("node-b", Duration::from_millis(25));
             let mut fast = negotiate(proxy).await;
@@ -757,9 +762,8 @@ mod tests {
             assert_eq!(&reply_buf, b"B:ivr");
             drop(fast);
 
-            // 5. Invalid reload is rejected and preserves previous snapshot; valid reload applies without dropping `held`.
             let invalid_profile = import_clash_yaml(
-                "proxies:\n  - {name: unsupported, type: http, server: 127.0.0.1, port: 8080}\nrules: ['MATCH,unsupported']",
+                "proxies:\n  - {name: unsupported, type: ssr, server: 127.0.0.1, port: 8388, cipher: aes-256-cfb, password: secret, protocol: origin, obfs: plain}\nrules: ['MATCH,unsupported']",
             )
             .unwrap();
             assert!(runtime.reload_profile(&invalid_profile).is_err());
@@ -771,13 +775,11 @@ mod tests {
                 .reload_profile(&import_clash_yaml(&reloaded_yaml).unwrap())
                 .unwrap();
 
-            // New connection to `manual.test` is now rejected under reloaded rules...
             let mut denied_after = negotiate(proxy).await;
             assert_eq!(
                 request(&mut denied_after, b"\x03\x0bmanual.test", 443).await[1],
                 Reply::NotAllowed as u8
             );
-            // ...and `new-route.test` works immediately...
             let mut fresh = negotiate(proxy).await;
             assert_eq!(
                 request(&mut fresh, b"\x03\x0enew-route.test", 443).await[1],
@@ -788,7 +790,6 @@ mod tests {
             assert_eq!(&reply_buf, b"B:new");
             drop(fresh);
 
-            // ...while the pre-existing `held` connection on `node-a` continues uninterrupted!
             held.write_all(b"end").await.unwrap();
             held.read_exact(&mut reply_buf).await.unwrap();
             assert_eq!(&reply_buf, b"A:end");
@@ -798,6 +799,168 @@ mod tests {
             proxy_task.await.unwrap().unwrap();
             task_a.abort();
             task_b.abort();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn https_connect_trojan_and_shadowsocks_aead_forward_and_reject_bad_credentials() {
+        timeout(TEST_TIMEOUT, async {
+            let chain = issue_localhost_chain("edge.tls.test", [1u8; 32], [2u8; 32]);
+            let acceptor = TlsAcceptor::from(chain.server_config());
+
+            // 1. HTTPS CONNECT upstream requiring Basic auth and returning buffered early greeting bytes.
+            let https_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let https_port = https_listener.local_addr().unwrap().port();
+            let https_acceptor = acceptor.clone();
+            let https_task = tokio::spawn(async move {
+                // First connection: valid Basic auth -> 200 + immediate banner in same write.
+                let (tcp1, _) = https_listener.accept().await.unwrap();
+                let mut tls1 = https_acceptor.accept(tcp1).await.unwrap();
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 256];
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = tls1.read(&mut tmp).await.unwrap();
+                    req_buf.extend_from_slice(&tmp[..n]);
+                }
+                let head = String::from_utf8(req_buf).unwrap();
+                assert!(head.starts_with("CONNECT https.target.test:8443 HTTP/1.1\r\n"));
+                assert!(head.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
+                tls1.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nEARLY+")
+                    .await
+                    .unwrap();
+                let mut payload = Vec::new();
+                tls1.read_to_end(&mut payload).await.unwrap();
+                tls1.write_all(&payload).await.unwrap();
+                let _ = tls1.shutdown().await;
+
+                // Second connection: wrong auth -> 407 Proxy Authentication Required.
+                let (tcp2, _) = https_listener.accept().await.unwrap();
+                let mut tls2 = https_acceptor.accept(tcp2).await.unwrap();
+                let _ = tls2.read(&mut tmp).await.unwrap();
+                tls2.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                    .await
+                    .unwrap();
+                let _ = tls2.shutdown().await;
+            });
+
+            // 2. Trojan upstream over TLS verifying 56-byte SHA-224 hex password + SOCKS5 address.
+            let trojan_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let trojan_port = trojan_listener.local_addr().unwrap().port();
+            let trojan_acceptor = acceptor.clone();
+            let trojan_task = tokio::spawn(async move {
+                let (tcp, _) = trojan_listener.accept().await.unwrap();
+                let mut tls = trojan_acceptor.accept(tcp).await.unwrap();
+                let mut cred = [0u8; 58];
+                tls.read_exact(&mut cred).await.unwrap();
+                let expected_hex = hex::encode(Sha224::digest(b"trojan-secret"));
+                assert_eq!(&cred[..56], expected_hex.as_bytes());
+                assert_eq!(&cred[56..58], b"\r\n");
+                let mut cmd_atyp_len = [0u8; 3];
+                tls.read_exact(&mut cmd_atyp_len).await.unwrap();
+                assert_eq!(&cmd_atyp_len[..2], &[1, 3]);
+                let mut host = vec![0u8; usize::from(cmd_atyp_len[2])];
+                tls.read_exact(&mut host).await.unwrap();
+                assert_eq!(host, b"trojan.target.test");
+                let port = tls.read_u16().await.unwrap();
+                assert_eq!(port, 443);
+                let mut crlf = [0u8; 2];
+                tls.read_exact(&mut crlf).await.unwrap();
+                assert_eq!(&crlf, b"\r\n");
+
+                let mut body = Vec::new();
+                tls.read_to_end(&mut body).await.unwrap();
+                tls.write_all(b"TROJAN:").await.unwrap();
+                tls.write_all(&body).await.unwrap();
+                let _ = tls.shutdown().await;
+            });
+
+            // 3. Shadowsocks AEAD (`chacha20-ietf-poly1305`) upstream.
+            let ss_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let ss_port = ss_listener.local_addr().unwrap().port();
+            let ss_task = tokio::spawn(async move {
+                let (tcp, _) = ss_listener.accept().await.unwrap();
+                accept_shadowsocks_echo_once(
+                    tcp,
+                    ShadowsocksCipher::ChaCha20IetfPoly1305,
+                    "ss-pass-2026",
+                    b"SS:",
+                )
+                .await
+                .unwrap()
+            });
+
+            let yaml = format!(
+                "proxies:\n  - {{name: https-ok, type: http, server: 127.0.0.1, port: {https_port}, username: user, password: pass, tls: true, sni: edge.tls.test}}\n  - {{name: https-bad-auth, type: http, server: 127.0.0.1, port: {https_port}, username: user, password: wrong, tls: true, sni: edge.tls.test}}\n  - {{name: https-bad-sni, type: http, server: 127.0.0.1, port: {https_port}, tls: true, sni: wrong.tls.test}}\n  - {{name: trojan-edge, type: trojan, server: 127.0.0.1, port: {trojan_port}, password: trojan-secret, sni: edge.tls.test}}\n  - {{name: ss-edge, type: ss, server: 127.0.0.1, port: {ss_port}, cipher: chacha20-ietf-poly1305, password: ss-pass-2026}}\nrules:\n  - DOMAIN,https.target.test,https-ok\n  - DOMAIN,badauth.target.test,https-bad-auth\n  - DOMAIN,badsni.target.test,https-bad-sni\n  - DOMAIN,trojan.target.test,trojan-edge\n  - DOMAIN,ss.target.test,ss-edge\n  - MATCH,REJECT\n"
+            );
+            let ir = import_clash_yaml(&yaml).unwrap();
+            let runtime = ProxyRuntime::from_profile_with_roots(&ir, chain.root_store()).unwrap();
+            let server = Socks5Server::bind_runtime(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                Arc::clone(&runtime),
+                Limits::default(),
+            )
+            .await
+            .unwrap();
+            let proxy = server.local_addr().unwrap();
+            let (stop, shutdown) = oneshot::channel();
+            let proxy_task = tokio::spawn(server.serve(async move {
+                let _ = shutdown.await;
+            }));
+
+            // Exercise HTTPS CONNECT
+            let mut c_https = negotiate(proxy).await;
+            assert_eq!(
+                request(&mut c_https, b"\x03\x11https.target.test", 8443).await[1],
+                0
+            );
+            c_https.write_all(b"BODY").await.unwrap();
+            c_https.shutdown().await.unwrap();
+            let mut resp = Vec::new();
+            c_https.read_to_end(&mut resp).await.unwrap();
+            assert_eq!(resp, b"EARLY+BODY");
+
+            // Exercise HTTPS 407 -> NotAllowed + AuthenticationFailed telemetry
+            let mut c_407 = negotiate(proxy).await;
+            assert_eq!(
+                request(&mut c_407, b"\x03\x13badauth.target.test", 8443).await[1],
+                Reply::NotAllowed as u8
+            );
+            assert_eq!(
+                runtime.snapshot().nodes["https-bad-auth"].last_error,
+                Some(FailureKind::AuthenticationFailed)
+            );
+            https_task.await.unwrap();
+
+            // Exercise Trojan
+            let mut c_trojan = negotiate(proxy).await;
+            assert_eq!(
+                request(&mut c_trojan, b"\x03\x12trojan.target.test", 443).await[1],
+                0
+            );
+            c_trojan.write_all(b"hello-trojan").await.unwrap();
+            c_trojan.shutdown().await.unwrap();
+            resp.clear();
+            c_trojan.read_to_end(&mut resp).await.unwrap();
+            assert_eq!(resp, b"TROJAN:hello-trojan");
+            trojan_task.await.unwrap();
+
+            // Exercise Shadowsocks AEAD
+            let mut c_ss = negotiate(proxy).await;
+            assert_eq!(
+                request(&mut c_ss, b"\x03\x0ess.target.test", 9443).await[1],
+                0
+            );
+            c_ss.write_all(b"aead-stream").await.unwrap();
+            c_ss.shutdown().await.unwrap();
+            resp.clear();
+            c_ss.read_to_end(&mut resp).await.unwrap();
+            assert_eq!(resp, b"SS:aead-stream");
+            assert_eq!(ss_task.await.unwrap(), ("ss.target.test".to_string(), 9443));
+
+            stop.send(()).unwrap();
+            proxy_task.await.unwrap().unwrap();
         })
         .await
         .unwrap();
@@ -827,7 +990,15 @@ mod tests {
                 "both username and password",
             ),
             (
-                "proxies:\n  - {name: edge, type: http, server: 127.0.0.1, port: 8080}\nrules: ['MATCH,edge']",
+                "proxies:\n  - {name: edge, type: trojan, server: 127.0.0.1, port: 443, password: sec, skip-cert-verify: true}\nrules: ['MATCH,edge']",
+                "skip-cert-verify is forbidden",
+            ),
+            (
+                "proxies:\n  - {name: edge, type: ss, server: 127.0.0.1, port: 8388, cipher: rc4-md5, password: sec}\nrules: ['MATCH,edge']",
+                "unsupported Shadowsocks cipher",
+            ),
+            (
+                "proxies:\n  - {name: edge, type: ssr, server: 127.0.0.1, port: 8388, cipher: aes-256-cfb, password: sec, protocol: origin, obfs: plain}\nrules: ['MATCH,edge']",
                 "not supported",
             ),
             (
@@ -835,7 +1006,7 @@ mod tests {
                 "proxy group type is not supported",
             ),
             (
-                "proxies:\n  - {name: good, type: socks5, server: 127.0.0.1, port: 1080}\n  - {name: bad, type: http, server: 127.0.0.1, port: 8080}\nproxy-groups:\n  - {name: Auto, type: fallback, proxies: [good, bad]}\nrules: ['MATCH,Auto']",
+                "proxies:\n  - {name: good, type: socks5, server: 127.0.0.1, port: 1080}\n  - {name: bad, type: ssr, server: 127.0.0.1, port: 8388, cipher: aes-256-cfb, password: sec, protocol: origin, obfs: plain}\nproxy-groups:\n  - {name: Auto, type: fallback, proxies: [good, bad]}\nrules: ['MATCH,Auto']",
                 "not supported",
             ),
         ] {

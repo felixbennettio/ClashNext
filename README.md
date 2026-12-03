@@ -4,7 +4,7 @@ English · [简体中文](README.zh-CN.md) · [Roadmap](docs/ROADMAP.md) · [Tar
 
 [![Rust and Apple CI on main](https://github.com/felixbennettio/ClashNext/actions/workflows/cn-ir.yml/badge.svg?branch=main)](https://github.com/felixbennettio/ClashNext/actions/workflows/cn-ir.yml)
 
-ClashNext is a Rust routing project with native Apple and Android clients. Today you can inspect a profile, explain a route, run a split DNS resolver and relay matched TCP `CONNECT` sessions through an explicit static `SOCKS5` upstream on loopback. The Apple hosts also embed a single-peer WireGuard packet tunnel for one private IPv4 host (`/32`). **Forwarding through the signed system VPN has not been verified on a Mac or iPhone.** Importing a node is not evidence that its protocol can carry traffic.
+ClashNext is a Rust routing project with native Apple and Android clients. Today you can inspect a profile, explain a route, run a split DNS resolver (including `tls://` DNS-over-TLS), and relay matched TCP `CONNECT` sessions on loopback through `SOCKS5`, `HTTP(S) CONNECT`, `Trojan`, and `Shadowsocks AEAD` (`aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`) outbounds with `Select` / `Fallback` / `UrlTest` policy groups, Fake-IP domain recovery, live telemetry, and atomic hot-reload. The Apple hosts also embed a single-peer WireGuard packet tunnel for one private IPv4 host (`/32`). **Forwarding through the signed system VPN has not been verified on a Mac or iPhone.** Importing a node for an unimplemented protocol is not evidence that it can carry traffic.
 
 ## Try the CLI
 
@@ -31,14 +31,13 @@ dns:
   direct-nameserver: ['127.0.0.1:5353']
 ```
 
-The listener is loopback-only and does not change system DNS. Truncated UDP replies retry over TCP at the same upstream. Encrypted upstreams are rejected, not downgraded. [Windows/Linux process tests](https://github.com/felixbennettio/ClashNext/actions/runs/46868694369).
+The listener is loopback-only and does not change system DNS. Truncated UDP replies retry over TCP at the same upstream; `tls://ip[:port][#sni]` upstreams verify server certificates and never downgrade to plaintext.
 
 ```bash
-cn proxy --profile profile.yaml --listen 127.0.0.1:1080
+cn proxy --profile profile.yaml --listen 127.0.0.1:1080 --enable-dns --control 127.0.0.1:9091
 ```
 
-`proxy` binds a loopback SOCKS5 listener and routes TCP `CONNECT` requests using the same ordered rules as `why`. Static `socks5` nodes (with optional username/password), loopback `DIRECT` and `REJECT` are supported; proxy groups, non-loopback `DIRECT` and unimplemented outbound protocols are rejected rather than falling back to direct connections.
-
+`proxy` binds a loopback SOCKS5 listener and routes TCP `CONNECT` requests using the same ordered rules as `why`. Supported targets are `socks5`, `http` (plain or TLS), `trojan` (TLS), `ss` (`aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`), `select` / `fallback` / `url-test` policy groups, loopback `DIRECT`, and `REJECT`. With `--enable-dns`, Fake-IP connections recover their original domain and `IP-CIDR` rules resolve on demand along the classified split-DNS route; `--control` serves loopback JSON-line `stats`, `select`, and atomic `reload` commands without dropping active sessions.
 ## Platform previews
 
 | iPhone simulator | macOS window | Android emulator |
@@ -50,7 +49,7 @@ These are profile inspectors. Android has no VPN service yet; Windows and Linux 
 
 ## Repository and verification
 
-The [workspace](Cargo.toml) contains `cn-ir` (profile import/overrides), `cn-rules` (ordered matching), `cn-dns`, `cn-mesh` (WireGuard), `cn-dataplane` (SOCKS5 loopback listener and static SOCKS5 upstream relay), `cn-ffi` (native interfaces), `cn-sync` (offline vault encryption), and [`bins/cn`](bins/cn). Native apps live in [`apps/apple`](apps/apple) and [`apps/android`](apps/android).
+The [workspace](Cargo.toml) contains `cn-ir` (profile import/overrides), `cn-rules` (ordered matching), `cn-dns` (Fake-IP, split UDP/TCP/DoT DNS), `cn-mesh` (WireGuard), `cn-dataplane` (SOCKS5 listener, policy groups, telemetry, atomic reload, and SOCKS5/HTTP(S)/Trojan/SS-AEAD connectors), `cn-ffi` (native interfaces), `cn-sync` (offline vault encryption), and [`bins/cn`](bins/cn). Native apps live in [`apps/apple`](apps/apple) and [`apps/android`](apps/android).
 
 | Workflow | What it verifies | Run history |
 |---|---|---|

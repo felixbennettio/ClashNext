@@ -4,7 +4,7 @@
 
 [![main 的 Rust 和 Apple 持续集成](https://github.com/felixbennettio/ClashNext/actions/workflows/cn-ir.yml/badge.svg?branch=main)](https://github.com/felixbennettio/ClashNext/actions/workflows/cn-ir.yml)
 
-ClashNext 使用 Rust 共享路由核心，并为 Apple 和 Android 提供原生客户端。目前可以检查配置、解释规则命中原因、运行分流 DNS 解析器，以及在回环地址按规则将 TCP `CONNECT` 会话转发至显式配置的静态 `SOCKS5` 上游。Apple 宿主已嵌入单对端 WireGuard 扩展，仅为一个私有 IPv4 主机（`/32`）设置路由。**尚未在已签名的 Mac 或 iPhone 上验证系统 VPN 转发。** 能导入某种节点，不等于已经能用该协议转发流量。
+ClashNext 使用 Rust 共享路由核心，并为 Apple 和 Android 提供原生客户端。目前可以检查配置、解释规则命中原因、运行分流 DNS 解析器（支持 `tls://` DoT 加密上游），以及在回环地址通过 `SOCKS5`、`HTTP(S) CONNECT`、`Trojan`、`Shadowsocks AEAD`（`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`）出站及 `Select` / `Fallback` / `UrlTest` 策略组转发 TCP `CONNECT` 会话，具备 Fake-IP 域名还原、实时遥测与不断流原子热重载。Apple 宿主已嵌入单对端 WireGuard 扩展，仅为一个私有 IPv4 主机（`/32`）设置路由。**尚未在已签名的 Mac 或 iPhone 上验证系统 VPN 转发。** 能导入某种未实现协议的节点，不等于已经能用该协议转发流量。
 
 ## 使用命令行
 
@@ -31,14 +31,13 @@ dns:
   direct-nameserver: ['127.0.0.1:5353']
 ```
 
-命令只监听回环地址，不改设备 DNS。UDP 应答截断时向同一上游通过 TCP 重试；不支持的加密上游会被拒绝，不会降级为明文。[Windows/Linux 真实进程测试](https://github.com/felixbennettio/ClashNext/actions/runs/46868694369)。
+命令只监听回环地址，不改设备 DNS。UDP 应答截断时向同一上游通过 TCP 重试；`tls://ip[:port][#sni]` 加密上游严格校验服务端证书且绝不降级为明文。
 
 ```bash
-cn proxy --profile profile.yaml --listen 127.0.0.1:1080
+cn proxy --profile profile.yaml --listen 127.0.0.1:1080 --enable-dns --control 127.0.0.1:9091
 ```
 
-`proxy` 仅监听回环地址，使用与 `why` 一致的有序规则路由 TCP `CONNECT` 请求。当前支持静态 `socks5` 上游节点（含可选用户名/密码认证）、回环 `DIRECT` 与 `REJECT`；策略组、非回环直连及尚未实现的出站协议会在启动或连接时明确拒绝，不会静默降级为直连。
-
+`proxy` 仅监听回环地址，使用与 `why` 一致的有序规则路由 TCP `CONNECT` 请求。当前支持 `socks5`、`http`（明文或 TLS）、`trojan`（TLS）、`ss`（`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`）节点、`select` / `fallback` / `url-test` 策略组、回环 `DIRECT` 与 `REJECT`。启用 `--enable-dns` 时共享 Fake-IP 映射并按分流策略执行 `IP-CIDR` 按需解析；启用 `--control` 时支持回环查询 `stats`、切换 `select` 策略组及无损原子 `reload`。
 ## 各平台运行截图
 
 | iPhone 模拟器 | macOS 窗口 | Android 模拟器 |
@@ -50,7 +49,7 @@ cn proxy --profile profile.yaml --listen 127.0.0.1:1080
 
 ## 代码仓库与验证
 
-[Rust 工作区](Cargo.toml)包括 `cn-ir`（配置导入及覆写）、`cn-rules`（有序规则匹配）、`cn-dns`、`cn-mesh`（WireGuard）、`cn-dataplane`（回环 SOCKS5 监听与静态 SOCKS5 上游转发）、`cn-ffi`（原生调用接口）、`cn-sync`（离线加密）和 [`bins/cn`](bins/cn)。原生工程位于 [`apps/apple`](apps/apple) 与 [`apps/android`](apps/android)。
+[Rust 工作区](Cargo.toml)包括 `cn-ir`（配置导入及覆写）、`cn-rules`（有序规则匹配）、`cn-dns`（Fake-IP 与 UDP/TCP/DoT 分流解析）、`cn-mesh`（WireGuard）、`cn-dataplane`（回环 SOCKS5 监听、策略组、遥测、热重载及 SOCKS5/HTTP(S)/Trojan/SS-AEAD 出站）、`cn-ffi`（原生调用接口）、`cn-sync`（离线加密）和 [`bins/cn`](bins/cn)。原生工程位于 [`apps/apple`](apps/apple) 与 [`apps/android`](apps/android)。
 
 | 工作流 | 验证内容 | 运行记录 |
 |---|---|---|

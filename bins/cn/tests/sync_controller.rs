@@ -323,8 +323,8 @@ fn spawn_mock_http_and_socks5() -> (
     std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     std::sync::mpsc::Sender<()>,
 ) {
+    use std::net::Ipv4Addr;
     use std::sync::Arc;
-
     let seen_targets: Arc<std::sync::Mutex<Vec<String>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen_clone = Arc::clone(&seen_targets);
@@ -600,10 +600,11 @@ rules:
     hold.write_all(&sreq).unwrap();
     let mut rep = [0u8; 10];
     hold.read_exact(&mut rep).unwrap();
+    assert_eq!(rep[1], 0);
+
+    hold.write_all(b"GET /hold HTTP/1.1\r\nHost: hold.corp.test\r\n\r\n")
+        .unwrap();
     let mut ready_buf = [0u8; 40];
-    hold.read_exact(&mut ready_buf).unwrap();
-    assert!(String::from_utf8_lossy(&ready_buf).ends_with("READY"));
-    let mut ready_buf = [0u8; 42];
     hold.read_exact(&mut ready_buf).unwrap();
     assert!(String::from_utf8_lossy(&ready_buf).ends_with("READY"));
 

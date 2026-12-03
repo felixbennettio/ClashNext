@@ -30,16 +30,11 @@ pub fn handle<'a>(
     pool: &mut FakeIpAllocator,
     synthesize: bool,
 ) -> Result<Action<'a>, QueryError> {
-    handle_policy(wire, classifier, pool, true, |_| synthesize)
+    let request = parse_request(wire)?;
+    handle_policy(wire, &request, classifier, pool, true, |_| synthesize)
 }
 
-pub(crate) fn handle_policy<'a>(
-    wire: &'a [u8],
-    classifier: &DnsClassifier,
-    pool: &mut FakeIpAllocator,
-    ipv6: bool,
-    synthesize: impl FnOnce(&str) -> bool,
-) -> Result<Action<'a>, QueryError> {
+pub(crate) fn parse_request(wire: &[u8]) -> Result<Message, QueryError> {
     if !(12..=65507).contains(&wire.len()) {
         return Err(QueryError::InvalidMessage);
     }
@@ -59,14 +54,16 @@ pub(crate) fn handle_policy<'a>(
     {
         return Err(QueryError::UnsupportedQuery);
     }
+    Ok(request)
+}
+
+pub(crate) fn handle_policy<'a>(wire: &'a [u8], request: &Message, classifier: &DnsClassifier, pool: &mut FakeIpAllocator, ipv6: bool, synthesize: impl FnOnce(&str) -> bool) -> Result<Action<'a>, QueryError> {
     let question = request
         .queries()
         .first()
         .ok_or(QueryError::InvalidMessage)?;
     let name = question.name().to_ascii();
-    let route = classifier
-        .classify(&name)
-        .map_err(|_| QueryError::InvalidName)?;
+    let route = classifier.classify_suffix(&name.trim_end_matches('.').to_ascii_lowercase());
     let forward = Action::Forward(route, wire);
     if !ipv6 && question.query_type() == RecordType::AAAA && question.query_class() == DNSClass::IN
     {
@@ -96,6 +93,7 @@ pub(crate) fn handle_policy<'a>(
         RecordType::AAAA => IpFamily::V6,
         _ => return Ok(forward),
     };
+    if crate::normalize_domain(&name).is_err() { return Ok(forward); }
     let ip = pool
         .allocate(&name, family)
         .map_err(|_| QueryError::InvalidName)?;
@@ -191,6 +189,17 @@ mod tests {
             Ok(Action::Forward(DnsRoute::Upstream, &edns))
         );
     }
+    #[test]
+    fn service_record_names_route_without_hostname_validation() {
+        let (c, mut pool) = fixtures();
+        for enabled in [false, true] {
+            for (name, kind, route) in [("_sip._tcp.example.org", 33, DnsRoute::Upstream), ("_service._tcp.Printer.LAN", 16, DnsRoute::Domestic), ("_sip._tcp.ts.net", 33, DnsRoute::MagicDns)] {
+                let bytes = query(name, kind);
+                assert_eq!(handle(&bytes, &c, &mut pool, enabled), Ok(Action::Forward(route, &bytes)));
+            }
+        }
+    }
+
     #[test]
     fn rejects_invalid_queries_before_allocation() {
         let (c, mut pool) = fixtures();

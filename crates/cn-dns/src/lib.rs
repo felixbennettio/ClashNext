@@ -275,21 +275,24 @@ impl DnsClassifier {
     /// and 253 bytes overall before the optional dot. Pass internationalized
     /// names in ASCII form. IP literals, whitespace, and wildcards are invalid.
     pub fn classify(&self, domain: &str) -> Result<DnsRoute, InvalidDomain> {
-        let domain = normalize_domain(domain)?;
+        Ok(self.classify_suffix(&normalize_domain(domain)?))
+    }
+
+    pub(crate) fn classify_suffix(&self, domain: &str) -> DnsRoute {
         if domain == self.magic_suffix.as_str()
             || domain
                 .strip_suffix(self.magic_suffix.as_str())
                 .is_some_and(|prefix| prefix.ends_with('.'))
         {
-            return Ok(DnsRoute::MagicDns);
+            return DnsRoute::MagicDns;
         }
 
         let parent_domains = domain.match_indices('.').map(|(dot, _)| &domain[dot + 1..]);
-        let mut suffixes = std::iter::once(domain.as_ref()).chain(parent_domains);
+        let mut suffixes = std::iter::once(domain).chain(parent_domains);
         if suffixes.any(|suffix| self.domestic_suffixes.contains(suffix)) {
-            return Ok(DnsRoute::Domestic);
+            return DnsRoute::Domestic;
         }
-        Ok(DnsRoute::Upstream)
+        DnsRoute::Upstream
     }
 }
 

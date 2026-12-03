@@ -135,15 +135,17 @@ impl ConfiguredDns {
         })
     }
     pub async fn resolve(&mut self, q: &[u8]) -> io::Result<Vec<u8>> {
-        self.prepare(q)?.finish(q).await
+        let (prep, request) = self.prepare(q)?;
+        prep.finish(q, &request).await
     }
-    fn prepare(&mut self, q: &[u8]) -> io::Result<Prepared> {
-        let action = wire::handle_policy(q, &self.classifier, &mut self.pool, self.ipv6, |name| {
+    fn prepare(&mut self, q: &[u8]) -> io::Result<(Prepared, Message)> {
+        let request = wire::parse_request(q).map_err(|_| invalid("invalid DNS request"))?;
+        let action = wire::handle_policy(q, &request, &self.classifier, &mut self.pool, self.ipv6, |name| {
             self.fake && !self.filters.iter().any(|f| f.matches(name))
         })
         .map_err(|_| invalid("invalid DNS request"))?;
         match action {
-            Action::Reply(r) => Ok(Prepared::Reply(r)),
+            Action::Reply(r) => Ok((Prepared::Reply(r), request)),
             Action::Forward(route, _) => {
                 let endpoint = match route {
                     DnsRoute::Upstream => self.upstream,
@@ -152,7 +154,7 @@ impl ConfiguredDns {
                         .magic
                         .ok_or_else(|| invalid("no MagicDNS resolver configured"))?,
                 };
-                Ok(Prepared::Forward(endpoint))
+                Ok((Prepared::Forward(endpoint), request))
             }
         }
     }
@@ -186,11 +188,11 @@ impl ConfiguredDns {
                     if !client.ip().is_loopback(){continue;}
                     let query=&buf[..n];
                     let prep=state.lock().unwrap().prepare(query);
-                    if let Ok(prep)=prep {
+                    if let Ok((prep,request))=prep {
                         let socket=udp.clone(); let query=query.to_vec();
                         jobs.spawn(async move {
-                            let reply=prep.finish(&query).await?;
-                            socket.send_to(&udp_reply(&query,reply)?,client).await?;
+                            let reply=prep.finish(&query, &request).await?;
+                            socket.send_to(&udp_reply(&request,reply)?,client).await?;
                             Ok::<_,io::Error>(())
                         });
                     }
@@ -204,8 +206,8 @@ impl ConfiguredDns {
                             let n=stream.read_u16().await? as usize;
                             if !(12..=65507).contains(&n){return Err(invalid("invalid DNS frame length"));}
                             let mut query=vec![0;n]; stream.read_exact(&mut query).await?;
-                            let prep=state.lock().unwrap().prepare(&query)?;
-                            let reply=prep.finish(&query).await?;
+                            let (prep, request)=state.lock().unwrap().prepare(&query)?;
+                            let reply=prep.finish(&query, &request).await?;
                             write_frame(&mut stream,&reply).await
                         }).await.map_err(|_|io::ErrorKind::TimedOut)?
                     });
@@ -220,10 +222,10 @@ enum Prepared {
     Forward(SocketAddr),
 }
 impl Prepared {
-    async fn finish(self, query: &[u8]) -> io::Result<Vec<u8>> {
+    async fn finish(self, query: &[u8], request: &Message) -> io::Result<Vec<u8>> {
         match self {
             Self::Reply(r) => Ok(r),
-            Self::Forward(endpoint) => timeout(Duration::from_secs(2), exchange(endpoint, query))
+            Self::Forward(endpoint) => timeout(Duration::from_secs(2), exchange(endpoint, query, request))
                 .await
                 .map_err(|_| io::ErrorKind::TimedOut)?,
         }
@@ -235,8 +237,7 @@ async fn write_frame(stream: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
         .await?;
     stream.write_all(bytes).await
 }
-fn udp_reply(query: &[u8], reply: Vec<u8>) -> io::Result<Vec<u8>> {
-    let request = Message::from_vec(query).map_err(|_| invalid("invalid DNS question"))?;
+fn udp_reply(request: &Message, reply: Vec<u8>) -> io::Result<Vec<u8>> {
     let limit = request
         .extensions()
         .as_ref()

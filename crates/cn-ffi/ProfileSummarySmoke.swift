@@ -144,7 +144,12 @@ precondition(cn_runtime_memory_warning(runtimeHandle, &evicted) == 0 && evicted 
 precondition(cn_runtime_close(&runtimeHandle) == 0 && runtimeHandle == nil)
 try? FileManager.default.removeItem(atPath: cnrbPath)
 
-let tunProfile = Array("rules: ['MATCH,REJECT']".utf8)
+let tunProfile = Array("""
+dns:
+  nameserver: ['127.0.0.1:5353']
+  direct-nameserver: ['127.0.0.1:5353']
+rules: ['MATCH,REJECT']
+""".utf8)
 var tunHandle = tunProfile.withUnsafeBufferPointer {
     cn_tun_open($0.baseAddress, $0.count, nil, 0, 1500, 0)
 }

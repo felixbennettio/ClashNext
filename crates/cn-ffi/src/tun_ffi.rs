@@ -210,7 +210,7 @@ mod tests {
     #[test]
     fn tun_queue_abi_leaves_outputs_unchanged_and_invalidates_closed_handles() {
         unsafe {
-            let profile = b"rules: ['MATCH,REJECT']";
+            let profile = b"dns:\n  nameserver: ['127.0.0.1:5353']\n  direct-nameserver: ['127.0.0.1:5353']\nrules: ['MATCH,REJECT']\n";
             let mut handle = cn_tun_open(profile.as_ptr(), profile.len(), ptr::null(), 0, 1500, 0);
             assert_ne!(handle, 0);
             let mut data = [7; 1500];

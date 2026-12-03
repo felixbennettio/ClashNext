@@ -49,11 +49,13 @@ enum Command {
     CompileRules(CompileRules),
     /// Convert a static Clash, Surge, or Sing-box profile into Clash YAML or Sing-box JSON.
     Convert(Convert),
+    /// Measure HTTP/HTTPS latency (`ms`) through one or all proxy outbounds in a profile.
+    Delay(Delay),
     /// Serve profile-defined DNS over UDP and TCP on loopback until interrupted.
     Dns {
         #[arg(long)]
         profile: PathBuf,
-        /// Optional additional DER root CA certificate for `tls://` upstreams.
+        /// Optional additional DER root CA certificate for `tls://` / `https://` upstreams.
         #[arg(long)]
         tls_ca_cert: Option<PathBuf>,
     },
@@ -119,6 +121,24 @@ struct Convert {
     #[arg(long)]
     output: Option<PathBuf>,
 }
+
+#[derive(clap::Args)]
+struct Delay {
+    #[arg(long)]
+    profile: PathBuf,
+    #[arg(long, value_enum, default_value = "clash")]
+    format: Format,
+    /// Specific proxy node or group name; probes all proxy nodes when omitted.
+    #[arg(long)]
+    proxy: Option<String>,
+    #[arg(long, default_value = "https://www.gstatic.com/generate_204")]
+    url: String,
+    #[arg(long, default_value_t = 5000)]
+    timeout_ms: u64,
+    #[arg(long)]
+    tls_ca_cert: Option<PathBuf>,
+}
+
 #[derive(clap::Args)]
 struct Proxy {
     #[arg(long)]
@@ -143,11 +163,19 @@ struct Proxy {
     /// Also bind the profile's loopback DNS listener and share its Fake-IP/split-DNS state with the proxy.
     #[arg(long)]
     enable_dns: bool,
-    /// Optional additional DER root CA certificate for `tls://` upstreams.
+    /// Enable bounded non-destructive TLS ClientHello SNI and HTTP Host sniffing on raw-IP connections.
+    #[arg(long)]
+    sniff: bool,
+    /// Optional periodic background health-check interval in seconds (`0` disables periodic probing).
+    #[arg(long, default_value_t = 0)]
+    health_check_interval_secs: u64,
+    /// Optional override URL for periodic background health checks.
+    #[arg(long)]
+    health_check_url: Option<String>,
+    /// Optional additional DER root CA certificate for `tls://` / `https://` upstreams.
     #[arg(long)]
     tls_ca_cert: Option<PathBuf>,
 }
-
 #[derive(Subcommand)]
 enum SyncAction {
     /// Encrypt a local file into a `CNS1` vault and push to a local path or `https://` endpoint.
@@ -384,6 +412,35 @@ fn run() -> Result<Option<Value>, String> {
                 Ok(None)
             }
         }
+        Command::Delay(args) => {
+            let ir = load_ir(args.format, &read_profile(&args.profile)?)?;
+            let roots = load_root_store(args.tls_ca_cert.as_deref())?;
+            let runtime = ProxyRuntime::from_profile_with_roots(&ir, roots).map_err(|e| e.to_string())?;
+            let timeout_dur = Duration::from_millis(args.timeout_ms.clamp(50, 30_000));
+            let targets: Vec<String> = match &args.proxy {
+                Some(name) => vec![name.clone()],
+                None => ir.nodes.iter().map(|n| n.name.clone()).collect(),
+            };
+            let results = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?
+                .block_on(async {
+                    let mut map = serde_json::Map::new();
+                    for name in targets {
+                        match runtime.probe_delay(&name, &args.url, timeout_dur).await {
+                            Ok(ms) => {
+                                map.insert(name, json!({ "ok": true, "delay_ms": ms }));
+                            }
+                            Err(err) => {
+                                map.insert(name, json!({ "ok": false, "error": err.to_string() }));
+                            }
+                        }
+                    }
+                    map
+                });
+            Ok(Some(json!({ "results": results })))
+        }
         Command::Dns {
             profile,
             tls_ca_cert,
@@ -431,15 +488,16 @@ fn run() -> Result<Option<Value>, String> {
                 None => ProxyRuntime::from_profile_with_roots(&ir, roots.clone()),
             }
             .map_err(|e| e.to_string())?;
+            runtime.set_sniff_enabled(args.sniff);
             let shared_dns = if args.enable_dns {
                 let dns = SharedDns::from_config_with_roots(&ir.dns, roots)
                     .map_err(|e| e.to_string())?;
                 runtime.attach_dns(Some(dns.clone()));
                 Some(dns)
             } else {
+            let effective_secret = args
                 None
             };
-            let effective_secret = args
                 .controller_secret
                 .clone()
                 .or_else(|| ir.controller_secret.clone());
@@ -558,6 +616,12 @@ fn run() -> Result<Option<Value>, String> {
                         tokio::spawn(async move {
                             let _ = http_srv.serve(std::future::pending()).await;
                         });
+                    }
+                    if args.health_check_interval_secs > 0 {
+                        runtime.spawn_health_prober(
+                            Duration::from_secs(args.health_check_interval_secs),
+                            args.health_check_url.clone(),
+                        );
                     }
                     if let (Some(dns), Some((udp, tcp, _))) = (shared_dns, dns_pair) {
                         tokio::spawn(async move {

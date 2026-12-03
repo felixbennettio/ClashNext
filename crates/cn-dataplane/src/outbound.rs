@@ -480,12 +480,46 @@ pub(crate) enum GroupStrategy {
     Select { default: String },
     Fallback,
     UrlTest { tolerance_ms: u16 },
+    LoadBalance,
+    SmartEwma { tolerance_ms: u16 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CompiledGroup {
     pub strategy: GroupStrategy,
     pub members: Vec<String>,
+    pub test_url: String,
+}
+
+pub(crate) fn hash_target_addr(target: TargetAddr<'_>) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut h = FNV_OFFSET;
+    match target.host {
+        TargetHost::Ip(IpAddr::V4(v4)) => {
+            for b in v4.octets() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(FNV_PRIME);
+            }
+        }
+        TargetHost::Ip(IpAddr::V6(v6)) => {
+            for b in v6.octets() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(FNV_PRIME);
+            }
+        }
+        TargetHost::Domain(name) => {
+            for b in name.bytes() {
+                h ^= u64::from(b.to_ascii_lowercase());
+                h = h.wrapping_mul(FNV_PRIME);
+            }
+        }
+    }
+    for b in target.port.to_be_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h
 }
 
 impl CompiledGroup {
@@ -515,16 +549,15 @@ impl CompiledGroup {
             GroupKind::UrlTest => GroupStrategy::UrlTest {
                 tolerance_ms: group.tolerance_ms,
             },
-            GroupKind::LoadBalance | GroupKind::SmartEwma => {
-                return Err(ConfigError::new(
-                    format!("{prefix}.type"),
-                    "proxy group type is not supported yet",
-                ))
-            }
+            GroupKind::LoadBalance => GroupStrategy::LoadBalance,
+            GroupKind::SmartEwma => GroupStrategy::SmartEwma {
+                tolerance_ms: group.tolerance_ms,
+            },
         };
         Ok(Self {
             strategy,
             members: group.proxies.clone(),
+            test_url: group.test_url.clone(),
         })
     }
 }
@@ -775,11 +808,51 @@ impl OutboundTable {
         false
     }
 
+    pub fn has_target(&self, name: &str) -> bool {
+        self.nodes.contains_key(name) || self.groups.contains_key(name)
+    }
+
     pub(crate) fn proxy_node_names(&self) -> impl Iterator<Item = &str> {
         self.nodes
             .iter()
             .filter_map(|(name, action)| action.upstream_endpoint().map(|_| name.as_str()))
     }
+
+    /// Collects leaf proxy nodes referenced by automated health groups (`Fallback`,
+    /// `UrlTest`, `LoadBalance`, `SmartEwma`) paired with their configured `test_url`.
+    pub(crate) fn auto_probe_targets(&self) -> BTreeMap<String, String> {
+        let mut targets = BTreeMap::new();
+        for group in self.groups.values() {
+            if matches!(group.strategy, GroupStrategy::Select { .. }) {
+                continue;
+            }
+            self.collect_group_leaf_nodes(&group.members, &group.test_url, 0, &mut targets);
+        }
+        targets
+    }
+
+    fn collect_group_leaf_nodes(
+        &self,
+        members: &[String],
+        test_url: &str,
+        depth: usize,
+        out: &mut BTreeMap<String, String>,
+    ) {
+        if depth > MAX_GROUP_DEPTH {
+            return;
+        }
+        for member in members {
+            if let Some(action) = self.nodes.get(member) {
+                if action.upstream_endpoint().is_some() {
+                    out.entry(member.clone())
+                        .or_insert_with(|| test_url.to_owned());
+                }
+            } else if let Some(sub) = self.groups.get(member) {
+                self.collect_group_leaf_nodes(&sub.members, test_url, depth + 1, out);
+            }
+        }
+    }
+
     pub(crate) fn default_selections(&self) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
         for (name, group) in &self.groups {
@@ -789,7 +862,6 @@ impl OutboundTable {
         }
         out
     }
-
     pub(crate) fn validate_selection(
         &self,
         group_name: &str,
@@ -846,6 +918,7 @@ impl OutboundTable {
                         "active_connections": ns.active_connections,
                         "success_count": ns.success_count,
                         "failure_count": ns.failure_count,
+                        "ewma_delay": ns.ewma_rtt_ms,
                         "history": history,
                     }),
                 );
@@ -892,6 +965,22 @@ impl OutboundTable {
                         .unwrap_or_else(|| group.members[0].clone());
                     ("URLTest", cur)
                 }
+                GroupStrategy::LoadBalance => {
+                    let cur = self
+                        .resolve_candidates(name, selections, telemetry)
+                        .first()
+                        .map(|(n, _)| (*n).to_owned())
+                        .unwrap_or_else(|| group.members[0].clone());
+                    ("LoadBalance", cur)
+                }
+                GroupStrategy::SmartEwma { .. } => {
+                    let cur = self
+                        .resolve_candidates(name, selections, telemetry)
+                        .first()
+                        .map(|(n, _)| (*n).to_owned())
+                        .unwrap_or_else(|| group.members[0].clone());
+                    ("SmartEWMA", cur)
+                }
             };
             map.insert(
                 name.clone(),
@@ -912,17 +1001,37 @@ impl OutboundTable {
         selections: &BTreeMap<String, String>,
         telemetry: &Telemetry,
     ) -> Vec<(&'a str, &'a RouteAction)> {
+        self.resolve_candidates_hashed(target, selections, telemetry, 0)
+    }
+
+    pub(crate) fn resolve_candidates_hashed<'a>(
+        &'a self,
+        target: &'a str,
+        selections: &BTreeMap<String, String>,
+        telemetry: &Telemetry,
+        hash_key: u64,
+    ) -> Vec<(&'a str, &'a RouteAction)> {
         let mut out = Vec::new();
         let mut seen_leaves = HashSet::new();
-        self.collect_candidates(target, selections, telemetry, 0, &mut seen_leaves, &mut out);
+        self.collect_candidates(
+            target,
+            selections,
+            telemetry,
+            hash_key,
+            0,
+            &mut seen_leaves,
+            &mut out,
+        );
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_candidates<'a>(
         &'a self,
         target: &'a str,
         selections: &BTreeMap<String, String>,
         telemetry: &Telemetry,
+        hash_key: u64,
         depth: usize,
         seen_leaves: &mut HashSet<&'a str>,
         out: &mut Vec<(&'a str, &'a RouteAction)>,
@@ -950,6 +1059,7 @@ impl OutboundTable {
                         member.as_str(),
                         selections,
                         telemetry,
+                        hash_key,
                         depth + 1,
                         seen_leaves,
                         out,
@@ -971,32 +1081,64 @@ impl OutboundTable {
                         member,
                         selections,
                         telemetry,
+                        hash_key,
                         depth + 1,
                         seen_leaves,
                         out,
                     );
                 }
             }
-            GroupStrategy::UrlTest { tolerance_ms } => {
+            GroupStrategy::LoadBalance => {
+                let mut healthy_members = Vec::with_capacity(group.members.len());
+                let mut unhealthy_members = Vec::new();
+                for member in &group.members {
+                    if self.member_looks_healthy(member, selections, telemetry, depth + 1) {
+                        healthy_members.push(member.as_str());
+                    } else {
+                        unhealthy_members.push(member.as_str());
+                    }
+                }
+                if !healthy_members.is_empty() {
+                    let shift = (hash_key as usize) % healthy_members.len();
+                    healthy_members.rotate_left(shift);
+                }
+                for member in healthy_members.into_iter().chain(unhealthy_members) {
+                    self.collect_candidates(
+                        member,
+                        selections,
+                        telemetry,
+                        hash_key,
+                        depth + 1,
+                        seen_leaves,
+                        out,
+                    );
+                }
+            }
+            GroupStrategy::UrlTest { tolerance_ms } | GroupStrategy::SmartEwma { tolerance_ms } => {
+                let use_ewma = matches!(group.strategy, GroupStrategy::SmartEwma { .. });
                 let mut annotated: Vec<(usize, &str, bool, Option<u64>)> = group
                     .members
                     .iter()
                     .enumerate()
                     .map(|(idx, m)| {
-                        let (healthy, rtt) =
-                            self.member_health_and_rtt(m, selections, telemetry, depth + 1);
-                        (idx, m.as_str(), healthy, rtt)
+                        let (healthy, metric) = if use_ewma {
+                            self.member_smart_score(m, selections, telemetry, depth + 1)
+                        } else {
+                            self.member_health_and_rtt(m, selections, telemetry, depth + 1)
+                        };
+                        (idx, m.as_str(), healthy, metric)
                     })
                     .collect();
-                let min_rtt = annotated
+                let min_metric = annotated
                     .iter()
                     .filter(|(_, _, healthy, _)| *healthy)
-                    .filter_map(|(_, _, _, rtt)| *rtt)
+                    .filter_map(|(_, _, _, m)| *m)
                     .min();
-                let threshold = min_rtt.map(|best| best.saturating_add(u64::from(*tolerance_ms)));
-                annotated.sort_by_key(|&(idx, _, healthy, rtt)| {
+                let threshold =
+                    min_metric.map(|best| best.saturating_add(u64::from(*tolerance_ms)));
+                annotated.sort_by_key(|&(idx, _, healthy, metric)| {
                     let health_rank = u8::from(!healthy);
-                    let tier_and_rtt = match (threshold, rtt) {
+                    let tier_and_rtt = match (threshold, metric) {
                         (Some(limit), Some(ms)) if ms <= limit => (0u8, 0u64),
                         (Some(_), Some(ms)) => (1u8, ms),
                         (_, None) => (2u8, u64::MAX),
@@ -1009,6 +1151,7 @@ impl OutboundTable {
                         member,
                         selections,
                         telemetry,
+                        hash_key,
                         depth + 1,
                         seen_leaves,
                         out,
@@ -1067,7 +1210,10 @@ impl OutboundTable {
                     .unwrap_or(default);
                 self.member_health_and_rtt(chosen, selections, telemetry, depth + 1)
             }
-            GroupStrategy::Fallback | GroupStrategy::UrlTest { .. } => {
+            GroupStrategy::Fallback
+            | GroupStrategy::UrlTest { .. }
+            | GroupStrategy::LoadBalance
+            | GroupStrategy::SmartEwma { .. } => {
                 let mut any_healthy = false;
                 let mut best_rtt: Option<u64> = None;
                 for sub in &group.members {
@@ -1080,6 +1226,65 @@ impl OutboundTable {
                     }
                 }
                 (any_healthy, best_rtt)
+            }
+        }
+    }
+
+    fn member_smart_score(
+        &self,
+        member: &str,
+        selections: &BTreeMap<String, String>,
+        telemetry: &Telemetry,
+        depth: usize,
+    ) -> (bool, Option<u64>) {
+        if depth > MAX_GROUP_DEPTH {
+            return (false, None);
+        }
+        if let Some(action) = self.nodes.get(member) {
+            return match action.upstream_endpoint() {
+                None => (true, Some(0)),
+                Some(UpstreamEndpoint::Direct(_)) => telemetry.node_smart_score(member),
+                Some(UpstreamEndpoint::Detour { via, .. }) => {
+                    let (self_healthy, self_score) = telemetry.node_smart_score(member);
+                    let (via_healthy, via_score) =
+                        self.member_smart_score(via, selections, telemetry, depth + 1);
+                    let combined = match (self_score, via_score) {
+                        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    (self_healthy && via_healthy, combined)
+                }
+            };
+        }
+        let Some(group) = self.groups.get(member) else {
+            return (false, None);
+        };
+        match &group.strategy {
+            GroupStrategy::Select { default } => {
+                let chosen = selections
+                    .get(member)
+                    .filter(|m| group.members.contains(m))
+                    .unwrap_or(default);
+                self.member_smart_score(chosen, selections, telemetry, depth + 1)
+            }
+            GroupStrategy::Fallback
+            | GroupStrategy::UrlTest { .. }
+            | GroupStrategy::LoadBalance
+            | GroupStrategy::SmartEwma { .. } => {
+                let mut any_healthy = false;
+                let mut best_score: Option<u64> = None;
+                for sub in &group.members {
+                    let (h, s) = self.member_smart_score(sub, selections, telemetry, depth + 1);
+                    if h {
+                        any_healthy = true;
+                        if let Some(ms) = s {
+                            best_score = Some(best_score.map_or(ms, |cur| cur.min(ms)));
+                        }
+                    }
+                }
+                (any_healthy, best_score)
             }
         }
     }

@@ -309,3 +309,134 @@ fn dot_tls_upstream_serves_encrypted_queries_in_cli_process() {
     );
     dot_thread.join().unwrap();
 }
+
+#[test]
+fn doh_https_upstream_serves_encrypted_queries_in_cli_process() {
+    use cn_dns::test_pki::issue_localhost_chain;
+    use hickory_proto::{
+        op::{Message, MessageType},
+        rr::{rdata::A, RData, Record},
+        serialize::binary::{BinDecodable, BinDecoder},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::TlsAcceptor;
+
+    let chain = issue_localhost_chain("doh.cli.test", [53u8; 32], [63u8; 32]);
+    let ca_file =
+        std::env::temp_dir().join(format!("clashnext-doh-ca-{}.der", std::process::id()));
+    fs::write(&ca_file, &chain.ca_der).unwrap();
+    struct CaGuard(PathBuf);
+    impl Drop for CaGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let _ca_guard = CaGuard(ca_file.clone());
+
+    let domestic = socket();
+    domestic.set_nonblocking(true).unwrap();
+    let doh_std = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    doh_std.set_nonblocking(true).unwrap();
+    let doh_addr = doh_std.local_addr().unwrap();
+    let server_cfg = chain.server_config();
+
+    let doh_thread = thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(doh_std).unwrap();
+            let acceptor = TlsAcceptor::from(server_cfg);
+            let (tcp, _) = tokio::time::timeout(WAIT, listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 512];
+            let head_end = loop {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                let n = tls.read(&mut chunk).await.unwrap();
+                raw.extend_from_slice(&chunk[..n]);
+            };
+            let head = std::str::from_utf8(&raw[..head_end]).unwrap();
+            assert!(head.starts_with("POST /dns-query HTTP/1.1\r\n"));
+            let clen: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length: "))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let mut qbuf = raw[head_end..].to_vec();
+            while qbuf.len() < clen {
+                let n = tls.read(&mut chunk).await.unwrap();
+                qbuf.extend_from_slice(&chunk[..n]);
+            }
+            let mut dec = BinDecoder::new(&qbuf[..clen]);
+            let req = Message::read(&mut dec).unwrap();
+            let mut resp = Message::new();
+            resp.set_id(req.id())
+                .set_message_type(MessageType::Response)
+                .set_recursion_desired(req.recursion_desired())
+                .set_recursion_available(true)
+                .add_query(req.queries()[0].clone())
+                .add_answer(Record::from_rdata(
+                    req.queries()[0].name().clone(),
+                    60,
+                    RData::A(A(Ipv4Addr::new(198, 51, 100, 99))),
+                ));
+            let bytes = resp.to_vec().unwrap();
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            );
+            tls.write_all(http_resp.as_bytes()).await.unwrap();
+            tls.write_all(&bytes).await.unwrap();
+            tls.flush().await.unwrap();
+            let _ = tls.shutdown().await;
+        });
+    });
+
+    let cfg = profile(
+        "doh",
+        &format!(
+            "dns:\n  enable: true\n  listen: 127.0.0.1:0\n  enhanced-mode: redir-host\n  nameserver: ['https://{doh_addr}/dns-query#doh.cli.test']\n  direct-nameserver: ['{}']\n",
+            domestic.local_addr().unwrap()
+        ),
+    );
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_cn"))
+            .args(["dns", "--profile"])
+            .arg(&cfg.0)
+            .arg("--tls-ca-cert")
+            .arg(&ca_file)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = server.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(BufReader::new(stdout).lines().next());
+    });
+    let ready = rx.recv_timeout(WAIT).unwrap().unwrap().unwrap();
+    let info: serde_json::Value = serde_json::from_str(&ready).unwrap();
+    let addr: SocketAddr = info["listening"].as_str().unwrap().parse().unwrap();
+
+    let client = socket();
+    client.connect(addr).unwrap();
+    let q = query("doh.example.org", 1);
+    client.send(&q).unwrap();
+    let mut buf = [0u8; 512];
+    let n = client.recv(&mut buf).unwrap();
+    assert_eq!(&buf[n - 4..n], &[198, 51, 100, 99]);
+    assert_eq!(
+        domestic.recv(&mut [0u8; 16]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    doh_thread.join().unwrap();
+}

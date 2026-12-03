@@ -12,12 +12,13 @@
 pub mod controller;
 pub mod outbound;
 pub mod packet;
+pub mod prober;
 pub mod protocols;
 pub mod runtime;
+pub mod sniff;
 pub mod telemetry;
 pub mod udp;
 pub mod ws;
-
 use cn_rules::RuleTable;
 use outbound::OutboundTable;
 use protocols::{BoxStream, PrefixedStream};
@@ -221,10 +222,16 @@ async fn serve_client(
             mut upstream,
         }))) => {
             let prefixed = PrefixedStream::new(initial_client_bytes, client);
-            let mut counted_client = runtime.telemetry().wrap_client_stream(prefixed);
-            // EOF shuts down the opposite write half while the reverse copy continues.
-            let _ = copy_bidirectional(&mut counted_client, &mut upstream).await;
+            let mut counted_client = guard.wrap_session_stream(prefixed);
+            let mut cancel_rx = guard.cancel_receiver();
+            // EOF shuts down the opposite write half while the reverse copy continues;
+            // controller `DELETE /connections` cancels the relay immediately.
+            tokio::select! {
+                _ = copy_bidirectional(&mut counted_client, &mut upstream) => {}
+                _ = cancel_rx.changed() => {}
+            }
             let _ = counted_client.shutdown().await;
+            let _ = upstream.shutdown().await;
         }
         Ok(Ok(Some(SessionMode::UdpAssociate { udp_relay }))) => {
             serve_udp_association(&mut client, udp_relay, &runtime, limits.handshake_timeout)
@@ -379,17 +386,39 @@ async fn handshake_socks5(
 
     match read_request(client).await? {
         Ok(Socks5Command::Connect(request)) => {
-            match runtime.connect_request(request, src_port, guard).await {
-                Ok((upstream, local)) => {
-                    send_reply(client, Reply::Succeeded, local).await?;
-                    Ok(Some(SessionMode::Stream {
-                        initial_client_bytes: Vec::new(),
+            let should_sniff = runtime.sniff_enabled()
+                && matches!(&request.host, Host::Ip(ip) if !runtime.is_fake_ip(*ip));
+            if should_sniff {
+                send_reply(client, Reply::Succeeded, None).await?;
+                let (peeked, sniffed) = sniff::peek_and_sniff(
+                    client,
+                    sniff::DEFAULT_SNIFF_MAX_BYTES,
+                    sniff::DEFAULT_SNIFF_TIMEOUT,
+                )
+                .await?;
+                match runtime
+                    .connect_request_with_sniff(request, sniffed.as_deref(), src_port, guard)
+                    .await
+                {
+                    Ok((upstream, _)) => Ok(Some(SessionMode::Stream {
+                        initial_client_bytes: peeked,
                         upstream,
-                    }))
+                    })),
+                    Err(_) => Ok(None),
                 }
-                Err(reply) => {
-                    send_reply(client, reply, None).await?;
-                    Ok(None)
+            } else {
+                match runtime.connect_request(request, src_port, guard).await {
+                    Ok((upstream, local)) => {
+                        send_reply(client, Reply::Succeeded, local).await?;
+                        Ok(Some(SessionMode::Stream {
+                            initial_client_bytes: Vec::new(),
+                            upstream,
+                        }))
+                    }
+                    Err(reply) => {
+                        send_reply(client, reply, None).await?;
+                        Ok(None)
+                    }
                 }
             }
         }
@@ -457,20 +486,65 @@ async fn handshake_http(
 
     match parsed {
         ParsedHttpProxy::Connect { request, leftover } => {
-            match runtime.connect_request(request, src_port, guard).await {
-                Ok((upstream, _)) => {
-                    client
-                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                        .await?;
-                    client.flush().await?;
-                    Ok(Some(SessionMode::Stream {
-                        initial_client_bytes: leftover,
-                        upstream,
-                    }))
+            let is_raw_ip = matches!(&request.host, Host::Ip(ip) if !runtime.is_fake_ip(*ip));
+            if is_raw_ip && !leftover.is_empty() {
+                let sniffed = sniff::sniff_domain(&leftover);
+                match runtime
+                    .connect_request_with_sniff(request, sniffed.as_deref(), src_port, guard)
+                    .await
+                {
+                    Ok((upstream, _)) => {
+                        client
+                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .await?;
+                        client.flush().await?;
+                        Ok(Some(SessionMode::Stream {
+                            initial_client_bytes: leftover,
+                            upstream,
+                        }))
+                    }
+                    Err(reply) => {
+                        let _ = send_http_error(client, http_status_for_reply(reply)).await;
+                        Ok(None)
+                    }
                 }
-                Err(reply) => {
-                    let _ = send_http_error(client, http_status_for_reply(reply)).await;
-                    Ok(None)
+            } else if is_raw_ip && runtime.sniff_enabled() {
+                client
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await?;
+                client.flush().await?;
+                let (peeked, sniffed) = sniff::peek_and_sniff(
+                    client,
+                    sniff::DEFAULT_SNIFF_MAX_BYTES,
+                    sniff::DEFAULT_SNIFF_TIMEOUT,
+                )
+                .await?;
+                match runtime
+                    .connect_request_with_sniff(request, sniffed.as_deref(), src_port, guard)
+                    .await
+                {
+                    Ok((upstream, _)) => Ok(Some(SessionMode::Stream {
+                        initial_client_bytes: peeked,
+                        upstream,
+                    })),
+                    Err(_) => Ok(None),
+                }
+            } else {
+                match runtime.connect_request(request, src_port, guard).await {
+                    Ok((upstream, _)) => {
+                        client
+                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .await?;
+                        client.flush().await?;
+                        Ok(Some(SessionMode::Stream {
+                            initial_client_bytes: leftover,
+                            upstream,
+                        }))
+                    }
+                    Err(reply) => {
+                        let _ = send_http_error(client, http_status_for_reply(reply)).await;
+                        Ok(None)
+                    }
                 }
             }
         }

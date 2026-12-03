@@ -1,6 +1,6 @@
 //! Loopback Clash-compatible HTTP/1.1 REST controller with constant-time Bearer `secret` auth.
 
-use crate::{outbound::SelectionError, runtime::ProxyRuntime};
+use crate::{outbound::SelectionError, prober::ProbeError, runtime::ProxyRuntime};
 use cn_ir::{clash::import_clash_yaml, singbox::import_singbox_json, surge::import_surge_conf};
 use percent_encoding::percent_decode_str;
 use ring::constant_time::verify_slices_are_equal;
@@ -23,7 +23,7 @@ use tokio::{
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(32);
 
 #[derive(Clone, Debug, Default)]
 pub struct ControllerConfig {
@@ -112,6 +112,7 @@ impl HttpControllerServer {
 struct HttpRequest {
     method: String,
     path: String,
+    query: Option<String>,
     auth_header: Option<String>,
     body: Vec<u8>,
 }
@@ -148,7 +149,7 @@ async fn handle_connection(
             }
         }
 
-        let (status, body) = dispatch_request(&req, &runtime, &config);
+        let (status, body) = dispatch_request(&req, &runtime, &config).await;
         let _ = write_json_response(&mut stream, status, body.as_ref()).await;
     })
     .await;
@@ -237,10 +238,14 @@ async fn read_http_request(
         }
     }
 
-    let path = raw_target.split('?').next().unwrap_or(raw_target).to_owned();
+    let (path_part, query_part) = match raw_target.split_once('?') {
+        Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
+        None => (raw_target.to_owned(), None),
+    };
     Ok(Some(HttpRequest {
         method,
-        path,
+        path: path_part,
+        query: query_part,
         auth_header,
         body,
     }))
@@ -272,7 +277,33 @@ async fn write_json_response(
     stream.shutdown().await
 }
 
-fn dispatch_request(
+fn parse_query_params(raw: Option<&str>) -> (Option<String>, Option<u64>) {
+    let Some(qs) = raw else {
+        return (None, None);
+    };
+    let mut url_param = None;
+    let mut timeout_ms = None;
+    for pair in qs.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == "url" {
+            if let Ok(decoded) = percent_decode_str(v).decode_utf8() {
+                if !decoded.is_empty() {
+                    url_param = Some(decoded.into_owned());
+                }
+            }
+        } else if k == "timeout" {
+            if let Ok(ms) = v.parse::<u64>() {
+                timeout_ms = Some(ms.clamp(50, 30_000));
+            }
+        }
+    }
+    (url_param, timeout_ms)
+}
+
+async fn dispatch_request(
     req: &HttpRequest,
     runtime: &ProxyRuntime,
     config: &ControllerConfig,
@@ -291,6 +322,41 @@ fn dispatch_request(
                 "proxies": runtime.proxies_json(),
             })),
         ),
+        ("GET", p) if p.starts_with("/proxies/") && p.ends_with("/delay") => {
+            let inner = &p["/proxies/".len()..p.len() - "/delay".len()];
+            if inner.is_empty() {
+                return ("400 Bad Request", Some(json!({"message": "Missing proxy name"})));
+            }
+            let Ok(name) = percent_decode_str(inner).decode_utf8() else {
+                return ("400 Bad Request", Some(json!({"message": "Invalid proxy name"})));
+            };
+            let (url_opt, timeout_opt) = parse_query_params(req.query.as_deref());
+            let probe_url = url_opt
+                .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string());
+            let timeout_ms = timeout_opt.unwrap_or(5_000);
+            match runtime
+                .probe_delay(&name, &probe_url, Duration::from_millis(timeout_ms))
+                .await
+            {
+                Ok(ms) => ("200 OK", Some(json!({ "delay": ms }))),
+                Err(ProbeError::UnknownTarget(_)) => (
+                    "404 Not Found",
+                    Some(json!({ "message": "Proxy not found" })),
+                ),
+                Err(ProbeError::InvalidUrl(reason)) => (
+                    "400 Bad Request",
+                    Some(json!({ "message": reason })),
+                ),
+                Err(ProbeError::TimedOut) => (
+                    "504 Gateway Timeout",
+                    Some(json!({ "message": "Request Timeout" })),
+                ),
+                Err(err) => (
+                    "502 Bad Gateway",
+                    Some(json!({ "message": err.to_string() })),
+                ),
+            }
+        }
         ("GET", p) if p.starts_with("/proxies/") => {
             let raw_name = &p["/proxies/".len()..];
             let Ok(name) = percent_decode_str(raw_name).decode_utf8() else {
@@ -340,8 +406,46 @@ fn dispatch_request(
                 })),
             )
         }
-        ("GET", "/traffic") | ("GET", "/connections") => {
+        ("GET", "/traffic") => {
             let snap = runtime.snapshot();
+            let win = runtime.sample_traffic();
+            (
+                "200 OK",
+                Some(json!({
+                    "up": win.up_bps,
+                    "down": win.down_bps,
+                    "uploadTotal": snap.bytes_uploaded,
+                    "downloadTotal": snap.bytes_downloaded,
+                    "activeConnections": snap.active_connections,
+                    "totalConnections": snap.total_connections,
+                    "rejectedConnections": snap.rejected_connections,
+                    "history": win.history,
+                })),
+            )
+        }
+        ("GET", "/connections") => {
+            let snap = runtime.snapshot();
+            let conns: Vec<Value> = runtime
+                .active_connections()
+                .into_iter()
+                .map(|c| {
+                    json!({
+                        "id": c.id.to_string(),
+                        "upload": c.upload,
+                        "download": c.download,
+                        "start": c.started_unix_ms,
+                        "chains": c.chains,
+                        "rule": c.rule,
+                        "metadata": {
+                            "network": c.network,
+                            "host": c.host,
+                            "destinationIP": c.destination_ip.unwrap_or_default(),
+                            "destinationPort": c.destination_port.to_string(),
+                            "sourcePort": c.source_port.to_string(),
+                        },
+                    })
+                })
+                .collect();
             (
                 "200 OK",
                 Some(json!({
@@ -350,8 +454,24 @@ fn dispatch_request(
                     "activeConnections": snap.active_connections,
                     "totalConnections": snap.total_connections,
                     "rejectedConnections": snap.rejected_connections,
+                    "connections": conns,
                 })),
             )
+        }
+        ("DELETE", "/connections") => {
+            runtime.close_all_connections();
+            ("204 No Content", None)
+        }
+        ("DELETE", p) if p.starts_with("/connections/") => {
+            let id_raw = &p["/connections/".len()..];
+            let Ok(id) = id_raw.parse::<u64>() else {
+                return ("400 Bad Request", Some(json!({"message": "Invalid connection ID"})));
+            };
+            if runtime.close_connection(id) {
+                ("204 No Content", None)
+            } else {
+                ("404 Not Found", Some(json!({"message": "Connection not found"})))
+            }
         }
         ("PUT", "/configs") => handle_reload_configs(&req.body, runtime, config),
         ("POST", "/memory-warning") => {

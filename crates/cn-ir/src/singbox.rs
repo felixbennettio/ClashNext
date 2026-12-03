@@ -1,0 +1,1327 @@
+//! Bidirectional Sing-box JSON importer and exporter for [`IrProfile`].
+
+use crate::{
+    clash::{validate_outbounds, ImportError},
+    export::ExportError,
+    model::*,
+};
+use ipnet::IpNet;
+use serde::de::DeserializeOwned;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap};
+
+type ImportResult<T> = Result<T, ImportError>;
+
+fn import_err(path: impl Into<String>, reason: &'static str) -> ImportError {
+    ImportError {
+        path: path.into(),
+        reason,
+    }
+}
+
+struct JsonFields {
+    path: String,
+    map: Map<String, Value>,
+}
+
+impl JsonFields {
+    fn optional<T: DeserializeOwned>(&mut self, key: &str) -> ImportResult<Option<T>> {
+        self.map
+            .remove(key)
+            .map(|v| {
+                serde_json::from_value(v)
+                    .map_err(|_| import_err(format!("{}.{key}", self.path), "invalid value"))
+            })
+            .transpose()
+    }
+
+    fn required<T: DeserializeOwned>(&mut self, key: &str) -> ImportResult<T> {
+        self.optional(key)?
+            .ok_or_else(|| import_err(format!("{}.{key}", self.path), "missing field"))
+    }
+
+    fn text(&mut self, key: &str) -> ImportResult<String> {
+        let value: String = self.required(key)?;
+        if value.trim().is_empty() {
+            return Err(import_err(
+                format!("{}.{key}", self.path),
+                "must not be blank",
+            ));
+        }
+        Ok(value)
+    }
+
+    fn finish(&self) -> ImportResult<()> {
+        if self.map.is_empty() {
+            Ok(())
+        } else {
+            Err(import_err(&self.path, "contains unsupported options"))
+        }
+    }
+}
+
+/// Imports the static Sing-box JSON configuration subset (`log`, `inbounds`, `outbounds`, `route`)
+/// into [`IrProfile`]. Unknown or unrepresentable fields fail explicitly rather than altering routing silently.
+pub fn import_singbox_json(input: &str) -> ImportResult<IrProfile> {
+    let root_val: Value =
+        serde_json::from_str(input).map_err(|_| import_err("JSON", "invalid JSON document"))?;
+    let Value::Object(map) = root_val else {
+        return Err(import_err("JSON", "expected top-level JSON object"));
+    };
+    let mut root = JsonFields {
+        path: "config".into(),
+        map,
+    };
+
+    let mut profile = IrProfile::default();
+
+    if let Some(log_map) = root.optional::<Map<String, Value>>("log")? {
+        let mut log = JsonFields {
+            path: "config.log".into(),
+            map: log_map,
+        };
+        if let Some(level) = log.optional::<String>("level")? {
+            profile.log_level = level;
+        }
+        let _ = log.optional::<bool>("timestamp")?;
+        let _ = log.optional::<bool>("disabled")?;
+        log.finish()?;
+    }
+
+    if let Some(inbounds) = root.optional::<Vec<Map<String, Value>>>("inbounds")? {
+        for (i, map) in inbounds.into_iter().enumerate() {
+            let mut inb = JsonFields {
+                path: format!("inbounds[{i}]"),
+                map,
+            };
+            let kind = inb.text("type")?;
+            let _ = inb.optional::<String>("tag")?;
+            match kind.as_str() {
+                "mixed" | "socks" | "http" => {
+                    if let Some(listen) = inb.optional::<String>("listen")? {
+                        profile.allow_lan = matches!(listen.as_str(), "0.0.0.0" | "::");
+                    }
+                    if let Some(port) = inb.optional::<u16>("listen_port")? {
+                        profile.mixed_port = port;
+                    }
+                    inb.finish()?;
+                }
+                _ => {
+                    return Err(import_err(
+                        format!("inbounds[{i}].type"),
+                        "unsupported Sing-box inbound type",
+                    ))
+                }
+            }
+        }
+    }
+
+    let builtin_count = profile.nodes.len();
+    let mut names: HashMap<String, usize> = profile
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.name.clone(), i))
+        .collect();
+
+    let mut raw_groups = Vec::new();
+    let mut seen_builtin_direct = false;
+    let mut seen_builtin_reject = false;
+
+    if let Some(outbounds) = root.optional::<Vec<Map<String, Value>>>("outbounds")? {
+        for (i, map) in outbounds.into_iter().enumerate() {
+            let path = format!("outbounds[{i}]");
+            let mut f = JsonFields {
+                path: path.clone(),
+                map,
+            };
+            let kind = f.text("type")?;
+            let tag = f.text("tag")?;
+            match kind.as_str() {
+                "direct" => {
+                    f.finish()?;
+                    if tag == "DIRECT" {
+                        if seen_builtin_direct {
+                            return Err(import_err(format!("{path}.tag"), "duplicate tag"));
+                        }
+                        seen_builtin_direct = true;
+                    } else {
+                        let mut node = OutboundNode::direct();
+                        node.name = tag.clone();
+                        let id = names.len();
+                        if names.insert(tag, id).is_some() {
+                            return Err(import_err(format!("{path}.tag"), "duplicate tag"));
+                        }
+                        profile.nodes.push(node);
+                    }
+                }
+                "block" => {
+                    f.finish()?;
+                    if tag == "REJECT" {
+                        if seen_builtin_reject {
+                            return Err(import_err(format!("{path}.tag"), "duplicate tag"));
+                        }
+                        seen_builtin_reject = true;
+                    } else {
+                        let mut node = OutboundNode::reject();
+                        node.name = tag.clone();
+                        let id = names.len();
+                        if names.insert(tag, id).is_some() {
+                            return Err(import_err(format!("{path}.tag"), "duplicate tag"));
+                        }
+                        profile.nodes.push(node);
+                    }
+                }
+                "selector" | "urltest" => {
+                    let group = parse_singbox_group(&kind, tag, &mut f)?;
+                    f.finish()?;
+                    raw_groups.push((path, group));
+                }
+                _ => {
+                    let node = parse_singbox_node(&kind, tag.clone(), &mut f)?;
+                    f.finish()?;
+                    let id = names.len();
+                    if names.insert(tag, id).is_some() {
+                        return Err(import_err(format!("{path}.tag"), "duplicate or reserved tag"));
+                    }
+                    profile.nodes.push(node);
+                }
+            }
+        }
+    }
+
+    for (path, group) in raw_groups {
+        let id = names.len();
+        if names.insert(group.name.clone(), id).is_some() {
+            return Err(import_err(format!("{path}.tag"), "duplicate or reserved tag"));
+        }
+        profile.groups.push(group);
+    }
+
+    if let Some(route_map) = root.optional::<Map<String, Value>>("route")? {
+        let mut route = JsonFields {
+            path: "route".into(),
+            map: route_map,
+        };
+        let mut compiled_rules = Vec::new();
+        if let Some(rules) = route.optional::<Vec<Map<String, Value>>>("rules")? {
+            for (i, rmap) in rules.into_iter().enumerate() {
+                parse_singbox_rule(rmap, &format!("route.rules[{i}]"), &mut compiled_rules)?;
+            }
+        }
+        if let Some(final_tag) = route.optional::<String>("final")? {
+            if final_tag.trim().is_empty() {
+                return Err(import_err("route.final", "must not be blank"));
+            }
+            compiled_rules.push(RuleSpec {
+                rule_type: RuleType::Match,
+                payload: String::new(),
+                target: final_tag,
+                no_resolve: false,
+            });
+        }
+        route.finish()?;
+        profile.rules = compiled_rules;
+    }
+
+    root.finish()?;
+    validate_outbounds(&profile, &names, builtin_count)?;
+    for (i, r) in profile.rules.iter().enumerate() {
+        if !names.contains_key(&r.target) {
+            return Err(import_err(
+                format!("route.rules[{i}]"),
+                "unknown route target",
+            ));
+        }
+    }
+    Ok(profile)
+}
+
+fn parse_singbox_group(
+    kind: &str,
+    tag: String,
+    f: &mut JsonFields,
+) -> ImportResult<OutboundGroup> {
+    let proxies: Vec<String> = f.required("outbounds")?;
+    if proxies.is_empty() {
+        return Err(import_err(
+            format!("{}.outbounds", f.path),
+            "expected at least one outbound member",
+        ));
+    }
+    match kind {
+        "selector" => {
+            let selected = f.optional::<String>("default")?;
+            if let Some(sel) = &selected {
+                if !proxies.contains(sel) {
+                    return Err(import_err(
+                        format!("{}.default", f.path),
+                        "default member is not in outbounds",
+                    ));
+                }
+            }
+            let _ = f.optional::<bool>("interrupt_exist_connections")?;
+            Ok(OutboundGroup {
+                name: tag,
+                kind: GroupKind::Select,
+                proxies,
+                test_url: default_probe_url(),
+                interval_secs: default_probe_interval(),
+                tolerance_ms: default_tolerance(),
+                selected,
+            })
+        }
+        "urltest" => {
+            let test_url = f.optional("url")?.unwrap_or_else(default_probe_url);
+            let interval_secs = match f.optional::<String>("interval")? {
+                Some(raw) => parse_duration_secs(&raw)
+                    .ok_or_else(|| import_err(format!("{}.interval", f.path), "invalid duration"))?,
+                None => default_probe_interval(),
+            };
+            let tolerance_ms = f.optional("tolerance")?.unwrap_or_else(default_tolerance);
+            let _ = f.optional::<bool>("interrupt_exist_connections")?;
+            Ok(OutboundGroup {
+                name: tag,
+                kind: GroupKind::UrlTest,
+                proxies,
+                test_url,
+                interval_secs,
+                tolerance_ms,
+                selected: None,
+            })
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn parse_duration_secs(raw: &str) -> Option<u32> {
+    if let Some(s) = raw.strip_suffix('s') {
+        s.parse().ok()
+    } else if let Some(m) = raw.strip_suffix('m') {
+        m.parse::<u32>().ok()?.checked_mul(60)
+    } else if let Some(h) = raw.strip_suffix('h') {
+        h.parse::<u32>().ok()?.checked_mul(3600)
+    } else {
+        raw.parse().ok()
+    }
+}
+
+fn parse_singbox_tls(f: &mut JsonFields, mandatory: bool) -> ImportResult<Option<TlsOpts>> {
+    let Some(map) = f.optional::<Map<String, Value>>("tls")? else {
+        if mandatory {
+            return Err(import_err(
+                format!("{}.tls", f.path),
+                "TLS is required for this protocol",
+            ));
+        }
+        return Ok(None);
+    };
+    let mut tf = JsonFields {
+        path: format!("{}.tls", f.path),
+        map,
+    };
+    let enabled = tf.optional::<bool>("enabled")?.unwrap_or(true);
+    if mandatory && !enabled {
+        return Err(import_err(&tf.path, "TLS cannot be disabled for this protocol"));
+    }
+    if !enabled {
+        tf.finish()?;
+        return Ok(None);
+    }
+    let sni = tf.optional::<String>("server_name")?;
+    let skip_cert_verify = tf.optional::<bool>("insecure")?.unwrap_or(false);
+    let alpn = tf.optional::<Vec<String>>("alpn")?.unwrap_or_default();
+
+    let utls_fingerprint = if let Some(umap) = tf.optional::<Map<String, Value>>("utls")? {
+        let mut uf = JsonFields {
+            path: format!("{}.utls", tf.path),
+            map: umap,
+        };
+        let u_enabled = uf.optional::<bool>("enabled")?.unwrap_or(true);
+        let fp = uf.optional::<String>("fingerprint")?;
+        uf.finish()?;
+        if u_enabled { fp } else { None }
+    } else {
+        None
+    };
+
+    let reality = if let Some(rmap) = tf.optional::<Map<String, Value>>("reality")? {
+        let mut rf = JsonFields {
+            path: format!("{}.reality", tf.path),
+            map: rmap,
+        };
+        let r_enabled = rf.optional::<bool>("enabled")?.unwrap_or(true);
+        let pub_key = rf.text("public_key")?;
+        let short_id = rf.optional::<String>("short_id")?.unwrap_or_default();
+        rf.finish()?;
+        if r_enabled {
+            Some(RealityOpts {
+                public_key: pub_key,
+                short_id,
+                spider_x: None,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    tf.finish()?;
+    Ok(Some(TlsOpts {
+        enabled: true,
+        sni,
+        alpn,
+        skip_cert_verify,
+        utls_fingerprint,
+        ech_config: None,
+        reality,
+    }))
+}
+
+fn parse_singbox_transport(f: &mut JsonFields) -> ImportResult<TransportOpts> {
+    let Some(map) = f.optional::<Map<String, Value>>("transport")? else {
+        return Ok(TransportOpts::Tcp);
+    };
+    let mut tr = JsonFields {
+        path: format!("{}.transport", f.path),
+        map,
+    };
+    let kind = tr.text("type")?;
+    let out = match kind.as_str() {
+        "ws" => {
+            let path = tr.optional::<String>("path")?.unwrap_or_else(|| "/".into());
+            let headers = tr
+                .optional::<BTreeMap<String, String>>("headers")?
+                .unwrap_or_default();
+            let max_early_data = tr.optional::<u32>("max_early_data")?.unwrap_or(0);
+            TransportOpts::Ws {
+                path,
+                headers,
+                max_early_data,
+            }
+        }
+        "grpc" => TransportOpts::Grpc {
+            service_name: tr.text("service_name")?,
+        },
+        "httpupgrade" => TransportOpts::HttpUpgrade {
+            path: tr.optional::<String>("path")?.unwrap_or_else(|| "/".into()),
+            host: tr.optional::<String>("host")?,
+        },
+        _ => {
+            return Err(import_err(
+                format!("{}.type", tr.path),
+                "unsupported Sing-box transport",
+            ))
+        }
+    };
+    tr.finish()?;
+    Ok(out)
+}
+
+fn parse_singbox_node(
+    kind: &str,
+    tag: String,
+    f: &mut JsonFields,
+) -> ImportResult<OutboundNode> {
+    let server = f.text("server")?;
+    let port: u16 = f.required("server_port")?;
+    if port == 0 {
+        return Err(import_err(
+            format!("{}.server_port", f.path),
+            "port must be nonzero",
+        ));
+    }
+    let dialer_proxy = f.optional::<String>("detour")?;
+    let interface_name = f.optional::<String>("bind_interface")?;
+    let routing_mark = f.optional::<u32>("routing_mark")?;
+    let tfo = f.optional::<bool>("tcp_fast_open")?.unwrap_or(false);
+    let mptcp = f.optional::<bool>("tcp_multi_path")?.unwrap_or(false);
+    let net_mode = f.optional::<String>("network")?;
+    let udp = match net_mode.as_deref() {
+        None | Some("tcp_and_udp") | Some("udp") => true,
+        Some("tcp") => false,
+        Some(_) => {
+            return Err(import_err(
+                format!("{}.network", f.path),
+                "invalid outbound network",
+            ))
+        }
+    };
+
+    let (settings, tls) = match kind {
+        "http" => {
+            let username = f.optional::<String>("username")?;
+            let password = f.optional::<String>("password")?;
+            let tls = parse_singbox_tls(f, false)?;
+            (OutboundSettings::Http { username, password }, tls)
+        }
+        "socks" => {
+            let version = match f.optional::<String>("version")?.as_deref() {
+                None | Some("5") => 5,
+                Some("4") => 4,
+                Some("4a") => 4,
+                Some(_) => {
+                    return Err(import_err(
+                        format!("{}.version", f.path),
+                        "unsupported SOCKS version",
+                    ))
+                }
+            };
+            let username = f.optional::<String>("username")?;
+            let password = f.optional::<String>("password")?;
+            let tls = if version == 5 {
+                parse_singbox_tls(f, false)?
+            } else {
+                None
+            };
+            (
+                OutboundSettings::Socks {
+                    version,
+                    username,
+                    password,
+                },
+                tls,
+            )
+        }
+        "shadowsocks" => {
+            let cipher = f.text("method")?;
+            let password = f.text("password")?;
+            let plugin = f.optional::<String>("plugin")?;
+            let plugin_opts = f
+                .optional::<BTreeMap<String, String>>("plugin_opts")?
+                .unwrap_or_default();
+            (
+                OutboundSettings::Shadowsocks {
+                    cipher,
+                    password,
+                    plugin,
+                    plugin_opts,
+                },
+                None,
+            )
+        }
+        "trojan" => {
+            let password = f.text("password")?;
+            let tls = parse_singbox_tls(f, true)?;
+            let transport = parse_singbox_transport(f)?;
+            (OutboundSettings::Trojan { password, transport }, tls)
+        }
+        "vmess" => {
+            let uuid = f.text("uuid")?;
+            let alter_id = f.optional::<u16>("alter_id")?.unwrap_or(0);
+            let cipher = f
+                .optional::<String>("security")?
+                .unwrap_or_else(|| "auto".into());
+            let tls = parse_singbox_tls(f, false)?;
+            let transport = parse_singbox_transport(f)?;
+            (
+                OutboundSettings::Vmess {
+                    uuid,
+                    alter_id,
+                    cipher,
+                    transport,
+                },
+                tls,
+            )
+        }
+        "vless" => {
+            let uuid = f.text("uuid")?;
+            let flow = f.optional::<String>("flow")?;
+            let tls = parse_singbox_tls(f, false)?;
+            let transport = parse_singbox_transport(f)?;
+            (
+                OutboundSettings::Vless {
+                    uuid,
+                    flow,
+                    transport,
+                },
+                tls,
+            )
+        }
+        "wireguard" => {
+            let private_key = f.text("private_key")?;
+            let peer_public_key = f.text("peer_public_key")?;
+            let preshared_key = f.optional::<String>("pre_shared_key")?;
+            let addrs: Vec<String> = f.required("local_address")?;
+            let mut local_ipv4 = None;
+            let mut local_ipv6 = None;
+            for a in addrs {
+                let bare = a.split('/').next().unwrap_or(&a);
+                if bare.contains(':') {
+                    local_ipv6 = Some(a);
+                } else {
+                    local_ipv4 = Some(bare.to_owned());
+                }
+            }
+            let Some(local_ipv4) = local_ipv4 else {
+                return Err(import_err(
+                    format!("{}.local_address", f.path),
+                    "WireGuard requires an IPv4 local_address",
+                ));
+            };
+            let allowed_ips = f
+                .optional::<Vec<String>>("allowed_ips")?
+                .unwrap_or_default();
+            let mtu = f.optional::<u16>("mtu")?.unwrap_or(1420);
+            let keepalive_secs = f.optional::<u16>("persistent_keepalive_interval")?.unwrap_or(0);
+            let reserved = f.optional::<[u8; 3]>("reserved")?;
+            (
+                OutboundSettings::WireGuard {
+                    private_key,
+                    peer_public_key,
+                    preshared_key,
+                    local_ipv4,
+                    allowed_ips,
+                    local_ipv6,
+                    mtu,
+                    keepalive_secs,
+                    reserved,
+                    amnezia: None,
+                },
+                None,
+            )
+        }
+        _ => {
+            return Err(import_err(
+                format!("{}.type", f.path),
+                "unsupported Sing-box outbound protocol",
+            ))
+        }
+    };
+
+    Ok(OutboundNode {
+        name: tag,
+        server,
+        port,
+        udp,
+        tfo,
+        mptcp,
+        tls,
+        dialer_proxy,
+        interface_name,
+        routing_mark,
+        settings,
+    })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum OneOrMany<T> {
+    One(T),
+    Many(Vec<T>),
+}
+
+impl<T> OneOrMany<T> {
+    fn into_vec(self) -> Vec<T> {
+        match self {
+            Self::One(v) => vec![v],
+            Self::Many(v) => v,
+        }
+    }
+}
+
+fn parse_singbox_rule(
+    map: Map<String, Value>,
+    path: &str,
+    out: &mut Vec<RuleSpec>,
+) -> ImportResult<()> {
+    let mut f = JsonFields {
+        path: path.into(),
+        map,
+    };
+    let action = f.optional::<String>("action")?;
+    let outbound = match (action.as_deref(), f.optional::<String>("outbound")?) {
+        (None | Some("route"), Some(tag)) if !tag.trim().is_empty() => tag,
+        (Some("reject"), None) => "REJECT".to_string(),
+        _ => {
+            return Err(import_err(
+                path,
+                "expected route outbound tag or reject action",
+            ))
+        }
+    };
+    let no_resolve = f.optional::<bool>("no_resolve")?.unwrap_or(false);
+
+    let mut extracted: Vec<(RuleType, String)> = Vec::new();
+    let mut matched_kinds = 0usize;
+
+    for (field, rtype) in [
+        ("domain", RuleType::Domain),
+        ("domain_suffix", RuleType::DomainSuffix),
+        ("domain_keyword", RuleType::DomainKeyword),
+        ("domain_regex", RuleType::DomainRegex),
+        ("process_name", RuleType::ProcessName),
+        ("process_path", RuleType::ProcessPath),
+        ("network", RuleType::Network),
+    ] {
+        if let Some(vals) = f.optional::<OneOrMany<String>>(field)? {
+            matched_kinds += 1;
+            for v in vals.into_vec() {
+                if v.trim().is_empty() {
+                    return Err(import_err(format!("{path}.{field}"), "empty rule value"));
+                }
+                extracted.push((rtype, v));
+            }
+        }
+    }
+
+    if let Some(cidrs) = f.optional::<OneOrMany<String>>("ip_cidr")? {
+        matched_kinds += 1;
+        for c in cidrs.into_vec() {
+            let net: IpNet = c
+                .parse()
+                .map_err(|_| import_err(format!("{path}.ip_cidr"), "invalid CIDR"))?;
+            let rtype = if net.addr().is_ipv6() {
+                RuleType::IpCidr6
+            } else {
+                RuleType::IpCidr
+            };
+            extracted.push((rtype, c));
+        }
+    }
+
+    for (num_field, range_field, rtype) in [
+        ("port", "port_range", RuleType::DstPort),
+        ("source_port", "source_port_range", RuleType::SrcPort),
+    ] {
+        if let Some(ports) = f.optional::<OneOrMany<u16>>(num_field)? {
+            matched_kinds += 1;
+            for p in ports.into_vec() {
+                extracted.push((rtype, p.to_string()));
+            }
+        }
+        if let Some(ranges) = f.optional::<OneOrMany<String>>(range_field)? {
+            matched_kinds += 1;
+            for r in ranges.into_vec() {
+                let normalized = r.replace(':', "-");
+                extracted.push((rtype, normalized));
+            }
+        }
+    }
+
+    f.finish()?;
+    if matched_kinds != 1 || extracted.is_empty() {
+        return Err(import_err(
+            path,
+            "each Sing-box rule must specify exactly one predicate category",
+        ));
+    }
+
+    for (rule_type, payload) in extracted {
+        out.push(RuleSpec {
+            rule_type,
+            payload,
+            target: outbound.clone(),
+            no_resolve,
+        });
+    }
+    Ok(())
+}
+
+/// Compiles [`IrProfile`] into a formatted Sing-box JSON configuration document.
+pub fn export_singbox_json(profile: &IrProfile) -> Result<String, ExportError> {
+    if profile.mode != RoutingMode::Rule {
+        return Err(ExportError::new(
+            "mode",
+            "Sing-box export requires rule routing mode",
+        ));
+    }
+
+    let listen_ip = if profile.allow_lan {
+        "0.0.0.0"
+    } else {
+        "127.0.0.1"
+    };
+    let inbounds = vec![json!({
+        "type": "mixed",
+        "tag": "mixed-in",
+        "listen": listen_ip,
+        "listen_port": profile.mixed_port,
+    })];
+
+    let mut outbounds = Vec::new();
+    for (idx, node) in profile.nodes.iter().enumerate() {
+        outbounds.push(export_singbox_node(node, idx)?);
+    }
+    for (idx, group) in profile.groups.iter().enumerate() {
+        outbounds.push(export_singbox_group(group, idx)?);
+    }
+
+    let mut rules_json = Vec::new();
+    let mut final_tag: Option<String> = None;
+    for (i, rule) in profile.rules.iter().enumerate() {
+        if rule.rule_type == RuleType::Match {
+            if i + 1 == profile.rules.len() {
+                final_tag = Some(rule.target.clone());
+                break;
+            } else {
+                return Err(ExportError::new(
+                    format!("rules[{i}]"),
+                    "MATCH rule must appear last when exporting to Sing-box route.final",
+                ));
+            }
+        }
+        rules_json.push(export_singbox_rule(rule, i)?);
+    }
+
+    let mut route_obj = Map::new();
+    route_obj.insert("rules".to_string(), Value::Array(rules_json));
+    if let Some(ft) = final_tag {
+        route_obj.insert("final".to_string(), Value::String(ft));
+    }
+
+    let doc = json!({
+        "log": { "level": profile.log_level },
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "route": Value::Object(route_obj),
+    });
+
+    serde_json::to_string_pretty(&doc)
+        .map_err(|_| ExportError::new("profile", "failed to serialize Sing-box JSON"))
+}
+
+fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, ExportError> {
+    let prefix = format!("nodes[{index}]");
+    match &node.settings {
+        OutboundSettings::Direct => return Ok(json!({"type": "direct", "tag": node.name})),
+        OutboundSettings::Reject { .. } => return Ok(json!({"type": "block", "tag": node.name})),
+        _ => {}
+    }
+
+    let mandatory_tls = matches!(node.settings, OutboundSettings::Trojan { .. });
+    let mut m = Map::new();
+    let (kind, tls_allowed) = match &node.settings {
+        OutboundSettings::Http { username, password } => {
+            if let Some(u) = username {
+                m.insert("username".into(), Value::String(u.clone()));
+            }
+            if let Some(p) = password {
+                m.insert("password".into(), Value::String(p.clone()));
+            }
+            ("http", true)
+        }
+        OutboundSettings::Socks {
+            version,
+            username,
+            password,
+        } => {
+            let ver = match version {
+                4 => "4",
+                5 => "5",
+                _ => {
+                    return Err(ExportError::new(
+                        format!("{prefix}.version"),
+                        "unsupported SOCKS version",
+                    ))
+                }
+            };
+            m.insert("version".into(), Value::String(ver.into()));
+            if let Some(u) = username {
+                m.insert("username".into(), Value::String(u.clone()));
+            }
+            if let Some(p) = password {
+                m.insert("password".into(), Value::String(p.clone()));
+            }
+            ("socks", *version == 5)
+        }
+        OutboundSettings::Shadowsocks {
+            cipher,
+            password,
+            plugin,
+            plugin_opts,
+        } => {
+            m.insert("method".into(), Value::String(cipher.clone()));
+            m.insert("password".into(), Value::String(password.clone()));
+            if let Some(pl) = plugin {
+                m.insert("plugin".into(), Value::String(pl.clone()));
+            }
+            if !plugin_opts.is_empty() {
+                m.insert(
+                    "plugin_opts".into(),
+                    serde_json::to_value(plugin_opts).unwrap(),
+                );
+            }
+            ("shadowsocks", false)
+        }
+        OutboundSettings::Trojan {
+            password,
+            transport,
+        } => {
+            m.insert("password".into(), Value::String(password.clone()));
+            if let Some(tr) = export_singbox_transport(transport, &prefix)? {
+                m.insert("transport".into(), tr);
+            }
+            ("trojan", true)
+        }
+        OutboundSettings::Vmess {
+            uuid,
+            alter_id,
+            cipher,
+            transport,
+        } => {
+            m.insert("uuid".into(), Value::String(uuid.clone()));
+            if *alter_id != 0 {
+                m.insert("alter_id".into(), Value::from(*alter_id));
+            }
+            m.insert("security".into(), Value::String(cipher.clone()));
+            if let Some(tr) = export_singbox_transport(transport, &prefix)? {
+                m.insert("transport".into(), tr);
+            }
+            ("vmess", true)
+        }
+        OutboundSettings::Vless {
+            uuid,
+            flow,
+            transport,
+        } => {
+            m.insert("uuid".into(), Value::String(uuid.clone()));
+            if let Some(fl) = flow {
+                m.insert("flow".into(), Value::String(fl.clone()));
+            }
+            if let Some(tr) = export_singbox_transport(transport, &prefix)? {
+                m.insert("transport".into(), tr);
+            }
+            ("vless", true)
+        }
+        OutboundSettings::WireGuard {
+            private_key,
+            peer_public_key,
+            preshared_key,
+            local_ipv4,
+            allowed_ips,
+            local_ipv6,
+            mtu,
+            keepalive_secs,
+            reserved,
+            amnezia,
+        } => {
+            if amnezia.is_some() {
+                return Err(ExportError::new(
+                    format!("{prefix}.amnezia"),
+                    "AmneziaWG options cannot be exported to standard Sing-box JSON",
+                ));
+            }
+            m.insert("private_key".into(), Value::String(private_key.clone()));
+            m.insert(
+                "peer_public_key".into(),
+                Value::String(peer_public_key.clone()),
+            );
+            if let Some(psk) = preshared_key {
+                m.insert("pre_shared_key".into(), Value::String(psk.clone()));
+            }
+            let mut local_addrs = vec![if local_ipv4.contains('/') {
+                local_ipv4.clone()
+            } else {
+                format!("{local_ipv4}/32")
+            }];
+            if let Some(v6) = local_ipv6 {
+                local_addrs.push(v6.clone());
+            }
+            m.insert("local_address".into(), serde_json::to_value(local_addrs).unwrap());
+            if !allowed_ips.is_empty() {
+                m.insert(
+                    "allowed_ips".into(),
+                    serde_json::to_value(allowed_ips).unwrap(),
+                );
+            }
+            m.insert("mtu".into(), Value::from(*mtu));
+            if *keepalive_secs != 0 {
+                m.insert(
+                    "persistent_keepalive_interval".into(),
+                    Value::from(*keepalive_secs),
+                );
+            }
+            if let Some(res) = reserved {
+                m.insert("reserved".into(), serde_json::to_value(res).unwrap());
+            }
+            ("wireguard", false)
+        }
+        _ => {
+            return Err(ExportError::new(
+                format!("{prefix}.type"),
+                "outbound protocol cannot be exported to Sing-box JSON",
+            ))
+        }
+    };
+
+    let mut out = Map::new();
+    out.insert("type".into(), Value::String(kind.into()));
+    out.insert("tag".into(), Value::String(node.name.clone()));
+    out.insert("server".into(), Value::String(node.server.clone()));
+    out.insert("server_port".into(), Value::from(node.port));
+    if !node.udp {
+        out.insert("network".into(), Value::String("tcp".into()));
+    }
+    if node.tfo {
+        out.insert("tcp_fast_open".into(), Value::Bool(true));
+    }
+    if node.mptcp {
+        out.insert("tcp_multi_path".into(), Value::Bool(true));
+    }
+    if let Some(dp) = &node.dialer_proxy {
+        out.insert("detour".into(), Value::String(dp.clone()));
+    }
+    if let Some(iface) = &node.interface_name {
+        out.insert("bind_interface".into(), Value::String(iface.clone()));
+    }
+    if let Some(mark) = node.routing_mark {
+        out.insert("routing_mark".into(), Value::from(mark));
+    }
+    out.extend(m);
+
+    let tls_enabled = node.tls.as_ref().is_some_and(|t| t.enabled);
+    if mandatory_tls && !tls_enabled {
+        return Err(ExportError::new(
+            format!("{prefix}.tls"),
+            "TLS is required for this protocol",
+        ));
+    }
+    if let Some(tls) = &node.tls {
+        if tls.enabled {
+            if !tls_allowed {
+                return Err(ExportError::new(
+                    format!("{prefix}.tls"),
+                    "protocol does not support TLS in Sing-box JSON",
+                ));
+            }
+            if tls.ech_config.is_some() {
+                return Err(ExportError::new(
+                    format!("{prefix}.tls.ech"),
+                    "ECH config export to Sing-box JSON is not supported yet",
+                ));
+            }
+            let mut tm = Map::new();
+            tm.insert("enabled".into(), Value::Bool(true));
+            if let Some(sni) = &tls.sni {
+                tm.insert("server_name".into(), Value::String(sni.clone()));
+            }
+            if tls.skip_cert_verify {
+                tm.insert("insecure".into(), Value::Bool(true));
+            }
+            if !tls.alpn.is_empty() {
+                tm.insert("alpn".into(), serde_json::to_value(&tls.alpn).unwrap());
+            }
+            if let Some(fp) = &tls.utls_fingerprint {
+                tm.insert(
+                    "utls".into(),
+                    json!({"enabled": true, "fingerprint": fp}),
+                );
+            }
+            if let Some(reality) = &tls.reality {
+                if reality.spider_x.is_some() {
+                    return Err(ExportError::new(
+                        format!("{prefix}.tls.reality.spider_x"),
+                        "Reality spider_x export to Sing-box JSON is not supported yet",
+                    ));
+                }
+                tm.insert(
+                    "reality".into(),
+                    json!({
+                        "enabled": true,
+                        "public_key": reality.public_key,
+                        "short_id": reality.short_id,
+                    }),
+                );
+            }
+            out.insert("tls".into(), Value::Object(tm));
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+fn export_singbox_transport(
+    transport: &TransportOpts,
+    prefix: &str,
+) -> Result<Option<Value>, ExportError> {
+    match transport {
+        TransportOpts::Tcp => Ok(None),
+        TransportOpts::Ws {
+            path,
+            headers,
+            max_early_data,
+        } => {
+            let mut m = Map::new();
+            m.insert("type".into(), Value::String("ws".into()));
+            m.insert("path".into(), Value::String(path.clone()));
+            if !headers.is_empty() {
+                m.insert("headers".into(), serde_json::to_value(headers).unwrap());
+            }
+            if *max_early_data != 0 {
+                m.insert("max_early_data".into(), Value::from(*max_early_data));
+            }
+            Ok(Some(Value::Object(m)))
+        }
+        TransportOpts::Grpc { service_name } => Ok(Some(json!({
+            "type": "grpc",
+            "service_name": service_name,
+        }))),
+        TransportOpts::HttpUpgrade { path, host } => {
+            let mut m = Map::new();
+            m.insert("type".into(), Value::String("httpupgrade".into()));
+            m.insert("path".into(), Value::String(path.clone()));
+            if let Some(h) = host {
+                m.insert("host".into(), Value::String(h.clone()));
+            }
+            Ok(Some(Value::Object(m)))
+        }
+        _ => Err(ExportError::new(
+            format!("{prefix}.transport"),
+            "transport cannot be exported to Sing-box JSON",
+        )),
+    }
+}
+
+fn export_singbox_group(group: &OutboundGroup, index: usize) -> Result<Value, ExportError> {
+    match group.kind {
+        GroupKind::Select => {
+            let mut m = Map::new();
+            m.insert("type".into(), Value::String("selector".into()));
+            m.insert("tag".into(), Value::String(group.name.clone()));
+            m.insert(
+                "outbounds".into(),
+                serde_json::to_value(&group.proxies).unwrap(),
+            );
+            if let Some(sel) = &group.selected {
+                m.insert("default".into(), Value::String(sel.clone()));
+            }
+            Ok(Value::Object(m))
+        }
+        GroupKind::UrlTest | GroupKind::Fallback => {
+            let tolerance = if group.kind == GroupKind::Fallback {
+                0
+            } else {
+                group.tolerance_ms
+            };
+            Ok(json!({
+                "type": "urltest",
+                "tag": group.name,
+                "outbounds": group.proxies,
+                "url": group.test_url,
+                "interval": format!("{}s", group.interval_secs),
+                "tolerance": tolerance,
+            }))
+        }
+        _ => Err(ExportError::new(
+            format!("proxy-groups[{index}].type"),
+            "group type cannot be exported to Sing-box JSON",
+        )),
+    }
+}
+
+fn export_singbox_rule(rule: &RuleSpec, index: usize) -> Result<Value, ExportError> {
+    let mut m = Map::new();
+    match rule.rule_type {
+        RuleType::Domain => {
+            m.insert("domain".into(), json!([rule.payload]));
+        }
+        RuleType::DomainSuffix => {
+            m.insert("domain_suffix".into(), json!([rule.payload]));
+        }
+        RuleType::DomainKeyword => {
+            m.insert("domain_keyword".into(), json!([rule.payload]));
+        }
+        RuleType::DomainRegex => {
+            m.insert("domain_regex".into(), json!([rule.payload]));
+        }
+        RuleType::IpCidr | RuleType::IpCidr6 => {
+            m.insert("ip_cidr".into(), json!([rule.payload]));
+        }
+        RuleType::DstPort => {
+            if let Ok(single) = rule.payload.parse::<u16>() {
+                m.insert("port".into(), json!([single]));
+            } else {
+                m.insert(
+                    "port_range".into(),
+                    json!([rule.payload.replace('-', ":")]),
+                );
+            }
+        }
+        RuleType::SrcPort => {
+            if let Ok(single) = rule.payload.parse::<u16>() {
+                m.insert("source_port".into(), json!([single]));
+            } else {
+                m.insert(
+                    "source_port_range".into(),
+                    json!([rule.payload.replace('-', ":")]),
+                );
+            }
+        }
+        RuleType::ProcessName => {
+            m.insert("process_name".into(), json!([rule.payload]));
+        }
+        RuleType::ProcessPath => {
+            m.insert("process_path".into(), json!([rule.payload]));
+        }
+        RuleType::Network => {
+            m.insert("network".into(), json!([rule.payload]));
+        }
+        _ => {
+            return Err(ExportError::new(
+                format!("rules[{index}]"),
+                "rule type cannot be exported to Sing-box JSON",
+            ))
+        }
+    }
+    if rule.no_resolve {
+        m.insert("no_resolve".into(), Value::Bool(true));
+    }
+    m.insert("outbound".into(), Value::String(rule.target.clone()));
+    Ok(Value::Object(m))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{clash::import_clash_yaml, export::export_clash_yaml};
+
+    #[test]
+    fn round_trips_clash_to_singbox_to_clash_preserving_nodes_groups_and_rules() {
+        let yaml = "\
+mixed-port: 7892
+proxies:
+  - name: hk-trojan
+    type: trojan
+    server: 198.51.100.10
+    port: 443
+    password: secret-password
+    sni: hk.example.org
+    alpn: [h2, http/1.1]
+    network: ws
+    ws-opts:
+      path: /tunnel
+      headers:
+        Host: hk.example.org
+  - name: sg-ss
+    type: ss
+    server: 198.51.100.20
+    port: 8388
+    cipher: aes-256-gcm
+    password: ss-password
+    dialer-proxy: hk-trojan
+  - name: vless-reality
+    type: vless
+    server: 198.51.100.30
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: true
+    sni: www.microsoft.com
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: dGVzdC1wdWJsaWMta2V5
+      short-id: 01ab
+proxy-groups:
+  - name: SelectMain
+    type: select
+    proxies: [hk-trojan, sg-ss, vless-reality, DIRECT]
+  - name: AutoBest
+    type: url-test
+    proxies: [hk-trojan, sg-ss]
+    tolerance: 50
+rules:
+  - DOMAIN,api.example.org,SelectMain
+  - DOMAIN-SUFFIX,internal.corp,AutoBest
+  - DST-PORT,8000-8010,sg-ss
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR6,2001:db8::/32,REJECT
+  - MATCH,SelectMain
+";
+        let ir1 = import_clash_yaml(yaml).unwrap();
+        let sb_json = export_singbox_json(&ir1).unwrap();
+        let ir2 = import_singbox_json(&sb_json).unwrap();
+        assert_eq!(ir1.mixed_port, ir2.mixed_port);
+        assert_eq!(ir1.nodes, ir2.nodes);
+        assert_eq!(ir1.groups, ir2.groups);
+        assert_eq!(ir1.rules, ir2.rules);
+
+        let re_yaml = export_clash_yaml(&ir2).unwrap();
+        let ir3 = import_clash_yaml(&re_yaml).unwrap();
+        assert_eq!(ir2.nodes, ir3.nodes);
+        assert_eq!(ir2.groups, ir3.groups);
+        assert_eq!(ir2.rules, ir3.rules);
+    }
+
+    #[test]
+    fn converts_surge_to_singbox_and_clash_preserving_semantics() {
+        let surge_text = "\
+[Proxy]
+Web = https, web.example, 443, username=alice, password=secret-token, sni=tls.example, tfo=true
+Socks = socks5, 198.51.100.9, 1080, bob, socks-pass, udp-relay=true
+[Proxy Group]
+Main = select, Auto, DIRECT, REJECT
+Auto = url-test, Web, Socks, url=https://probe.example/204, interval=90, tolerance=40
+[Rule]
+DOMAIN-SUFFIX, example.org, Main
+IP-CIDR, 192.0.2.0/24, DIRECT, no-resolve
+FINAL, REJECT
+";
+        let ir_from_surge = crate::surge::import_surge_conf(surge_text).unwrap();
+        let sb_json = export_singbox_json(&ir_from_surge).unwrap();
+        let ir_from_sb = import_singbox_json(&sb_json).unwrap();
+        assert_eq!(ir_from_surge.nodes, ir_from_sb.nodes);
+        assert_eq!(ir_from_surge.groups, ir_from_sb.groups);
+        assert_eq!(ir_from_surge.rules, ir_from_sb.rules);
+
+        let clash_yaml = export_clash_yaml(&ir_from_sb).unwrap();
+        let ir_from_clash = import_clash_yaml(&clash_yaml).unwrap();
+        assert_eq!(ir_from_sb.nodes, ir_from_clash.nodes);
+        assert_eq!(ir_from_sb.groups, ir_from_clash.groups);
+        assert_eq!(ir_from_sb.rules, ir_from_clash.rules);
+    }
+
+    #[test]
+    fn singbox_import_and_export_reject_invalid_configs_without_leaking_secrets() {
+        let cycle = r#"{
+            "outbounds": [
+                {"type": "selector", "tag": "A", "outbounds": ["B"]},
+                {"type": "selector", "tag": "B", "outbounds": ["A"]}
+            ]
+        }"#;
+        assert!(import_singbox_json(cycle)
+            .unwrap_err()
+            .to_string()
+            .contains("cyclic"));
+
+        let duplicate_direct = r#"{
+            "outbounds": [
+                {"type": "direct", "tag": "DIRECT"},
+                {"type": "direct", "tag": "DIRECT"}
+            ]
+        }"#;
+        assert!(import_singbox_json(duplicate_direct)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate tag"));
+
+        let secret = "super-secret-credential-42";
+        let unknown_field = format!(
+            r#"{{"outbounds": [{{"type": "socks", "tag": "{secret}", "server": "127.0.0.1", "server_port": 1080, "password": "{secret}", "bogus": "{secret}"}}]}}"#
+        );
+        let import_err = import_singbox_json(&unknown_field).unwrap_err();
+        assert!(import_err.to_string().contains("unsupported options"));
+        assert!(!import_err.to_string().contains(secret));
+
+        let mut bad_trojan = IrProfile::default();
+        bad_trojan.nodes.push(OutboundNode {
+            name: secret.to_string(),
+            server: "198.51.100.1".to_string(),
+            port: 443,
+            udp: true,
+            tfo: false,
+            mptcp: false,
+            tls: None,
+            dialer_proxy: None,
+            interface_name: None,
+            routing_mark: None,
+            settings: OutboundSettings::Trojan {
+                password: secret.to_string(),
+                transport: TransportOpts::Tcp,
+            },
+        });
+        let exp_sb_err = export_singbox_json(&bad_trojan).unwrap_err();
+        assert!(!exp_sb_err.to_string().contains(secret));
+        let exp_clash_err = export_clash_yaml(&bad_trojan).unwrap_err();
+        assert!(!exp_clash_err.to_string().contains(secret));
+    }
+}

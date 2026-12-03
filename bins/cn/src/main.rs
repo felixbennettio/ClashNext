@@ -4,7 +4,13 @@ use cn_dns::{
     configured::{ConfiguredDns, SharedDns},
     resolver::webpki_root_store,
 };
-use cn_ir::{clash::import_clash_yaml, model::IrProfile, surge::import_surge_conf};
+use cn_ir::{
+    clash::import_clash_yaml,
+    export::export_clash_yaml,
+    model::IrProfile,
+    singbox::{export_singbox_json, import_singbox_json},
+    surge::import_surge_conf,
+};
 use cn_rules::{Decision, Query, RuleTable};
 use rustls::{pki_types::CertificateDer, RootCertStore};
 use serde_json::{json, Value};
@@ -36,6 +42,8 @@ enum Command {
     Why(Why),
     /// Compile profile rules into a deterministic, SHA-256-verified `CNRB` v1 binary blob.
     CompileRules(CompileRules),
+    /// Convert a static Clash, Surge, or Sing-box profile into Clash YAML or Sing-box JSON.
+    Convert(Convert),
     /// Serve profile-defined DNS over UDP and TCP on loopback until interrupted.
     Dns {
         #[arg(long)]
@@ -52,6 +60,13 @@ enum Command {
 enum Format {
     Clash,
     Surge,
+    Singbox,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum OutputFormat {
+    Clash,
+    Singbox,
 }
 
 #[derive(clap::Args)]
@@ -85,6 +100,18 @@ struct CompileRules {
 }
 
 #[derive(clap::Args)]
+struct Convert {
+    #[arg(long)]
+    profile: PathBuf,
+    #[arg(long, value_enum, default_value = "clash")]
+    from: Format,
+    #[arg(long, value_enum)]
+    to: OutputFormat,
+    /// Optional destination file; prints the converted profile to stdout when omitted.
+    #[arg(long)]
+    output: Option<PathBuf>,
+}
+#[derive(clap::Args)]
 struct Proxy {
     #[arg(long)]
     profile: PathBuf,
@@ -108,6 +135,7 @@ fn load_ir(format: Format, text: &str) -> Result<IrProfile, String> {
     match format {
         Format::Clash => import_clash_yaml(text),
         Format::Surge => import_surge_conf(text),
+        Format::Singbox => import_singbox_json(text),
     }
     .map_err(|e| e.to_string())
 }
@@ -270,6 +298,33 @@ fn run() -> Result<Option<Value>, String> {
                 "total_bytes": bytes.len(),
                 "sha256": hdr.sha256_hex(),
             })))
+        }
+        Command::Convert(args) => {
+            let ir = load_ir(args.from, &read_profile(&args.profile)?)?;
+            let rendered = match args.to {
+                OutputFormat::Clash => export_clash_yaml(&ir).map_err(|e| e.to_string())?,
+                OutputFormat::Singbox => export_singbox_json(&ir).map_err(|e| e.to_string())?,
+            };
+            if let Some(output_path) = &args.output {
+                fs::write(output_path, rendered.as_bytes())
+                    .map_err(|_| "cannot write converted profile".to_string())?;
+                Ok(Some(json!({
+                    "nodes": ir.nodes.len(),
+                    "groups": ir.groups.len(),
+                    "rules": ir.rules.len(),
+                    "bytes": rendered.len(),
+                })))
+            } else {
+                let mut stdout = io::stdout().lock();
+                stdout
+                    .write_all(rendered.as_bytes())
+                    .map_err(|e| e.to_string())?;
+                if !rendered.ends_with('\n') {
+                    stdout.write_all(b"\n").map_err(|e| e.to_string())?;
+                }
+                stdout.flush().map_err(|e| e.to_string())?;
+                Ok(None)
+            }
         }
         Command::Dns {
             profile,

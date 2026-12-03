@@ -398,7 +398,7 @@ pub(crate) fn import_mapping(map: Mapping) -> Result<IrProfile> {
     Ok(p)
 }
 
-fn validate_outbounds(
+pub(crate) fn validate_outbounds(
     p: &IrProfile,
     names: &HashMap<String, usize>,
     builtin_count: usize,

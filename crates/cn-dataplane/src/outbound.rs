@@ -582,6 +582,58 @@ impl OutboundTable {
         Ok(table)
     }
 
+    /// Compiles every outbound node and group declared in `profile` so a separate
+    /// memory-mapped `CNRB` rule table can route to any declared node or group even
+    /// when `profile.rules` is empty.
+    pub fn from_all_outbounds_with_roots(
+        profile: &IrProfile,
+        roots: &RootCertStore,
+    ) -> Result<Self, ConfigError> {
+        if profile.mode != RoutingMode::Rule {
+            return Err(ConfigError::new(
+                "profile.mode",
+                "proxy requires rule mode",
+            ));
+        }
+        let mut table = Self::direct_only();
+        let mut visiting = HashSet::new();
+        for (index, node) in profile.nodes.iter().enumerate() {
+            table.compile_target(
+                profile,
+                roots,
+                &node.name,
+                &format!("proxies[{index}]"),
+                &mut visiting,
+                0,
+                0,
+            )?;
+        }
+        for (index, group) in profile.groups.iter().enumerate() {
+            table.compile_target(
+                profile,
+                roots,
+                &group.name,
+                &format!("proxy-groups[{index}]"),
+                &mut visiting,
+                0,
+                0,
+            )?;
+        }
+        for (index, rule) in profile.rules.iter().enumerate() {
+            table.compile_target(
+                profile,
+                roots,
+                &rule.target,
+                &format!("rules[{index}].target"),
+                &mut visiting,
+                0,
+                0,
+            )?;
+        }
+        table.verify_chain_bounds()?;
+        Ok(table)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn compile_target(
         &mut self,

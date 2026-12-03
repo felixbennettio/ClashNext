@@ -13,7 +13,7 @@ use crate::{
 use arc_swap::ArcSwap;
 use cn_dns::{configured::SharedDns, resolver::webpki_root_store};
 use cn_ir::model::IrProfile;
-use cn_rules::{CompileError as RuleCompileError, Decision, Query, RuleTable};
+use cn_rules::{CnrbError, CompileError as RuleCompileError, Decision, Query, RuleTable};
 use parking_lot::RwLock;
 use rustls::RootCertStore;
 use std::{
@@ -21,6 +21,7 @@ use std::{
     future::Future,
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::Path,
     pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
@@ -35,6 +36,8 @@ use tokio::{
 pub enum RuntimeError {
     #[error(transparent)]
     Rules(#[from] RuleCompileError),
+    #[error(transparent)]
+    Cnrb(#[from] CnrbError),
     #[error(transparent)]
     Outbound(#[from] ConfigError),
     #[error(transparent)]
@@ -97,6 +100,40 @@ impl ProxyRuntime {
         Ok(Self::new_with_roots(rules, outbounds, roots))
     }
 
+    /// Builds a runtime whose rule table is backed directly by a memory-mapped
+    /// `CNRB` v1 file (`memmap2::Mmap`), keeping 100k+ rule sets off dirty heap pages.
+    pub fn from_profile_and_cnrb_mmap(
+        profile: &IrProfile,
+        cnrb_path: &Path,
+        verify_sha256: bool,
+    ) -> Result<Arc<Self>, RuntimeError> {
+        Self::from_profile_and_cnrb_mmap_with_roots(
+            profile,
+            cnrb_path,
+            verify_sha256,
+            webpki_root_store(),
+        )
+    }
+
+    pub fn from_profile_and_cnrb_mmap_with_roots(
+        profile: &IrProfile,
+        cnrb_path: &Path,
+        verify_sha256: bool,
+        roots: RootCertStore,
+    ) -> Result<Arc<Self>, RuntimeError> {
+        if profile.allow_lan {
+            return Err(RuntimeError::Outbound(ConfigError::new(
+                "profile.allow-lan",
+                "allow-lan is not supported; proxy listener must be loopback",
+            )));
+        }
+        let rules = Arc::new(RuleTable::mmap_cnrb(cnrb_path, verify_sha256)?);
+        let outbounds = Arc::new(OutboundTable::from_all_outbounds_with_roots(
+            profile, &roots,
+        )?);
+        Ok(Self::new_with_roots(rules, outbounds, roots))
+    }
+
     pub fn from_profile_with_dns(
         profile: &IrProfile,
         dns: SharedDns,
@@ -135,10 +172,41 @@ impl ProxyRuntime {
             let roots = self.tls_roots.read();
             Arc::new(OutboundTable::from_profile_with_roots(profile, &roots)?)
         };
+        self.swap_compiled_policy(profile, rules, outbounds)
+    }
+
+    /// Atomically swaps in a memory-mapped `CNRB` v1 rule table and updated outbounds.
+    pub fn reload_profile_and_cnrb_mmap(
+        &self,
+        profile: &IrProfile,
+        cnrb_path: &Path,
+        verify_sha256: bool,
+    ) -> Result<(), RuntimeError> {
+        if profile.allow_lan {
+            return Err(RuntimeError::Outbound(ConfigError::new(
+                "profile.allow-lan",
+                "allow-lan is not supported; proxy listener must be loopback",
+            )));
+        }
+        let rules = Arc::new(RuleTable::mmap_cnrb(cnrb_path, verify_sha256)?);
+        let outbounds = {
+            let roots = self.tls_roots.read();
+            Arc::new(OutboundTable::from_all_outbounds_with_roots(
+                profile, &roots,
+            )?)
+        };
+        self.swap_compiled_policy(profile, rules, outbounds)
+    }
+
+    fn swap_compiled_policy(
+        &self,
+        profile: &IrProfile,
+        rules: Arc<RuleTable>,
+        outbounds: Arc<OutboundTable>,
+    ) -> Result<(), RuntimeError> {
         if let Some(bound) = *self.listener_addr.read() {
             outbounds.ensure_not_listener(bound)?;
         }
-
         self.telemetry.ensure_nodes(outbounds.proxy_node_names());
         {
             let mut selections = self.selections.write();
@@ -154,10 +222,23 @@ impl ProxyRuntime {
             }
             *selections = next;
         }
-        self.policy.store(Arc::new(CompiledPolicy { rules, outbounds }));
+        self.policy
+            .store(Arc::new(CompiledPolicy { rules, outbounds }));
         Ok(())
     }
 
+    pub fn rules(&self) -> Arc<RuleTable> {
+        Arc::clone(&self.policy.load().rules)
+    }
+
+    /// Shrinks dynamic in-memory caches (such as the Fake-IP pool) in response to
+    /// OS memory-pressure notifications (`NEPacketTunnelProvider` / `onTrimMemory`).
+    pub fn on_memory_warning(&self) -> usize {
+        self.dns
+            .read()
+            .as_ref()
+            .map_or(0, SharedDns::on_memory_warning)
+    }
     pub fn select_group(&self, group: &str, member: &str) -> Result<(), SelectionError> {
         let policy = self.policy.load();
         policy.outbounds.validate_selection(group, member)?;

@@ -136,6 +136,26 @@ impl FakeIpAllocator {
             IpAddr::V6(address) => self.v6.lookup_domain(u128::from(address)),
         }
     }
+
+    /// Returns the number of active Fake-IP mappings in `family`.
+    pub fn len(&self, family: IpFamily) -> usize {
+        match family {
+            IpFamily::V4 => self.v4.slots.len(),
+            IpFamily::V6 => self.v6.slots.len(),
+        }
+    }
+
+    /// Returns `true` if `family` currently holds zero Fake-IP mappings.
+    pub fn is_empty(&self, family: IpFamily) -> bool {
+        self.len(family) == 0
+    }
+
+    /// Evicts all Fake-IPv4 and Fake-IPv6 mappings and shrinks internal hash tables
+    /// and vectors to release heap pages under OS memory pressure (`on_memory_warning`).
+    /// Returns the total number of evicted mappings across both address families.
+    pub fn shrink_on_memory_warning(&mut self) -> usize {
+        self.v4.shrink_clear() + self.v6.shrink_clear()
+    }
 }
 
 #[derive(Debug)]
@@ -167,6 +187,16 @@ impl FamilyPool {
             slots: Vec::new(),
             oldest: 0,
         }
+    }
+
+    fn shrink_clear(&mut self) -> usize {
+        let evicted = self.slots.len();
+        self.by_domain.clear();
+        self.by_domain.shrink_to_fit();
+        self.slots.clear();
+        self.slots.shrink_to_fit();
+        self.oldest = 0;
+        evicted
     }
 
     fn allocate(&mut self, domain: &str) -> u128 {
@@ -586,5 +616,26 @@ mod tests {
             .allocate("XN--BCHER-KVA.example.", IpFamily::V6)
             .unwrap();
         assert_eq!(pool.lookup_domain(address), Some("xn--bcher-kva.example"));
+    }
+
+    #[test]
+    fn shrink_on_memory_warning_evicts_mappings_and_permits_fresh_allocations() {
+        let mut pool = allocator("198.18.0.0/24", "fc00::/18", 16);
+        let v4_a = pool.allocate("alpha.test", IpFamily::V4).unwrap();
+        let _v4_b = pool.allocate("beta.test", IpFamily::V4).unwrap();
+        let v6_a = pool.allocate("alpha.test", IpFamily::V6).unwrap();
+        assert_eq!(pool.len(IpFamily::V4), 2);
+        assert_eq!(pool.len(IpFamily::V6), 1);
+
+        let evicted = pool.shrink_on_memory_warning();
+        assert_eq!(evicted, 3);
+        assert!(pool.is_empty(IpFamily::V4));
+        assert!(pool.is_empty(IpFamily::V6));
+        assert_eq!(pool.lookup_domain(v4_a), None);
+        assert_eq!(pool.lookup_domain(v6_a), None);
+
+        // Fresh allocation restarts cleanly from the beginning of each pool.
+        assert_eq!(pool.allocate("gamma.test", IpFamily::V4), Ok(v4_a));
+        assert_eq!(pool.lookup_domain(v4_a), Some("gamma.test"));
     }
 }

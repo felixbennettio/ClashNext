@@ -1,0 +1,511 @@
+//! Canonical Clash / Mihomo YAML exporter from [`IrProfile`].
+
+use crate::model::*;
+use serde_yaml::{Mapping, Value};
+use thiserror::Error;
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{path}: {reason}")]
+pub struct ExportError {
+    pub path: String,
+    pub reason: &'static str,
+}
+
+impl ExportError {
+    pub(crate) fn new(path: impl Into<String>, reason: &'static str) -> Self {
+        Self {
+            path: path.into(),
+            reason,
+        }
+    }
+}
+
+fn key(s: &str) -> Value {
+    Value::String(s.to_owned())
+}
+
+fn put(map: &mut Mapping, k: &str, v: impl Into<Value>) {
+    map.insert(key(k), v.into());
+}
+
+fn is_default_builtin(node: &OutboundNode) -> bool {
+    node == &OutboundNode::direct() || node == &OutboundNode::reject()
+}
+
+pub fn export_clash_yaml(profile: &IrProfile) -> Result<String, ExportError> {
+    if !profile.dns.hosts.is_empty() {
+        return Err(ExportError::new(
+            "dns.hosts",
+            "static DNS hosts export is not supported yet",
+        ));
+    }
+
+    let mut root = Mapping::new();
+    put(&mut root, "mixed-port", u64::from(profile.mixed_port));
+    put(&mut root, "allow-lan", profile.allow_lan);
+    put(
+        &mut root,
+        "mode",
+        match profile.mode {
+            RoutingMode::Rule => "rule",
+            RoutingMode::Global => "global",
+            RoutingMode::Direct => "direct",
+        },
+    );
+    put(&mut root, "log-level", profile.log_level.clone());
+    put(&mut root, "ipv6", profile.ipv6);
+    put(
+        &mut root,
+        "external-controller",
+        profile.external_controller.clone(),
+    );
+    if let Some(secret) = &profile.controller_secret {
+        put(&mut root, "secret", secret.clone());
+    }
+
+    // DNS section
+    let mut dns = Mapping::new();
+    put(&mut dns, "enable", profile.dns.enable);
+    put(&mut dns, "listen", profile.dns.listen.clone());
+    put(&mut dns, "ipv6", profile.dns.ipv6);
+    put(
+        &mut dns,
+        "enhanced-mode",
+        if profile.dns.fake_ip_enabled {
+            "fake-ip"
+        } else {
+            "redir-host"
+        },
+    );
+    put(
+        &mut dns,
+        "fake-ip-range",
+        profile.dns.fake_ip_range_v4.clone(),
+    );
+    put(
+        &mut dns,
+        "fake-ip-range6",
+        profile.dns.fake_ip_range_v6.clone(),
+    );
+    put(
+        &mut dns,
+        "fake-ip-filter",
+        Value::Sequence(
+            profile
+                .dns
+                .fake_ip_filter
+                .iter()
+                .cloned()
+                .map(Value::String)
+                .collect(),
+        ),
+    );
+    put(
+        &mut dns,
+        "nameserver",
+        Value::Sequence(
+            profile
+                .dns
+                .proxy_nameservers
+                .iter()
+                .cloned()
+                .map(Value::String)
+                .collect(),
+        ),
+    );
+    put(
+        &mut dns,
+        "direct-nameserver",
+        Value::Sequence(
+            profile
+                .dns
+                .direct_nameservers
+                .iter()
+                .cloned()
+                .map(Value::String)
+                .collect(),
+        ),
+    );
+    if !profile.dns.domestic_suffixes.is_empty() {
+        put(
+            &mut dns,
+            "x-clashnext-domestic-suffixes",
+            Value::Sequence(
+                profile
+                    .dns
+                    .domestic_suffixes
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect(),
+            ),
+        );
+    }
+    if profile.dns.tailscale_magic_domain != "ts.net" {
+        put(
+            &mut dns,
+            "x-clashnext-magic-domain",
+            profile.dns.tailscale_magic_domain.clone(),
+        );
+    }
+    if let Some(magic_ns) = &profile.dns.magic_nameserver {
+        put(&mut dns, "x-clashnext-magic-nameserver", magic_ns.clone());
+    }
+    root.insert(key("dns"), Value::Mapping(dns));
+
+    // Proxies
+    let mut proxies = Vec::new();
+    for (idx, node) in profile
+        .nodes
+        .iter()
+        .filter(|n| !is_default_builtin(n))
+        .enumerate()
+    {
+        proxies.push(Value::Mapping(export_clash_node(node, idx)?));
+    }
+    if !proxies.is_empty() {
+        root.insert(key("proxies"), Value::Sequence(proxies));
+    }
+
+    // Proxy groups
+    if !profile.groups.is_empty() {
+        let mut groups = Vec::with_capacity(profile.groups.len());
+        for group in &profile.groups {
+            let mut g = Mapping::new();
+            put(&mut g, "name", group.name.clone());
+            put(
+                &mut g,
+                "type",
+                match group.kind {
+                    GroupKind::Select => "select",
+                    GroupKind::UrlTest => "url-test",
+                    GroupKind::Fallback => "fallback",
+                    GroupKind::LoadBalance => "load-balance",
+                    GroupKind::SmartEwma => "smart-ewma",
+                },
+            );
+            put(
+                &mut g,
+                "proxies",
+                Value::Sequence(group.proxies.iter().cloned().map(Value::String).collect()),
+            );
+            if group.test_url != default_probe_url() {
+                put(&mut g, "url", group.test_url.clone());
+            }
+            if group.interval_secs != default_probe_interval() {
+                put(&mut g, "interval", u64::from(group.interval_secs));
+            }
+            if group.tolerance_ms != default_tolerance() {
+                put(&mut g, "tolerance", u64::from(group.tolerance_ms));
+            }
+            groups.push(Value::Mapping(g));
+        }
+        root.insert(key("proxy-groups"), Value::Sequence(groups));
+    }
+
+    // Rules
+    let rule_lines: Vec<Value> = profile
+        .rules
+        .iter()
+        .map(|r| Value::String(r.to_clash_line()))
+        .collect();
+    root.insert(key("rules"), Value::Sequence(rule_lines));
+
+    serde_yaml::to_string(&Value::Mapping(root))
+        .map_err(|_| ExportError::new("profile", "failed to serialize Clash YAML"))
+}
+
+fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, ExportError> {
+    let prefix = format!("proxies[{index}]");
+    let mut m = Mapping::new();
+    put(&mut m, "name", node.name.clone());
+
+    let mandatory_tls = matches!(node.settings, OutboundSettings::Trojan { .. });
+    let supports_tls = match &node.settings {
+        OutboundSettings::Http { username, password } => {
+            put(&mut m, "type", "http");
+            if let Some(u) = username {
+                put(&mut m, "username", u.clone());
+            }
+            if let Some(p) = password {
+                put(&mut m, "password", p.clone());
+            }
+            true
+        }
+        OutboundSettings::Socks {
+            version,
+            username,
+            password,
+        } => {
+            let kind = match version {
+                4 => "socks4",
+                5 => "socks5",
+                _ => {
+                    return Err(ExportError::new(
+                        format!("{prefix}.version"),
+                        "unsupported SOCKS version for Clash export",
+                    ))
+                }
+            };
+            put(&mut m, "type", kind);
+            if let Some(u) = username {
+                put(&mut m, "username", u.clone());
+            }
+            if let Some(p) = password {
+                put(&mut m, "password", p.clone());
+            }
+            *version == 5
+        }
+        OutboundSettings::Shadowsocks {
+            cipher,
+            password,
+            plugin,
+            plugin_opts,
+        } => {
+            put(&mut m, "type", "ss");
+            put(&mut m, "cipher", cipher.clone());
+            put(&mut m, "password", password.clone());
+            if let Some(pl) = plugin {
+                put(&mut m, "plugin", pl.clone());
+            }
+            if !plugin_opts.is_empty() {
+                let mut opts = Mapping::new();
+                for (k, v) in plugin_opts {
+                    put(&mut opts, k, v.clone());
+                }
+                m.insert(key("plugin-opts"), Value::Mapping(opts));
+            }
+            false
+        }
+        OutboundSettings::ShadowsocksR {
+            cipher,
+            password,
+            protocol,
+            protocol_param,
+            obfs,
+            obfs_param,
+        } => {
+            put(&mut m, "type", "ssr");
+            put(&mut m, "cipher", cipher.clone());
+            put(&mut m, "password", password.clone());
+            put(&mut m, "protocol", protocol.clone());
+            if !protocol_param.is_empty() {
+                put(&mut m, "protocol-param", protocol_param.clone());
+            }
+            put(&mut m, "obfs", obfs.clone());
+            if !obfs_param.is_empty() {
+                put(&mut m, "obfs-param", obfs_param.clone());
+            }
+            false
+        }
+        OutboundSettings::Vmess {
+            uuid,
+            alter_id,
+            cipher,
+            transport,
+        } => {
+            put(&mut m, "type", "vmess");
+            put(&mut m, "uuid", uuid.clone());
+            put(&mut m, "alterId", u64::from(*alter_id));
+            put(&mut m, "cipher", cipher.clone());
+            export_clash_transport(&mut m, transport, &prefix)?;
+            true
+        }
+        OutboundSettings::Vless {
+            uuid,
+            flow,
+            transport,
+        } => {
+            put(&mut m, "type", "vless");
+            put(&mut m, "uuid", uuid.clone());
+            if let Some(fl) = flow {
+                put(&mut m, "flow", fl.clone());
+            }
+            export_clash_transport(&mut m, transport, &prefix)?;
+            true
+        }
+        OutboundSettings::Trojan {
+            password,
+            transport,
+        } => {
+            put(&mut m, "type", "trojan");
+            put(&mut m, "password", password.clone());
+            export_clash_transport(&mut m, transport, &prefix)?;
+            true
+        }
+        OutboundSettings::WireGuard {
+            private_key,
+            peer_public_key,
+            preshared_key,
+            local_ipv4,
+            allowed_ips,
+            local_ipv6,
+            mtu,
+            keepalive_secs,
+            reserved,
+            amnezia,
+        } => {
+            if amnezia.is_some() {
+                return Err(ExportError::new(
+                    format!("{prefix}.amnezia"),
+                    "AmneziaWG options cannot be exported to standard Clash YAML",
+                ));
+            }
+            put(&mut m, "type", "wireguard");
+            put(&mut m, "private-key", private_key.clone());
+            put(&mut m, "public-key", peer_public_key.clone());
+            if let Some(psk) = preshared_key {
+                put(&mut m, "pre-shared-key", psk.clone());
+            }
+            put(&mut m, "ip", local_ipv4.clone());
+            if let Some(v6) = local_ipv6 {
+                put(&mut m, "ipv6", v6.clone());
+            }
+            if !allowed_ips.is_empty() {
+                put(
+                    &mut m,
+                    "allowed-ips",
+                    Value::Sequence(allowed_ips.iter().cloned().map(Value::String).collect()),
+                );
+            }
+            put(&mut m, "mtu", u64::from(*mtu));
+            if *keepalive_secs != 0 {
+                put(&mut m, "persistent-keepalive", u64::from(*keepalive_secs));
+            }
+            if let Some(res) = reserved {
+                put(
+                    &mut m,
+                    "reserved",
+                    Value::Sequence(res.iter().map(|&b| Value::from(u64::from(b))).collect()),
+                );
+            }
+            false
+        }
+        _ => {
+            return Err(ExportError::new(
+                format!("{prefix}.type"),
+                "outbound protocol cannot be exported to Clash YAML",
+            ))
+        }
+    };
+
+    put(&mut m, "server", node.server.clone());
+    put(&mut m, "port", u64::from(node.port));
+    if node.udp {
+        put(&mut m, "udp", true);
+    }
+    if node.tfo {
+        put(&mut m, "tfo", true);
+    }
+    if node.mptcp {
+        put(&mut m, "mptcp", true);
+    }
+    if let Some(dp) = &node.dialer_proxy {
+        put(&mut m, "dialer-proxy", dp.clone());
+    }
+    if let Some(iface) = &node.interface_name {
+        put(&mut m, "interface-name", iface.clone());
+    }
+    if let Some(mark) = node.routing_mark {
+        put(&mut m, "routing-mark", u64::from(mark));
+    }
+
+    let tls_enabled = node.tls.as_ref().is_some_and(|t| t.enabled);
+    if mandatory_tls && !tls_enabled {
+        return Err(ExportError::new(
+            format!("{prefix}.tls"),
+            "TLS is required for this protocol",
+        ));
+    }
+    if let Some(tls) = &node.tls {
+        if tls.enabled {
+            if !supports_tls {
+                return Err(ExportError::new(
+                    format!("{prefix}.tls"),
+                    "protocol does not support TLS in Clash YAML export",
+                ));
+            }
+            if tls.ech_config.is_some() {
+                return Err(ExportError::new(
+                    format!("{prefix}.tls.ech"),
+                    "ECH config export to Clash YAML is not supported yet",
+                ));
+            }
+            put(&mut m, "tls", true);
+            if let Some(sni) = &tls.sni {
+                put(&mut m, "sni", sni.clone());
+            }
+            if !tls.alpn.is_empty() {
+                put(
+                    &mut m,
+                    "alpn",
+                    Value::Sequence(tls.alpn.iter().cloned().map(Value::String).collect()),
+                );
+            }
+            if tls.skip_cert_verify {
+                put(&mut m, "skip-cert-verify", true);
+            }
+            if let Some(fp) = &tls.utls_fingerprint {
+                put(&mut m, "client-fingerprint", fp.clone());
+            }
+            if let Some(reality) = &tls.reality {
+                if reality.spider_x.is_some() {
+                    return Err(ExportError::new(
+                        format!("{prefix}.reality-opts.spider-x"),
+                        "Reality spider-x export to Clash YAML is not supported yet",
+                    ));
+                }
+                let mut rm = Mapping::new();
+                put(&mut rm, "public-key", reality.public_key.clone());
+                if !reality.short_id.is_empty() {
+                    put(&mut rm, "short-id", reality.short_id.clone());
+                }
+                m.insert(key("reality-opts"), Value::Mapping(rm));
+            }
+        }
+    }
+
+    Ok(m)
+}
+
+fn export_clash_transport(
+    m: &mut Mapping,
+    transport: &TransportOpts,
+    prefix: &str,
+) -> Result<(), ExportError> {
+    match transport {
+        TransportOpts::Tcp => Ok(()),
+        TransportOpts::Ws {
+            path,
+            headers,
+            max_early_data,
+        } => {
+            put(m, "network", "ws");
+            let mut ws = Mapping::new();
+            put(&mut ws, "path", path.clone());
+            if !headers.is_empty() {
+                let mut hm = Mapping::new();
+                for (k, v) in headers {
+                    put(&mut hm, k, v.clone());
+                }
+                ws.insert(key("headers"), Value::Mapping(hm));
+            }
+            if *max_early_data != 0 {
+                put(&mut ws, "max-early-data", u64::from(*max_early_data));
+            }
+            m.insert(key("ws-opts"), Value::Mapping(ws));
+            Ok(())
+        }
+        TransportOpts::Grpc { service_name } => {
+            put(m, "network", "grpc");
+            let mut grpc = Mapping::new();
+            put(&mut grpc, "grpc-service-name", service_name.clone());
+            m.insert(key("grpc-opts"), Value::Mapping(grpc));
+            Ok(())
+        }
+        _ => Err(ExportError::new(
+            format!("{prefix}.network"),
+            "transport cannot be exported to Clash YAML",
+        )),
+    }
+}

@@ -145,6 +145,7 @@ final class SplitTunnelController {
             return
         }
 
+        let previousReference = target.protocolConfiguration?.passwordReference
         let configuration = NETunnelProviderProtocol()
         configuration.providerBundleIdentifier = providerID
         configuration.serverAddress = "ClashNext"
@@ -180,6 +181,14 @@ final class SplitTunnelController {
               manager.onDemandRules?.isEmpty != false, !installed.includeAllNetworks else {
             message = "Couldn’t verify the saved VPN configuration."
             return
+        }
+        if let previousReference, previousReference != item.reference, let reloaded,
+           reloaded.values.allSatisfy({ manager in
+               guard let proto = manager.protocolConfiguration else { return false }
+               return proto.passwordReference != previousReference
+           }) {
+            let removed = await Task.detached { keychain.removeReplaced(reference: previousReference) }.value
+            if !removed { message = "The previous Keychain item couldn’t be removed." }
         }
         guard Self.isIdle(manager.connection.status) else {
             message = "The system VPN changed state before it could be started."

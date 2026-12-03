@@ -3,7 +3,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main, dev/apple-core]
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
@@ -54,7 +54,8 @@ jobs:
           test "$(plutil -extract NSExtension.NSExtensionPointIdentifier raw "$ext")" = com.apple.networkextension.packet-tunnel
           test "$(plutil -extract NSExtension.NSExtensionPrincipalClass raw "$ext")" = CNPacketTunnel.PacketTunnelProvider
           group=$(plutil -extract CNKeychainGroup raw "$info")
-          test -n "$group" && test "$group" = "$(plutil -extract CNKeychainGroup raw "$ext")"
+          test -n "$group"
+          test "$group" = "$(plutil -extract CNKeychainGroup raw "$ext")"
           printf 'APP=%s\n' "$app" >> "$GITHUB_ENV"
       - name: Launch macOS app
         if: matrix.target == 'aarch64-apple-darwin'

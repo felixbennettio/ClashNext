@@ -33,6 +33,13 @@ pub unsafe extern "C" fn cn_session_open(
     name: *const u8,
     name_len: usize,
 ) -> *mut CNMeshSession {
+    unsafe { cn_session_open_with_route(profile, len, name, name_len, ptr::null_mut()) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn cn_session_open_with_route(
+    profile: *const u8, len: usize, name: *const u8, name_len: usize, route: *mut super::CNSplitRoute,
+) -> *mut CNMeshSession {
     if profile.is_null()
         || name.is_null()
         || !(1..=super::MAX_BYTES).contains(&len)
@@ -56,6 +63,7 @@ pub unsafe extern "C" fn cn_session_open(
                 Session::start(&cfg, sock, 1).await
             })
             .ok()?;
+        if !route.is_null() { unsafe { route.write(super::CNSplitRoute::from(&cfg)) }; }
         Some(Box::into_raw(Box::new(CNMeshSession {
             session,
             runtime,

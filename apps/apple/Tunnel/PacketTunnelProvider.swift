@@ -10,6 +10,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let queue = DispatchQueue(label: "zone.routeforge.clashnext.packet-flow")
     private var handle: OpaquePointer?
     private var timer: DispatchSourceTimer?
+    private var pollDelay = 10
     private var generation = UUID()
     private var buffer = [UInt8]()
 
@@ -40,8 +41,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
                     try Array(node.utf8).withUnsafeBufferPointer { name in
                         let bytes = raw.bindMemory(to: UInt8.self)
-                        guard cn_split_route(bytes.baseAddress, bytes.count, name.baseAddress, name.count, &route) == 0 else { throw Failure.configuration }
-                        self.handle = cn_session_open(bytes.baseAddress, bytes.count, name.baseAddress, name.count)
+                        self.handle = cn_session_open_with_route(bytes.baseAddress, bytes.count, name.baseAddress, name.count, &route)
                         guard self.handle != nil else { throw Failure.session }
                     }
                 }
@@ -59,7 +59,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     if let error { self.closeSession(); completionHandler(error); return }
                     self.readPackets(token)
                     let timer = DispatchSource.makeTimerSource(queue: self.queue)
-                    timer.schedule(deadline: .now(), repeating: .milliseconds(10), leeway: .milliseconds(2))
+                    self.pollDelay = 10
+                    timer.schedule(deadline: .now())
                     timer.setEventHandler { [weak self] in self?.drain(token) }
                     self.timer = timer; timer.resume()
                     completionHandler(nil)
@@ -76,6 +77,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 for (data, family) in zip(packets, families) where family.int32Value == AF_INET {
                     let status = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in cn_session_send(handle, raw.bindMemory(to: UInt8.self).baseAddress, raw.count) }
                     if status == 2 { self.fail(); return }
+                    if status == 0 && self.pollDelay > 10 {
+                        self.pollDelay = 10
+                        self.timer?.schedule(deadline: .now() + .milliseconds(10))
+                    }
                 }
                 self.readPackets(token)
             }
@@ -92,7 +97,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             guard status == 0, length > 0, length <= buffer.count else { fail(); return }
             packets.append(Data(buffer.prefix(length)))
         }
-        if !packets.isEmpty && !packetFlow.writePackets(packets, withProtocols: Array(repeating: NSNumber(value: AF_INET), count: packets.count)) { fail() }
+        if !packets.isEmpty && !packetFlow.writePackets(packets, withProtocols: Array(repeating: NSNumber(value: AF_INET), count: packets.count)) { fail(); return }
+        pollDelay = packets.isEmpty ? min(160, pollDelay * 2) : 10
+        timer?.schedule(deadline: .now() + .milliseconds(packets.count == 32 ? 0 : pollDelay))
     }
 
     private func fail() { closeSession(); cancelTunnelWithError(Failure.packetFlow) }

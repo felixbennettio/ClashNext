@@ -259,9 +259,10 @@ fn run() -> Result<Option<Value>, String> {
                     return Err("control listener requires a loopback address".into());
                 }
             }
-            let runtime = ProxyRuntime::from_profile(&ir).map_err(|e| e.to_string())?;
+            let roots = load_root_store(args.tls_ca_cert.as_deref())?;
+            let runtime = ProxyRuntime::from_profile_with_roots(&ir, roots.clone())
+                .map_err(|e| e.to_string())?;
             let shared_dns = if args.enable_dns {
-                let roots = load_root_store(args.tls_ca_cert.as_deref())?;
                 let dns = SharedDns::from_config_with_roots(&ir.dns, roots)
                     .map_err(|e| e.to_string())?;
                 runtime.attach_dns(Some(dns.clone()));

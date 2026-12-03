@@ -6,14 +6,16 @@ use crate::{
         ConfigError, DialFailure, OutboundTable, RouteAction, SelectionError, TargetAddr,
         TargetHost,
     },
+    protocols::BoxStream,
     telemetry::{FailureKind, SessionGuard, Telemetry, TelemetrySnapshot},
     Host, Reply, Request,
 };
 use arc_swap::ArcSwap;
-use cn_dns::configured::SharedDns;
+use cn_dns::{configured::SharedDns, resolver::webpki_root_store};
 use cn_ir::model::IrProfile;
 use cn_rules::{CompileError as RuleCompileError, Decision, Query, RuleTable};
 use parking_lot::RwLock;
+use rustls::RootCertStore;
 use std::{
     collections::BTreeMap,
     io,
@@ -43,12 +45,21 @@ pub struct ProxyRuntime {
     policy: ArcSwap<CompiledPolicy>,
     selections: RwLock<BTreeMap<String, String>>,
     dns: RwLock<Option<SharedDns>>,
+    tls_roots: RwLock<RootCertStore>,
     telemetry: Arc<Telemetry>,
     listener_addr: RwLock<Option<SocketAddr>>,
 }
 
 impl ProxyRuntime {
     pub fn new(rules: Arc<RuleTable>, outbounds: Arc<OutboundTable>) -> Arc<Self> {
+        Self::new_with_roots(rules, outbounds, webpki_root_store())
+    }
+
+    pub fn new_with_roots(
+        rules: Arc<RuleTable>,
+        outbounds: Arc<OutboundTable>,
+        roots: RootCertStore,
+    ) -> Arc<Self> {
         let telemetry = Arc::new(Telemetry::new());
         telemetry.ensure_nodes(outbounds.proxy_node_names());
         let selections = outbounds.default_selections();
@@ -56,12 +67,20 @@ impl ProxyRuntime {
             policy: ArcSwap::from_pointee(CompiledPolicy { rules, outbounds }),
             selections: RwLock::new(selections),
             dns: RwLock::new(None),
+            tls_roots: RwLock::new(roots),
             telemetry,
             listener_addr: RwLock::new(None),
         })
     }
 
     pub fn from_profile(profile: &IrProfile) -> Result<Arc<Self>, RuntimeError> {
+        Self::from_profile_with_roots(profile, webpki_root_store())
+    }
+
+    pub fn from_profile_with_roots(
+        profile: &IrProfile,
+        roots: RootCertStore,
+    ) -> Result<Arc<Self>, RuntimeError> {
         if profile.allow_lan {
             return Err(RuntimeError::Outbound(ConfigError::new(
                 "profile.allow-lan",
@@ -69,8 +88,8 @@ impl ProxyRuntime {
             )));
         }
         let rules = Arc::new(RuleTable::compile(&profile.rules)?);
-        let outbounds = Arc::new(OutboundTable::from_profile(profile)?);
-        Ok(Self::new(rules, outbounds))
+        let outbounds = Arc::new(OutboundTable::from_profile_with_roots(profile, &roots)?);
+        Ok(Self::new_with_roots(rules, outbounds, roots))
     }
 
     pub fn from_profile_with_dns(
@@ -107,7 +126,10 @@ impl ProxyRuntime {
             )));
         }
         let rules = Arc::new(RuleTable::compile(&profile.rules)?);
-        let outbounds = Arc::new(OutboundTable::from_profile(profile)?);
+        let outbounds = {
+            let roots = self.tls_roots.read();
+            Arc::new(OutboundTable::from_profile_with_roots(profile, &roots)?)
+        };
         if let Some(bound) = *self.listener_addr.read() {
             outbounds.ensure_not_listener(bound)?;
         }
@@ -158,7 +180,7 @@ impl ProxyRuntime {
         request: Request,
         src_port: u16,
         guard: &mut SessionGuard,
-    ) -> Result<TcpStream, Reply> {
+    ) -> Result<(BoxStream, Option<SocketAddr>), Reply> {
         let policy = self.policy.load_full();
         let dns = self.dns.read().clone();
 
@@ -248,7 +270,8 @@ impl ProxyRuntime {
 
         let mut last_failure = Reply::NotAllowed;
         for (node_name, action) in candidates {
-            match action {
+            let started = Instant::now();
+            let dial_res = match action {
                 RouteAction::Reject => {
                     self.telemetry.record_rejected();
                     return Err(Reply::NotAllowed);
@@ -275,27 +298,33 @@ impl ProxyRuntime {
                         return Err(Reply::NotAllowed);
                     }
                     match TcpStream::connect(SocketAddr::new(resolved_ip, request.port)).await {
-                        Ok(stream) => return Ok(stream),
+                        Ok(stream) => {
+                            let local = stream.local_addr().ok();
+                            return Ok((Box::new(stream), local));
+                        }
                         Err(err) => {
                             last_failure = map_connect_error(err);
+                            continue;
                         }
                     }
                 }
-                RouteAction::Socks5(upstream) => {
-                    let started = Instant::now();
-                    match upstream.connect(target_addr).await {
-                        Ok(stream) => {
-                            let node_metrics = self
-                                .telemetry
-                                .record_node_success(node_name, started.elapsed());
-                            guard.attach_node(node_metrics);
-                            return Ok(stream);
-                        }
-                        Err(DialFailure { reply, kind }) => {
-                            self.telemetry.record_node_failure(node_name, kind);
-                            last_failure = reply;
-                        }
-                    }
+                RouteAction::Socks5(upstream) => upstream.connect(target_addr).await,
+                RouteAction::Http(upstream) => upstream.connect(target_addr).await,
+                RouteAction::Trojan(upstream) => upstream.connect(target_addr).await,
+                RouteAction::Shadowsocks(upstream) => upstream.connect(target_addr).await,
+            };
+
+            match dial_res {
+                Ok((stream, local)) => {
+                    let node_metrics = self
+                        .telemetry
+                        .record_node_success(node_name, started.elapsed());
+                    guard.attach_node(node_metrics);
+                    return Ok((stream, local));
+                }
+                Err(DialFailure { reply, kind }) => {
+                    self.telemetry.record_node_failure(node_name, kind);
+                    last_failure = reply;
                 }
             }
         }

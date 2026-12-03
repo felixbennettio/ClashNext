@@ -17,6 +17,8 @@ pub mod protocols;
 pub mod runtime;
 pub mod sniff;
 pub mod telemetry;
+pub mod tun;
+mod tun_udp;
 pub mod udp;
 pub mod ws;
 use cn_rules::RuleTable;

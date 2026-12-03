@@ -42,7 +42,6 @@ typedef struct {
 /* Selects one UTF-8 node name; route is unchanged on failure. No keys are returned. */
 uint32_t cn_split_route(const uint8_t *bytes, size_t len, const uint8_t *name, size_t name_len, CNSplitRoute *route);
 
-#ifndef __ANDROID__
 typedef struct CNRuntimeHandle CNRuntimeHandle;
 
 typedef struct {
@@ -102,7 +101,21 @@ uint32_t cn_runtime_exchange_ipv4_udp(
 
 /* Stops any background listener, releases the runtime, and clears `*handle`. */
 uint32_t cn_runtime_close(CNRuntimeHandle **handle);
-#endif
+
+/* Opens a Clash YAML TUN runtime. The optional UTF-8 CNRB path is NULL/0 when
+ * unused. MTU must be 1280–9000, sniff must be 0 or 1. Returns 0 on failure. */
+uint64_t cn_tun_open(const uint8_t *profile, size_t profile_len,
+                     const uint8_t *cnrb_path, size_t cnrb_path_len,
+                     uint16_t mtu, uint8_t sniff);
+
+/* Status: 0 success, 1 would block, -1 invalid input or handle, -2 stopped/error.
+ * Packets are raw IPv4/IPv6. Send copies the packet into a bounded queue.
+ * Receive requires at least MTU bytes and modifies output only on success. */
+int32_t cn_tun_send_packet(uint64_t handle, const uint8_t *packet, size_t len);
+int32_t cn_tun_recv_packet(uint64_t handle, uint8_t *out, size_t cap, size_t *out_len);
+int32_t cn_tun_memory_warning(uint64_t handle);
+/* Removes the handle and clears the caller's slot. A zero slot is already closed. */
+int32_t cn_tun_close(uint64_t *handle);
 
 #ifdef __APPLE__
 typedef struct CNMeshSession CNMeshSession;

@@ -4,10 +4,12 @@ use crate::{
     map_connect_error,
     outbound::{
         hash_target_addr, ConfigError, DialFailure, OutboundTable, RouteAction, SelectionError,
-        TargetAddr, TargetHost, MAX_CHAIN_HOPS,
+        Socks5UdpSession, TargetAddr, TargetHost, MAX_CHAIN_HOPS,
     },
     prober::ProbeError,
-    protocols::{bind_udp_matching, BoxStream, UpstreamEndpoint},
+    protocols::{
+        bind_udp_matching, BoxStream, ShadowsocksUpstream, TrojanUdpSession, UpstreamEndpoint,
+    },
     telemetry::{
         ConnectionSnapshot, FailureKind, NodeLease, SessionGuard, Telemetry, TelemetrySnapshot,
         TrafficWindowSnapshot,
@@ -54,6 +56,31 @@ pub enum RuntimeError {
 pub struct CompiledPolicy {
     pub rules: Arc<RuleTable>,
     pub outbounds: Arc<OutboundTable>,
+}
+
+pub(crate) enum UdpFlowTransport {
+    Direct(UdpSocket),
+    Socks5(Socks5UdpSession),
+    Shadowsocks {
+        upstream: ShadowsocksUpstream,
+        host: Host,
+        port: u16,
+    },
+    Trojan(TrojanUdpSession),
+}
+
+pub(crate) struct UdpFlow {
+    pub(crate) transport: UdpFlowTransport,
+    pub(crate) node: Option<String>,
+    pub(crate) _leases: Vec<NodeLease>,
+}
+
+pub(crate) fn udp_target(host: &Host, port: u16) -> TargetAddr<'_> {
+    let host = match host {
+        Host::Ip(ip) => TargetHost::Ip(*ip),
+        Host::Domain(name) => TargetHost::Domain(name),
+    };
+    TargetAddr { host, port }
 }
 
 pub struct ProxyRuntime {
@@ -743,18 +770,16 @@ impl ProxyRuntime {
         }
     }
 
-    pub(crate) async fn exchange_udp_datagram(
+    async fn resolve_udp_route<'a>(
         &self,
+        policy: &'a CompiledPolicy,
+        dns: Option<&SharedDns>,
         request: Request,
         src_port: u16,
-        payload: &[u8],
-        deadline: Duration,
-    ) -> Result<Vec<u8>, Reply> {
-        let policy = self.policy.load_full();
-        let dns = self.dns.read().clone();
+    ) -> Result<(Host, Option<IpAddr>, &'a str), Reply> {
 
         let effective_host = match request.host {
-            Host::Ip(ip) => match dns.as_ref().and_then(|d| d.lookup_fake_ip_domain(ip)) {
+            Host::Ip(ip) => match dns.and_then(|d| d.lookup_fake_ip_domain(ip)) {
                 Some(recovered) => Host::Domain(recovered),
                 None => Host::Ip(ip),
             },
@@ -783,7 +808,7 @@ impl ProxyRuntime {
         });
 
         if matches!(decision, Decision::NeedsAddress { .. }) {
-            let (Some(domain_name), Some(dns_handle)) = (domain, dns.as_ref()) else {
+            let (Some(domain_name), Some(dns_handle)) = (domain, dns) else {
                 self.telemetry.record_rejected();
                 return Err(Reply::NotAllowed);
             };
@@ -811,16 +836,172 @@ impl ProxyRuntime {
             return Err(Reply::NotAllowed);
         };
 
-        let target_addr = match &effective_host {
-            Host::Ip(ip) => TargetAddr {
-                host: TargetHost::Ip(*ip),
-                port: request.port,
-            },
-            Host::Domain(name) => TargetAddr {
-                host: TargetHost::Domain(name.as_str()),
-                port: request.port,
-            },
+        Ok((effective_host, destination, target))
+    }
+
+    async fn udp_direct_endpoint(
+        &self,
+        destination: Option<IpAddr>,
+        target: TargetAddr<'_>,
+        dns: Option<&SharedDns>,
+    ) -> Result<SocketAddr, Reply> {
+        let ip = match (destination, target.host, dns) {
+            (Some(ip), _, _) => Some(ip),
+            (None, TargetHost::Domain(name), Some(dns)) => {
+                dns.resolve_ip_for_routing(name).await.ok().flatten()
+            }
+            _ => None,
         };
+        match ip {
+            Some(ip) if ip.is_loopback() => Ok(SocketAddr::new(ip, target.port)),
+            invalid => {
+                self.telemetry.record_rejected();
+                Err(if invalid.is_some() {
+                    Reply::NotAllowed
+                } else {
+                    Reply::HostUnreachable
+                })
+            }
+        }
+    }
+
+    pub(crate) async fn open_udp_flow(
+        &self,
+        request: Request,
+        src_port: u16,
+        attempt_timeout: Duration,
+    ) -> Result<UdpFlow, Reply> {
+        let port = request.port;
+        let policy = self.policy.load_full();
+        let dns = self.dns();
+        let (host, destination, target) = self
+            .resolve_udp_route(&policy, dns.as_ref(), request, src_port)
+            .await?;
+        let target_addr = udp_target(&host, port);
+        let candidates = {
+            let selections = self.selections.read();
+            policy.outbounds.resolve_candidates_hashed(
+                target,
+                &selections,
+                &self.telemetry,
+                hash_target_addr(target_addr),
+            )
+        };
+        if candidates.is_empty() {
+            self.telemetry.record_rejected();
+        }
+        let mut last_failure = Reply::NotAllowed;
+        for (node, action) in candidates {
+            if !action.supports_udp() {
+                last_failure = Reply::CommandNotSupported;
+                continue;
+            }
+            // Try only the UDP-capable candidates permitted by the selected group.
+            match action {
+                RouteAction::Reject => {
+                    self.telemetry.record_rejected();
+                    return Err(Reply::NotAllowed);
+                }
+                RouteAction::Direct => {
+                    let remote = self
+                        .udp_direct_endpoint(destination, target_addr, dns.as_ref())
+                        .await?;
+                    last_failure = match timeout(attempt_timeout, connect_udp(remote)).await {
+                        Ok(Ok(socket)) => {
+                            return Ok(UdpFlow {
+                                transport: UdpFlowTransport::Direct(socket),
+                                node: None,
+                                _leases: Vec::new(),
+                            });
+                        }
+                        Ok(Err(error)) => map_connect_error(error),
+                        Err(_) => Reply::GeneralFailure,
+                    };
+                    continue;
+                }
+                RouteAction::Shadowsocks(upstream) => {
+                    return Ok(UdpFlow {
+                        transport: UdpFlowTransport::Shadowsocks {
+                            upstream: upstream.clone(),
+                            host,
+                            port,
+                        },
+                        node: Some(node.to_owned()),
+                        _leases: Vec::new(),
+                    });
+                }
+                _ => {}
+            }
+            let started = Instant::now();
+            let opened = async {
+                let (transport, leases) = match action {
+                    RouteAction::Socks5(upstream) => {
+                        let session = upstream.open_udp(target_addr).await?;
+                        (UdpFlowTransport::Socks5(session), Vec::new())
+                    }
+                    RouteAction::Trojan(upstream) => {
+                        let (stream, _, leases) = self
+                            .open_endpoint_transport(&policy, node, upstream.upstream_endpoint(), 1)
+                            .await?;
+                        let session = upstream.open_udp_over_stream(stream, target_addr).await?;
+                        (UdpFlowTransport::Trojan(session), leases)
+                    }
+                    _ => unreachable!("handled above"),
+                };
+                Ok((transport, leases))
+            };
+            match timeout(attempt_timeout, opened).await {
+                Ok(Ok((transport, mut leases))) => {
+                    leases.push(self.telemetry.record_node_success(node, started.elapsed()));
+                    return Ok(UdpFlow {
+                        transport,
+                        node: Some(node.to_owned()),
+                        _leases: leases,
+                    });
+                }
+                Ok(Err(DialFailure { reply, kind })) => {
+                    self.telemetry.record_node_failure(node, kind);
+                    last_failure = reply;
+                }
+                Err(_) => {
+                    self.telemetry.record_node_failure(node, FailureKind::TimedOut);
+                    last_failure = Reply::GeneralFailure;
+                }
+            }
+        }
+        Err(last_failure)
+    }
+
+    pub(crate) fn record_udp_flow_traffic(&self, sent: usize, received: usize) {
+        self.telemetry.add_traffic(sent as u64, received as u64);
+    }
+
+    pub(crate) fn record_udp_flow_failure(&self, node: Option<&str>, kind: FailureKind) {
+        if let Some(node) = node {
+            self.telemetry.record_node_failure(node, kind);
+        }
+    }
+
+    pub(crate) fn record_udp_exchange_success(&self, node: Option<&str>, rtt: Duration) {
+        if let Some(node) = node {
+            let _lease = self.telemetry.record_node_success(node, rtt);
+        }
+    }
+
+    pub(crate) async fn exchange_udp_datagram(
+        &self,
+        request: Request,
+        src_port: u16,
+        payload: &[u8],
+        deadline: Duration,
+    ) -> Result<Vec<u8>, Reply> {
+        let policy = self.policy.load_full();
+        let dns = self.dns();
+        let port = request.port;
+        let (host, destination, target) = self
+            .resolve_udp_route(&policy, dns.as_ref(), request, src_port)
+            .await?;
+        let target_addr = udp_target(&host, port);
         let hash_key = hash_target_addr(target_addr);
 
         let candidates = {
@@ -848,30 +1029,11 @@ impl ProxyRuntime {
                     return Err(Reply::NotAllowed);
                 }
                 RouteAction::Direct => {
-                    let resolved_ip = match (destination, domain, dns.as_ref()) {
-                        (Some(ip), _, _) => ip,
-                        (None, Some(name), Some(dns_handle)) => {
-                            match dns_handle.resolve_ip_for_routing(name).await {
-                                Ok(Some(ip)) => ip,
-                                Ok(None) | Err(_) => {
-                                    self.telemetry.record_rejected();
-                                    return Err(Reply::HostUnreachable);
-                                }
-                            }
-                        }
-                        (None, _, _) => {
-                            self.telemetry.record_rejected();
-                            return Err(Reply::HostUnreachable);
-                        }
-                    };
-                    if !resolved_ip.is_loopback() {
-                        self.telemetry.record_rejected();
-                        return Err(Reply::NotAllowed);
-                    }
-                    let remote = SocketAddr::new(resolved_ip, request.port);
+                    let remote = self
+                        .udp_direct_endpoint(destination, target_addr, dns.as_ref())
+                        .await?;
                     let direct_res = timeout(deadline, async {
-                        let sock = UdpSocket::bind(bind_udp_matching(remote)).await?;
-                        sock.connect(remote).await?;
+                        let sock = connect_udp(remote).await?;
                         sock.send(payload).await?;
                         let mut buf = vec![0u8; 65_535];
                         let n = sock.recv(&mut buf).await?;
@@ -975,4 +1137,10 @@ impl ProxyRuntime {
         }
         Err(last_failure)
     }
+}
+
+async fn connect_udp(remote: SocketAddr) -> io::Result<UdpSocket> {
+    let socket = UdpSocket::bind(bind_udp_matching(remote)).await?;
+    socket.connect(remote).await?;
+    Ok(socket)
 }

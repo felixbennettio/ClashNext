@@ -358,6 +358,17 @@ impl SharedDns {
         }
     }
 
+    /// Resolves a DNS message for an in-process transport such as TUN. A UDP
+    /// caller supplies its packet payload limit so oversized answers get TC set.
+    pub async fn resolve_packet(&self, query: &[u8], udp_limit: Option<usize>) -> io::Result<Vec<u8>> {
+        let (prepared, request) = self.prepare(query)?;
+        let reply = prepared.finish(query, &request).await?;
+        match udp_limit {
+            Some(limit) => udp_reply_with_limit(&request, reply, limit),
+            None => Ok(reply),
+        }
+    }
+
     pub async fn serve(self, udp: UdpSocket, tcp: TcpListener) -> io::Result<()> {
         if !udp.local_addr()?.ip().is_loopback() || udp.local_addr()? != tcp.local_addr()? {
             return Err(invalid("expected matching loopback DNS listeners"));
@@ -452,10 +463,15 @@ async fn write_frame(stream: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn udp_reply(request: &Message, reply: Vec<u8>) -> io::Result<Vec<u8>> {
+    udp_reply_with_limit(request, reply, 65507)
+}
+
+fn udp_reply_with_limit(request: &Message, reply: Vec<u8>, transport_limit: usize) -> io::Result<Vec<u8>> {
     let limit = request
         .extensions()
         .as_ref()
-        .map_or(512, |e| usize::from(e.max_payload()).clamp(512, 65507));
+        .map_or(512, |e| usize::from(e.max_payload()).clamp(512, 65507))
+        .min(transport_limit);
     if reply.len() <= limit {
         return Ok(reply);
     }
@@ -466,6 +482,9 @@ fn udp_reply(request: &Message, reply: Vec<u8>) -> io::Result<Vec<u8>> {
         .set_recursion_desired(request.recursion_desired())
         .set_recursion_available(true)
         .add_query(request.queries()[0].clone());
-    tc.to_vec()
-        .map_err(|_| invalid("cannot encode truncated answer"))
+    let truncated = tc.to_vec().map_err(|_| invalid("cannot encode truncated answer"))?;
+    if truncated.len() > limit {
+        return Err(invalid("truncated answer exceeds transport limit"));
+    }
+    Ok(truncated)
 }

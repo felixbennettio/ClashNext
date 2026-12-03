@@ -43,6 +43,7 @@ const ATYP_DOMAIN: u8 = 3;
 const ATYP_IPV6: u8 = 4;
 const SS_TAG_LEN: usize = 16;
 const SS_MAX_PAYLOAD: usize = 0x3fff;
+pub(crate) const UDP_BUFFER_LEN: usize = 65_535;
 
 const VLESS_VERSION: u8 = 0x00;
 const VLESS_CMD_TCP: u8 = 0x01;
@@ -608,86 +609,109 @@ impl TrojanUpstream {
         target: TargetAddr<'_>,
         payload: &[u8],
     ) -> Result<Vec<u8>, DialFailure> {
-        let payload_len = u16::try_from(payload.len()).map_err(|_| DialFailure {
-            reply: Reply::GeneralFailure,
-            kind: FailureKind::ProtocolError,
-        })?;
-        let addr_wire = encode_socks5_target(target)?;
-        let tls = self.tls.wrap_stream(stream).await?;
-        let mut stream = self.transport.wrap_stream(tls).await?;
+        let payload_len = u16::try_from(payload.len()).map_err(|_| DialFailure::protocol())?;
+        let TrojanUdpSession {
+            mut stream,
+            target_wire,
+        } = self.open_udp_over_stream(stream, target).await?;
+        TrojanUdpSession::send(&mut stream, &target_wire, payload_len, payload).await?;
+        let atyp = stream.read_u8().await.map_err(|_| DialFailure::general())?;
+        let out = TrojanUdpSession::read_frame(&mut stream, atyp, None).await?;
+        let _ = stream.shutdown().await;
+        Ok(out)
+    }
 
-        let mut frame = Vec::with_capacity(
-            56 + 2 + 1 + addr_wire.len() + 2 + addr_wire.len() + 2 + 2 + payload.len(),
-        );
-        frame.extend_from_slice(&self.credential_hex);
-        frame.extend_from_slice(b"\r\n");
-        frame.push(0x03); // UDP ASSOCIATE
-        frame.extend_from_slice(&addr_wire);
-        frame.extend_from_slice(b"\r\n");
-        frame.extend_from_slice(&addr_wire);
-        frame.extend_from_slice(&payload_len.to_be_bytes());
-        frame.extend_from_slice(b"\r\n");
-        frame.extend_from_slice(payload);
-
-        stream.write_all(&frame).await.map_err(|_| DialFailure {
-            reply: Reply::GeneralFailure,
-            kind: FailureKind::GeneralFailure,
-        })?;
-        stream.flush().await.map_err(|_| DialFailure {
-            reply: Reply::GeneralFailure,
-            kind: FailureKind::GeneralFailure,
-        })?;
-
-        let atyp = stream.read_u8().await.map_err(|_| DialFailure {
-            reply: Reply::GeneralFailure,
-            kind: FailureKind::GeneralFailure,
-        })?;
-        let skip_len = match atyp {
-            ATYP_IPV4 => 4 + 2,
-            ATYP_IPV6 => 16 + 2,
-            ATYP_DOMAIN => {
-                let dlen = usize::from(stream.read_u8().await.map_err(|_| DialFailure {
-                    reply: Reply::GeneralFailure,
-                    kind: FailureKind::GeneralFailure,
-                })?);
-                dlen + 2
-            }
-            _ => {
-                return Err(DialFailure {
-                    reply: Reply::GeneralFailure,
-                    kind: FailureKind::ProtocolError,
-                })
-            }
-        };
-        let mut skip_buf = [0u8; 257];
-        stream
-            .read_exact(&mut skip_buf[..skip_len])
-            .await
-            .map_err(|_| DialFailure {
-                reply: Reply::GeneralFailure,
-                kind: FailureKind::GeneralFailure,
-            })?;
-        let resp_len = usize::from(stream.read_u16().await.map_err(|_| DialFailure {
-            reply: Reply::GeneralFailure,
-            kind: FailureKind::GeneralFailure,
-        })?);
-        let mut crlf = [0u8; 2];
-        stream.read_exact(&mut crlf).await.map_err(|_| DialFailure {
-            reply: Reply::GeneralFailure,
-            kind: FailureKind::GeneralFailure,
-        })?;
-        if &crlf != b"\r\n" {
+    pub(crate) async fn open_udp_over_stream(
+        &self,
+        stream: BoxStream,
+        target: TargetAddr<'_>,
+    ) -> Result<TrojanUdpSession, DialFailure> {
+        if !self.supports_udp() {
             return Err(DialFailure {
-                reply: Reply::GeneralFailure,
+                reply: Reply::CommandNotSupported,
                 kind: FailureKind::ProtocolError,
             });
         }
-        let mut out = vec![0u8; resp_len];
-        stream.read_exact(&mut out).await.map_err(|_| DialFailure {
-            reply: Reply::GeneralFailure,
-            kind: FailureKind::GeneralFailure,
-        })?;
-        let _ = stream.shutdown().await;
+        let target_wire = encode_socks5_target(target)?;
+        let tls = self.tls.wrap_stream(stream).await?;
+        let mut stream = self.transport.wrap_stream(tls).await?;
+
+        let mut header = Vec::with_capacity(56 + 2 + 1 + target_wire.len() + 2);
+        header.extend_from_slice(&self.credential_hex);
+        header.extend_from_slice(b"\r\n");
+        header.push(0x03); // UDP ASSOCIATE
+        header.extend_from_slice(&target_wire);
+        header.extend_from_slice(b"\r\n");
+        stream
+            .write_all(&header)
+            .await
+            .map_err(|_| DialFailure::general())?;
+        stream.flush().await.map_err(|_| DialFailure::general())?;
+        Ok(TrojanUdpSession { stream, target_wire })
+    }
+}
+
+pub(crate) struct TrojanUdpSession {
+    pub(crate) stream: BoxStream,
+    pub(crate) target_wire: Vec<u8>,
+}
+
+impl TrojanUdpSession {
+    pub(crate) async fn send<W: AsyncWrite + Unpin + ?Sized>(
+        stream: &mut W,
+        target_wire: &[u8],
+        payload_len: u16,
+        payload: &[u8],
+    ) -> Result<(), DialFailure> {
+        let mut frame = Vec::with_capacity(target_wire.len() + 4 + payload.len());
+        frame.extend_from_slice(target_wire);
+        frame.extend_from_slice(&payload_len.to_be_bytes());
+        frame.extend_from_slice(b"\r\n");
+        frame.extend_from_slice(payload);
+        stream
+            .write_all(&frame)
+            .await
+            .map_err(|_| DialFailure::general())?;
+        stream.flush().await.map_err(|_| DialFailure::general())
+    }
+
+    pub(crate) async fn read_frame<R: AsyncRead + Unpin + ?Sized>(
+        stream: &mut R,
+        atyp: u8,
+        expected_target: Option<&[u8]>,
+    ) -> Result<Vec<u8>, DialFailure> {
+        let mut addr = [0; 259]; // ATYP, optional length byte, address, port
+        addr[0] = atyp;
+        let (start, len) = match atyp {
+            ATYP_IPV4 => (1, 4 + 2),
+            ATYP_IPV6 => (1, 16 + 2),
+            ATYP_DOMAIN => {
+                addr[1] = stream.read_u8().await.map_err(|_| DialFailure::general())?;
+                (2, usize::from(addr[1]) + 2)
+            }
+            _ => return Err(DialFailure::protocol()),
+        };
+        stream
+            .read_exact(&mut addr[start..start + len])
+            .await
+            .map_err(|_| DialFailure::general())?;
+        if let Some(expected) = expected_target {
+            udp_reply_payload_offset(&addr[..start + len], Some(expected))?;
+        }
+        let resp_len = usize::from(stream.read_u16().await.map_err(|_| DialFailure::general())?);
+        let mut crlf = [0; 2];
+        stream
+            .read_exact(&mut crlf)
+            .await
+            .map_err(|_| DialFailure::general())?;
+        if &crlf != b"\r\n" {
+            return Err(DialFailure::protocol());
+        }
+        let mut out = vec![0; resp_len];
+        stream
+            .read_exact(&mut out)
+            .await
+            .map_err(|_| DialFailure::general())?;
         Ok(out)
     }
 }
@@ -886,6 +910,23 @@ impl ShadowsocksUpstream {
         target: TargetAddr<'_>,
         payload: &[u8],
     ) -> Result<Vec<u8>, DialFailure> {
+        self.exchange_udp_impl(target, payload, false).await
+    }
+
+    pub(crate) async fn exchange_udp_verified(
+        &self,
+        target: TargetAddr<'_>,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, DialFailure> {
+        self.exchange_udp_impl(target, payload, true).await
+    }
+
+    async fn exchange_udp_impl(
+        &self,
+        target: TargetAddr<'_>,
+        payload: &[u8],
+        verify_target: bool,
+    ) -> Result<Vec<u8>, DialFailure> {
         let Some(server_addr) = self.endpoint.direct_socket_addr() else {
             return Err(DialFailure {
                 reply: Reply::CommandNotSupported,
@@ -947,7 +988,7 @@ impl ShadowsocksUpstream {
             }
         })?;
 
-        let mut recv_buf = vec![0u8; 65_535];
+        let mut recv_buf = vec![0; UDP_BUFFER_LEN];
         let n = sock.recv(&mut recv_buf).await.map_err(|err| {
             let reply = map_connect_error(err);
             DialFailure {
@@ -972,10 +1013,7 @@ impl ShadowsocksUpstream {
                 reply: Reply::GeneralFailure,
                 kind: FailureKind::ProtocolError,
             })?;
-        let (_, _, consumed) = parse_socks5_target_slice(plain).map_err(|_| DialFailure {
-            reply: Reply::GeneralFailure,
-            kind: FailureKind::ProtocolError,
-        })?;
+        let consumed = udp_reply_payload_offset(plain, verify_target.then_some(addr_wire.as_slice()))?;
         Ok(plain[consumed..].to_vec())
     }
 }
@@ -1478,6 +1516,30 @@ pub(crate) fn parse_socks5_target_slice(buf: &[u8]) -> io::Result<(String, u16, 
             "unsupported SS ATYP",
         )),
     }
+}
+
+/// A connected transport pins the relay, and the encapsulated target pins the flow.
+/// Legacy exchanges pass no expected target to retain domain-to-address replies.
+pub(crate) fn udp_reply_payload_offset(
+    frame: &[u8],
+    expected_target: Option<&[u8]>,
+) -> Result<usize, DialFailure> {
+    if let Some(expected) = expected_target {
+        let actual = frame.get(..expected.len()).ok_or_else(DialFailure::protocol)?;
+        let matches = if expected.first() == Some(&ATYP_DOMAIN) {
+            // Keep the address type, encoded length, and binary port comparisons exact.
+            let port_start = expected.len() - 2;
+            actual[..2] == expected[..2]
+                && actual[2..port_start].eq_ignore_ascii_case(&expected[2..port_start])
+                && actual[port_start..] == expected[port_start..]
+        } else {
+            actual == expected
+        };
+        return matches.then_some(expected.len()).ok_or_else(DialFailure::protocol);
+    }
+    parse_socks5_target_slice(frame)
+        .map(|(_, _, consumed)| consumed)
+        .map_err(|_| DialFailure::protocol())
 }
 
 /// Test helper accepting one VLESS v0 TCP session (over plain TCP or TLS), verifying the 16-byte

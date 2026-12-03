@@ -143,3 +143,17 @@ var evicted: Int = 99
 precondition(cn_runtime_memory_warning(runtimeHandle, &evicted) == 0 && evicted == 0)
 precondition(cn_runtime_close(&runtimeHandle) == 0 && runtimeHandle == nil)
 try? FileManager.default.removeItem(atPath: cnrbPath)
+
+let tunProfile = Array("rules: ['MATCH,REJECT']".utf8)
+var tunHandle = tunProfile.withUnsafeBufferPointer {
+    cn_tun_open($0.baseAddress, $0.count, nil, 0, 1500, 0)
+}
+precondition(tunHandle != 0)
+var tunPacket = [UInt8](repeating: 0, count: 1500)
+var tunPacketLength = 19
+let tunReceiveStatus = tunPacket.withUnsafeMutableBufferPointer {
+    cn_tun_recv_packet(tunHandle, $0.baseAddress, $0.count, &tunPacketLength)
+}
+precondition(tunReceiveStatus == 1 && tunPacketLength == 19)
+precondition(cn_tun_memory_warning(tunHandle) == 0)
+precondition(cn_tun_close(&tunHandle) == 0 && tunHandle == 0)

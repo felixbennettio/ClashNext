@@ -1,7 +1,8 @@
-#[cfg(not(target_os = "android"))]
 pub mod runtime_ffi;
 #[cfg(target_vendor = "apple")]
 mod session;
+mod tun_ffi;
+pub use tun_ffi::*;
 
 use cn_ir::{
     clash::import_clash_yaml, model::IrProfile, singbox::import_singbox_json,

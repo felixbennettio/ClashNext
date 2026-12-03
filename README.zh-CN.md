@@ -4,7 +4,7 @@
 
 [![main 的 Rust 和 Apple 持续集成](https://github.com/felixbennettio/ClashNext/actions/workflows/cn-ir.yml/badge.svg?branch=main)](https://github.com/felixbennettio/ClashNext/actions/workflows/cn-ir.yml)
 
-ClashNext 使用 Rust 共享路由核心，并为 Apple 和 Android 提供原生客户端。目前可以检查配置、解释规则命中原因、运行分流 DNS 解析器。Apple 宿主已嵌入单对端 WireGuard 扩展，仅为一个私有 IPv4 主机（`/32`）设置路由。**尚未在已签名的 Mac 或 iPhone 上验证系统 VPN 转发。** 能导入某种节点，不等于已经能用该协议转发流量。
+ClashNext 使用 Rust 共享路由核心，并为 Apple 和 Android 提供原生客户端。目前可以检查配置、解释规则命中原因、运行分流 DNS 解析器，以及在回环地址按规则将 TCP `CONNECT` 会话转发至显式配置的静态 `SOCKS5` 上游。Apple 宿主已嵌入单对端 WireGuard 扩展，仅为一个私有 IPv4 主机（`/32`）设置路由。**尚未在已签名的 Mac 或 iPhone 上验证系统 VPN 转发。** 能导入某种节点，不等于已经能用该协议转发流量。
 
 ## 使用命令行
 
@@ -33,6 +33,12 @@ dns:
 
 命令只监听回环地址，不改设备 DNS。UDP 应答截断时向同一上游通过 TCP 重试；不支持的加密上游会被拒绝，不会降级为明文。[Windows/Linux 真实进程测试](https://github.com/felixbennettio/ClashNext/actions/runs/46868694369)。
 
+```bash
+cn proxy --profile profile.yaml --listen 127.0.0.1:1080
+```
+
+`proxy` 仅监听回环地址，使用与 `why` 一致的有序规则路由 TCP `CONNECT` 请求。当前支持静态 `socks5` 上游节点（含可选用户名/密码认证）、回环 `DIRECT` 与 `REJECT`；策略组、非回环直连及尚未实现的出站协议会在启动或连接时明确拒绝，不会静默降级为直连。
+
 ## 各平台运行截图
 
 | iPhone 模拟器 | macOS 窗口 | Android 模拟器 |
@@ -44,7 +50,7 @@ dns:
 
 ## 代码仓库与验证
 
-[Rust 工作区](Cargo.toml)包括 `cn-ir`（配置导入及覆写）、`cn-rules`（有序规则匹配）、`cn-dns`、`cn-mesh`（WireGuard）、`cn-dataplane`（有界回环转发）、`cn-ffi`（原生调用接口）、`cn-sync`（离线加密）和 [`bins/cn`](bins/cn)。原生工程位于 [`apps/apple`](apps/apple) 与 [`apps/android`](apps/android)。
+[Rust 工作区](Cargo.toml)包括 `cn-ir`（配置导入及覆写）、`cn-rules`（有序规则匹配）、`cn-dns`、`cn-mesh`（WireGuard）、`cn-dataplane`（回环 SOCKS5 监听与静态 SOCKS5 上游转发）、`cn-ffi`（原生调用接口）、`cn-sync`（离线加密）和 [`bins/cn`](bins/cn)。原生工程位于 [`apps/apple`](apps/apple) 与 [`apps/android`](apps/android)。
 
 | 工作流 | 验证内容 | 运行记录 |
 |---|---|---|

@@ -9,6 +9,7 @@
 //! verbatim and never fall back to `DIRECT` unless `DIRECT` is explicitly
 //! configured as a group member.
 
+pub mod controller;
 pub mod outbound;
 pub mod packet;
 pub mod protocols;

@@ -4,7 +4,7 @@ English · [简体中文](README.zh-CN.md) · [Roadmap](docs/ROADMAP.md) · [Tar
 
 [![Rust and Apple CI on main](https://github.com/felixbennettio/ClashNext/actions/workflows/cn-ir.yml/badge.svg?branch=main)](https://github.com/felixbennettio/ClashNext/actions/workflows/cn-ir.yml)
 
-ClashNext is a Rust routing project with native Apple and Android clients. Today you can inspect and convert static Clash/Surge/Sing-box profiles, compile and memory-map `CNRB` v1 binary rule indexes, explain routes, run a split DNS resolver (including `tls://` DNS-over-TLS), and relay matched sessions over a loopback Mixed (`SOCKS5` + `HTTP CONNECT` + plain HTTP) listener through `SOCKS5`, `HTTP(S) CONNECT`, `Trojan`, `Shadowsocks AEAD` (`aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`), and `VLESS` (TCP/TLS) outbounds with `dialer-proxy` (`detour`) multi-hop chaining, `Select` / `Fallback` / `UrlTest` policy groups, Fake-IP domain recovery, live telemetry, and atomic hot-reload. The Apple hosts also embed a single-peer WireGuard packet tunnel for one private IPv4 host (`/32`). **Forwarding through the signed system VPN has not been verified on a Mac or iPhone.** Importing a node for an unimplemented protocol or transport is not evidence that it can carry traffic.
+ClashNext is a Rust routing project with native Apple and Android clients. Today you can inspect and convert static Clash/Surge/Sing-box profiles, compile and memory-map `CNRB` v1 binary rule indexes, explain routes, run a split DNS resolver (including `tls://` DNS-over-TLS), synchronize zero-knowledge `CNS1` encrypted vaults, and relay matched TCP/UDP sessions over a loopback Mixed (`SOCKS5` + `SOCKS5 UDP ASSOCIATE` + `HTTP CONNECT` + plain HTTP) listener through `SOCKS5` (TCP/UDP), `HTTP(S) CONNECT`, `Trojan` (TCP/UDP over TLS or WSS), `Shadowsocks AEAD` (TCP/UDP, `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`), and `VLESS` (TCP/TLS/WS/HTTPUpgrade) outbounds with `dialer-proxy` (`detour`) multi-hop chaining, `Select` / `Fallback` / `UrlTest` policy groups, Fake-IP domain recovery, live telemetry, atomic hot-reload, and a loopback Clash-compatible HTTP REST controller. The Apple hosts also embed a single-peer WireGuard packet tunnel for one private IPv4 host (`/32`). **Forwarding through the signed system VPN has not been verified on a Mac or iPhone.** Importing a node for an unimplemented protocol or transport is not evidence that it can carry traffic.
 
 ## Try the CLI
 
@@ -36,10 +36,12 @@ dns:
 The listener is loopback-only and does not change system DNS. Truncated UDP replies retry over TCP at the same upstream; `tls://ip[:port][#sni]` upstreams verify server certificates and never downgrade to plaintext.
 
 ```bash
-cn proxy --profile profile.yaml --listen 127.0.0.1:1080 --enable-dns --control 127.0.0.1:9091
+cn proxy --profile profile.yaml --cnrb rules.cnrb --listen 127.0.0.1:1080 --enable-dns --http-controller 127.0.0.1:9090
+cn sync push --input profile.yaml --target https://sync.example.org/vault --password-file pass.txt --bearer-token "$TOKEN"
+cn sync pull --output profile.yaml --target https://sync.example.org/vault --password-file pass.txt --bearer-token "$TOKEN"
 ```
 
-`proxy` binds a loopback Mixed listener (auto-detecting `SOCKS5`, `HTTP CONNECT`, and plain HTTP proxy requests on the same port) and routes sessions using the same ordered rules as `why`. Supported targets are `socks5`, `http` (plain or TLS), `trojan` (TLS), `ss` (`aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`), `vless` (TCP or TLS), multi-hop `dialer-proxy` (`detour`) chains, `select` / `fallback` / `url-test` policy groups, loopback `DIRECT`, and `REJECT`. With `--enable-dns`, Fake-IP connections recover their original domain and `IP-CIDR` rules resolve on demand along the classified split-DNS route; `--control` serves loopback JSON-line `stats`, `select`, and atomic `reload` commands without dropping active sessions.
+`proxy` binds a loopback Mixed listener (auto-detecting `SOCKS5` TCP/UDP, `HTTP CONNECT`, and plain HTTP proxy requests on the same port) and routes sessions using `profile.rules` or a memory-mapped `--cnrb` blob. Supported targets are `socks5` (TCP/UDP), `http` (plain or TLS), `trojan` (TCP/UDP over TLS or `ws`), `ss` (TCP/UDP `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`), `vless` (TCP, TLS, `ws`, or `httpupgrade`), multi-hop `dialer-proxy` (`detour`) chains, `select` / `fallback` / `url-test` policy groups, loopback `DIRECT`, and `REJECT`. `--http-controller` serves loopback Clash-compatible REST endpoints (`/version`, `/proxies`, `/rules`, `/traffic`, `/configs`, `/memory-warning`) protected by constant-time Bearer `secret` verification. `sync` encrypts and authenticates vaults locally (`XChaCha20-Poly1305` + `Argon2id`) before storing or pushing over `https://` with optional `If-Match` concurrency checks.
 ## Platform previews
 
 | iPhone simulator | macOS window | Android emulator |
@@ -51,7 +53,7 @@ These are profile inspectors. Android has no VPN service yet; Windows and Linux 
 
 ## Repository and verification
 
-The [workspace](Cargo.toml) contains `cn-ir` (Clash/Surge/Sing-box import, bidirectional conversion, and overrides), `cn-rules` (ordered matching and `CNRB` v1 `memmap2` rule index), `cn-dns` (Fake-IP, split UDP/TCP/DoT DNS), `cn-mesh` (WireGuard), `cn-dataplane` (Mixed SOCKS5+HTTP listener, `dialer-proxy` chaining, policy groups, telemetry, atomic reload, and SOCKS5/HTTP(S)/Trojan/SS-AEAD/VLESS connectors), `cn-ffi` (native interfaces), `cn-sync` (offline vault encryption), and [`bins/cn`](bins/cn). Native apps live in [`apps/apple`](apps/apple) and [`apps/android`](apps/android).
+The [workspace](Cargo.toml) contains `cn-ir` (Clash/Surge/Sing-box import, bidirectional conversion, and overrides), `cn-rules` (ordered matching and `CNRB` v1 `memmap2` rule index), `cn-dns` (Fake-IP with memory-pressure eviction, split UDP/TCP/DoT DNS), `cn-mesh` (WireGuard), `cn-dataplane` (Mixed SOCKS5+HTTP+UDP listener, L3 IPv4+UDP packet engine, `dialer-proxy` chaining, WS/HTTPUpgrade transports, policy groups, telemetry, atomic reload, loopback HTTP REST controller, and SOCKS5/HTTP(S)/Trojan/SS-AEAD/VLESS connectors), `cn-ffi` (cross-platform runtime/CNRB/split-tunnel C ABI), `cn-sync` (`CNS1` zero-knowledge vault encryption, atomic CAS store, and HTTPS sync), and [`bins/cn`](bins/cn). Native apps live in [`apps/apple`](apps/apple) and [`apps/android`](apps/android).
 
 | Workflow | What it verifies | Run history |
 |---|---|---|

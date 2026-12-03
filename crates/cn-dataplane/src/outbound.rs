@@ -810,6 +810,102 @@ impl OutboundTable {
         Ok(())
     }
 
+    pub(crate) fn describe_proxies(
+        &self,
+        selections: &BTreeMap<String, String>,
+        telemetry: &Telemetry,
+        snap: &crate::telemetry::TelemetrySnapshot,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        let mut map = serde_json::Map::new();
+        let mut node_names: Vec<&String> = self.nodes.keys().collect();
+        node_names.sort();
+        for name in node_names {
+            let action = &self.nodes[name];
+            let kind = match action {
+                RouteAction::Direct => "Direct",
+                RouteAction::Reject => "Reject",
+                RouteAction::Socks5(_) => "Socks5",
+                RouteAction::Http(_) => "Http",
+                RouteAction::Trojan(_) => "Trojan",
+                RouteAction::Shadowsocks(_) => "Shadowsocks",
+                RouteAction::Vless(_) => "Vless",
+            };
+            let udp = action.supports_udp();
+            if let Some(ns) = snap.nodes.get(name) {
+                let history = match ns.last_rtt_ms {
+                    Some(ms) => serde_json::json!([{ "delay": ms }]),
+                    None => serde_json::json!([]),
+                };
+                map.insert(
+                    name.clone(),
+                    serde_json::json!({
+                        "name": name,
+                        "type": kind,
+                        "udp": udp,
+                        "alive": ns.healthy,
+                        "active_connections": ns.active_connections,
+                        "success_count": ns.success_count,
+                        "failure_count": ns.failure_count,
+                        "history": history,
+                    }),
+                );
+            } else {
+                map.insert(
+                    name.clone(),
+                    serde_json::json!({
+                        "name": name,
+                        "type": kind,
+                        "udp": udp,
+                        "alive": true,
+                        "history": [],
+                    }),
+                );
+            }
+        }
+
+        let mut group_names: Vec<&String> = self.groups.keys().collect();
+        group_names.sort();
+        for name in group_names {
+            let group = &self.groups[name];
+            let (gtype, now) = match &group.strategy {
+                GroupStrategy::Select { default } => {
+                    let cur = selections
+                        .get(name)
+                        .filter(|m| group.members.contains(m))
+                        .unwrap_or(default)
+                        .clone();
+                    ("Selector", cur)
+                }
+                GroupStrategy::Fallback => {
+                    let cur = self
+                        .resolve_candidates(name, selections, telemetry)
+                        .first()
+                        .map(|(n, _)| (*n).to_owned())
+                        .unwrap_or_else(|| group.members[0].clone());
+                    ("Fallback", cur)
+                }
+                GroupStrategy::UrlTest { .. } => {
+                    let cur = self
+                        .resolve_candidates(name, selections, telemetry)
+                        .first()
+                        .map(|(n, _)| (*n).to_owned())
+                        .unwrap_or_else(|| group.members[0].clone());
+                    ("URLTest", cur)
+                }
+            };
+            map.insert(
+                name.clone(),
+                serde_json::json!({
+                    "name": name,
+                    "type": gtype,
+                    "now": now,
+                    "all": group.members,
+                }),
+            );
+        }
+        map
+    }
+
     pub(crate) fn resolve_candidates<'a>(
         &'a self,
         target: &'a str,

@@ -257,6 +257,14 @@ impl ProxyRuntime {
         self.telemetry.snapshot(selections)
     }
 
+    pub fn proxies_json(&self) -> serde_json::Map<String, serde_json::Value> {
+        let snap = self.snapshot();
+        let policy = self.policy.load();
+        policy
+            .outbounds
+            .describe_proxies(&snap.selections, &self.telemetry, &snap)
+    }
+
     pub(crate) fn telemetry(&self) -> &Arc<Telemetry> {
         &self.telemetry
     }

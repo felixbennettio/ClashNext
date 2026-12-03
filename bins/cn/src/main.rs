@@ -1,5 +1,9 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use cn_dataplane::{runtime::ProxyRuntime, Limits, Socks5Server};
+use cn_dataplane::{
+    controller::{ControllerConfig, HttpControllerServer},
+    runtime::ProxyRuntime,
+    Limits, Socks5Server,
+};
 use cn_dns::{
     configured::{ConfiguredDns, SharedDns},
     resolver::webpki_root_store,
@@ -12,6 +16,7 @@ use cn_ir::{
     surge::import_surge_conf,
 };
 use cn_rules::{Decision, Query, RuleTable};
+use cn_sync::backend::{HttpVaultClient, LocalVaultStore, VaultSyncServer};
 use rustls::{pki_types::CertificateDer, RootCertStore};
 use serde_json::{json, Value};
 use std::{
@@ -54,6 +59,9 @@ enum Command {
     },
     /// Serve profile-defined Mixed (SOCKS5 + HTTP CONNECT + HTTP) routing on loopback until interrupted.
     Proxy(Proxy),
+    /// Zero-knowledge `CNS1` encrypted vault push, pull, and loopback sync server.
+    #[command(subcommand)]
+    Sync(SyncAction),
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -117,18 +125,68 @@ struct Proxy {
     profile: PathBuf,
     #[arg(long, value_enum, default_value = "clash")]
     format: Format,
+    /// Optional memory-mapped `CNRB` v1 binary rule blob overriding `profile.rules`.
+    #[arg(long)]
+    cnrb: Option<PathBuf>,
     /// Loopback bind address; defaults to 127.0.0.1:<mixed-port>.
     #[arg(long)]
     listen: Option<SocketAddr>,
     /// Optional loopback JSON-line control socket (`stats`, `select`, `reload`).
     #[arg(long)]
     control: Option<SocketAddr>,
+    /// Optional loopback Clash-compatible HTTP REST controller (`/version`, `/proxies`, `/rules`, `/traffic`, `/configs`).
+    #[arg(long)]
+    http_controller: Option<SocketAddr>,
+    /// Optional Bearer secret for `--http-controller` (inherits `secret` from profile when omitted).
+    #[arg(long)]
+    controller_secret: Option<String>,
     /// Also bind the profile's loopback DNS listener and share its Fake-IP/split-DNS state with the proxy.
     #[arg(long)]
     enable_dns: bool,
-    /// Optional additional DER root CA certificate for `tls://` DNS upstreams.
+    /// Optional additional DER root CA certificate for `tls://` upstreams.
     #[arg(long)]
     tls_ca_cert: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum SyncAction {
+    /// Encrypt a local file into a `CNS1` vault and push to a local path or `https://` endpoint.
+    Push {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        password_file: PathBuf,
+        #[arg(long)]
+        bearer_token: Option<String>,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        tls_ca_cert: Option<PathBuf>,
+    },
+    /// Pull and authenticate a `CNS1` vault from a local path or `https://` endpoint and write plaintext.
+    Pull {
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        password_file: PathBuf,
+        #[arg(long)]
+        bearer_token: Option<String>,
+        #[arg(long)]
+        tls_ca_cert: Option<PathBuf>,
+    },
+    /// Serve a loopback zero-knowledge `CNS1` vault endpoint backed by an atomic local file store.
+    Serve {
+        #[arg(long)]
+        store: PathBuf,
+        #[arg(long)]
+        listen: SocketAddr,
+        #[arg(long)]
+        bearer_token: Option<String>,
+    },
 }
 
 fn load_ir(format: Format, text: &str) -> Result<IrProfile, String> {
@@ -357,9 +415,22 @@ fn run() -> Result<Option<Value>, String> {
                     return Err("control listener requires a loopback address".into());
                 }
             }
+            if let Some(http_ctrl) = args.http_controller {
+                if !http_ctrl.ip().is_loopback() {
+                    return Err("HTTP controller requires a loopback address".into());
+                }
+            }
             let roots = load_root_store(args.tls_ca_cert.as_deref())?;
-            let runtime = ProxyRuntime::from_profile_with_roots(&ir, roots.clone())
-                .map_err(|e| e.to_string())?;
+            let runtime = match &args.cnrb {
+                Some(cnrb_path) => ProxyRuntime::from_profile_and_cnrb_mmap_with_roots(
+                    &ir,
+                    cnrb_path,
+                    true,
+                    roots.clone(),
+                ),
+                None => ProxyRuntime::from_profile_with_roots(&ir, roots.clone()),
+            }
+            .map_err(|e| e.to_string())?;
             let shared_dns = if args.enable_dns {
                 let dns = SharedDns::from_config_with_roots(&ir.dns, roots)
                     .map_err(|e| e.to_string())?;
@@ -368,6 +439,16 @@ fn run() -> Result<Option<Value>, String> {
             } else {
                 None
             };
+            let effective_secret = args
+                .controller_secret
+                .clone()
+                .or_else(|| ir.controller_secret.clone());
+            let default_fmt_str = match args.format {
+                Format::Clash => "clash",
+                Format::Surge => "surge",
+                Format::Singbox => "singbox",
+            }
+            .to_string();
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -390,6 +471,33 @@ fn run() -> Result<Option<Value>, String> {
                         }
                         None => None,
                     };
+                    let http_ctrl_server = match args.http_controller {
+                        Some(http_addr) => {
+                            if http_addr == proxy_bound
+                                || control_listener
+                                    .as_ref()
+                                    .and_then(|c| c.local_addr().ok())
+                                    == Some(http_addr)
+                            {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    "HTTP controller conflicts with proxy or control listener",
+                                ));
+                            }
+                            let srv = HttpControllerServer::bind(
+                                http_addr,
+                                Arc::clone(&runtime),
+                                ControllerConfig {
+                                    secret: effective_secret,
+                                    default_profile_path: Some(args.profile.clone()),
+                                    default_format: default_fmt_str,
+                                },
+                            )
+                            .await?;
+                            Some(srv)
+                        }
+                        None => None,
+                    };
                     let dns_pair = match &shared_dns {
                         Some(dns) => {
                             let (udp, tcp) = dns.bind_pair().await?;
@@ -399,10 +507,14 @@ fn run() -> Result<Option<Value>, String> {
                                     .as_ref()
                                     .and_then(|c| c.local_addr().ok())
                                     == Some(dns_addr)
+                                || http_ctrl_server
+                                    .as_ref()
+                                    .and_then(|h| h.local_addr().ok())
+                                    == Some(dns_addr)
                             {
                                 return Err(io::Error::new(
                                     io::ErrorKind::InvalidInput,
-                                    "DNS listener conflicts with proxy or control listener",
+                                    "DNS listener conflicts with proxy or controller listener",
                                 ));
                             }
                             Some((udp, tcp, dns_addr))
@@ -418,6 +530,12 @@ fn run() -> Result<Option<Value>, String> {
                         ready.insert(
                             "control".to_string(),
                             Value::String(ctrl.local_addr()?.to_string()),
+                        );
+                    }
+                    if let Some(http_srv) = &http_ctrl_server {
+                        ready.insert(
+                            "http_controller".to_string(),
+                            Value::String(http_srv.local_addr()?.to_string()),
                         );
                     }
                     if let Some((_, _, dns_addr)) = &dns_pair {
@@ -436,12 +554,146 @@ fn run() -> Result<Option<Value>, String> {
                             let _ = serve_control(ctrl, ctrl_runtime, profile_path, format).await;
                         });
                     }
+                    if let Some(http_srv) = http_ctrl_server {
+                        tokio::spawn(async move {
+                            let _ = http_srv.serve(std::future::pending()).await;
+                        });
+                    }
                     if let (Some(dns), Some((udp, tcp, _))) = (shared_dns, dns_pair) {
                         tokio::spawn(async move {
                             let _ = dns.serve(udp, tcp).await;
                         });
                     }
                     server.serve(std::future::pending()).await
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(None)
+        }
+        Command::Sync(action) => run_sync(action),
+    }
+}
+
+fn read_password_file(path: &Path) -> Result<Vec<u8>, String> {
+    let file = File::open(path).map_err(|_| "cannot open password file")?;
+    let mut raw = Vec::new();
+    file.take(2049)
+        .read_to_end(&mut raw)
+        .map_err(|_| "cannot read password file")?;
+    if raw.len() > 2048 {
+        return Err("password file exceeds maximum length".into());
+    }
+    if raw.ends_with(b"\r\n") {
+        raw.truncate(raw.len() - 2);
+    } else if raw.ends_with(b"\n") {
+        raw.truncate(raw.len() - 1);
+    }
+    if raw.is_empty() {
+        return Err("password must not be empty".into());
+    }
+    Ok(raw)
+}
+
+fn read_bounded_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let file = File::open(path).map_err(|_| "cannot open input file")?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "cannot read input file")?;
+    if bytes.len() as u64 > limit {
+        return Err("input file exceeds size limit".into());
+    }
+    Ok(bytes)
+}
+
+fn run_sync(action: SyncAction) -> Result<Option<Value>, String> {
+    match action {
+        SyncAction::Push {
+            input,
+            target,
+            password_file,
+            bearer_token,
+            if_match,
+            tls_ca_cert,
+        } => {
+            let password = read_password_file(&password_file)?;
+            let plaintext = read_bounded_bytes(&input, cn_sync::MAX_PLAINTEXT_LEN as u64)?;
+            let sha = if target.starts_with("https://") || target.starts_with("http://") {
+                let roots = load_root_store(tls_ca_cert.as_deref())?;
+                let client = HttpVaultClient::with_roots(&target, bearer_token, roots)
+                    .map_err(|e| e.to_string())?;
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?
+                    .block_on(client.push_plaintext(&plaintext, &password, if_match.as_deref()))
+                    .map_err(|e| e.to_string())?
+            } else {
+                if bearer_token.is_some() || tls_ca_cert.is_some() {
+                    return Err(
+                        "--bearer-token and --tls-ca-cert require an http(s):// target".into(),
+                    );
+                }
+                let store = LocalVaultStore::new(target);
+                store
+                    .push_plaintext(&plaintext, &password, if_match.as_deref())
+                    .map_err(|e| e.to_string())?
+            };
+            Ok(Some(json!({
+                "sha256": sha,
+                "plaintext_bytes": plaintext.len(),
+            })))
+        }
+        SyncAction::Pull {
+            output,
+            target,
+            password_file,
+            bearer_token,
+            tls_ca_cert,
+        } => {
+            let password = read_password_file(&password_file)?;
+            let (plaintext, sha) =
+                if target.starts_with("https://") || target.starts_with("http://") {
+                    let roots = load_root_store(tls_ca_cert.as_deref())?;
+                    let client = HttpVaultClient::with_roots(&target, bearer_token, roots)
+                        .map_err(|e| e.to_string())?;
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| e.to_string())?
+                        .block_on(client.pull_plaintext(&password))
+                        .map_err(|e| e.to_string())?
+                } else {
+                    if bearer_token.is_some() || tls_ca_cert.is_some() {
+                        return Err(
+                            "--bearer-token and --tls-ca-cert require an http(s):// target".into(),
+                        );
+                    }
+                    let store = LocalVaultStore::new(target);
+                    store.pull_plaintext(&password).map_err(|e| e.to_string())?
+                };
+            fs::write(&output, &plaintext).map_err(|_| "cannot write decrypted output file")?;
+            Ok(Some(json!({
+                "sha256": sha,
+                "plaintext_bytes": plaintext.len(),
+            })))
+        }
+        SyncAction::Serve {
+            store,
+            listen,
+            bearer_token,
+        } => {
+            let local_store = Arc::new(LocalVaultStore::new(store));
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?
+                .block_on(async {
+                    let srv =
+                        VaultSyncServer::bind_loopback(listen, local_store, bearer_token).await?;
+                    let bound = srv.local_addr()?;
+                    println!("{}", json!({ "listening": bound.to_string() }));
+                    io::stdout().flush()?;
+                    srv.serve(std::future::pending()).await
                 })
                 .map_err(|e| e.to_string())?;
             Ok(None)

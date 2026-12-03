@@ -6,6 +6,8 @@
 //! 19 MiB of memory, two passes, and one lane. These settings are fixed by the
 //! format version.
 
+pub mod backend;
+
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, AeadInPlace, Payload};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
@@ -13,7 +15,7 @@ use rand::{rngs::OsRng, RngCore};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-const PREFIX: &[u8; 5] = b"CNS1\x01";
+pub(crate) const PREFIX: &[u8; 5] = b"CNS1\x01";
 const SALT_END: usize = PREFIX.len() + 16;
 const HEADER_LEN: usize = SALT_END + 24;
 const TAG_LEN: usize = 16;
@@ -22,11 +24,12 @@ const KDF_MEMORY_KIB: u32 = 19 * 1024;
 const KDF_PASSES: u32 = 2;
 const KDF_LANES: u32 = 1;
 
+/// Minimum valid encoded vault size in bytes (header + authentication tag).
+pub const MIN_VAULT_LEN: usize = HEADER_LEN + TAG_LEN;
 /// Maximum plaintext size in bytes.
 pub const MAX_PLAINTEXT_LEN: usize = 16 * 1024 * 1024;
 /// Maximum encoded vault size in bytes, including the header and tag.
 pub const MAX_VAULT_LEN: usize = HEADER_LEN + MAX_PLAINTEXT_LEN + TAG_LEN;
-/// Maximum password size in bytes.
 pub const MAX_PASSWORD_LEN: usize = 1024;
 
 /// A vault operation failed. The error carries no input or underlying cause.

@@ -3,9 +3,9 @@
 
 use crate::{
     protocols::{
-        bind_udp_matching, encode_socks5_target, parse_node_endpoint, parse_socks5_target_slice,
+        bind_udp_matching, encode_socks5_target, parse_node_endpoint, udp_reply_payload_offset,
         BoxStream, HttpConnectUpstream, ShadowsocksUpstream, TrojanUpstream, UpstreamEndpoint,
-        VlessUpstream,
+        VlessUpstream, UDP_BUFFER_LEN,
     },
     telemetry::{FailureKind, Telemetry},
     Reply,
@@ -88,6 +88,47 @@ pub struct Socks5Upstream {
     udp_enabled: bool,
 }
 
+pub(crate) struct Socks5UdpSession {
+    pub(crate) socket: UdpSocket,
+    pub(crate) control: TcpStream,
+    pub(crate) target_wire: Vec<u8>,
+}
+
+impl Socks5UdpSession {
+    pub(crate) async fn send(
+        socket: &UdpSocket,
+        target_wire: &[u8],
+        payload: &[u8],
+    ) -> Result<(), DialFailure> {
+        if payload.len() > 65_000 {
+            return Err(DialFailure {
+                reply: Reply::CommandNotSupported,
+                kind: FailureKind::ProtocolError,
+            });
+        }
+        let mut frame = Vec::with_capacity(3 + target_wire.len() + payload.len());
+        frame.extend_from_slice(&[0, 0, 0]); // RSV=0, FRAG=0
+        frame.extend_from_slice(target_wire);
+        frame.extend_from_slice(payload);
+        socket
+            .send(&frame)
+            .await
+            .map_err(|_| DialFailure::general())?;
+        Ok(())
+    }
+
+    pub(crate) fn reply_payload<'a>(
+        frame: &'a [u8],
+        expected_target: Option<&[u8]>,
+    ) -> Result<&'a [u8], DialFailure> {
+        if frame.len() < 10 || !frame.starts_with(&[0, 0, 0]) {
+            return Err(DialFailure::protocol());
+        }
+        let offset = udp_reply_payload_offset(&frame[3..], expected_target)?;
+        Ok(&frame[3 + offset..])
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DialFailure {
     pub reply: Reply,
@@ -95,10 +136,17 @@ pub(crate) struct DialFailure {
 }
 
 impl DialFailure {
-    fn general() -> Self {
+    pub(crate) fn general() -> Self {
         Self {
             reply: Reply::GeneralFailure,
             kind: FailureKind::GeneralFailure,
+        }
+    }
+
+    pub(crate) fn protocol() -> Self {
+        Self {
+            reply: Reply::GeneralFailure,
+            kind: FailureKind::ProtocolError,
         }
     }
 }
@@ -254,18 +302,38 @@ impl Socks5Upstream {
         target: TargetAddr<'_>,
         payload: &[u8],
     ) -> Result<Vec<u8>, DialFailure> {
-        let Some(server_addr) = self.endpoint.direct_socket_addr() else {
-            return Err(DialFailure {
-                reply: Reply::CommandNotSupported,
-                kind: FailureKind::ProtocolError,
-            });
-        };
-        if !self.udp_enabled || payload.len() > 65_000 {
+        if payload.len() > 65_000 {
             return Err(DialFailure {
                 reply: Reply::CommandNotSupported,
                 kind: FailureKind::ProtocolError,
             });
         }
+        let Socks5UdpSession {
+            socket,
+            mut control,
+            target_wire,
+        } = self.open_udp(target).await?;
+        Socks5UdpSession::send(&socket, &target_wire, payload).await?;
+
+        let mut recv_buf = vec![0; UDP_BUFFER_LEN];
+        let n = tokio::select! {
+            res = socket.recv(&mut recv_buf) => res.map_err(|_| DialFailure::general())?,
+            _ = control.read(&mut [0u8; 1]) => return Err(DialFailure::general()),
+        };
+        Ok(Socks5UdpSession::reply_payload(&recv_buf[..n], None)?.to_vec())
+    }
+
+    pub(crate) async fn open_udp(
+        &self,
+        target: TargetAddr<'_>,
+    ) -> Result<Socks5UdpSession, DialFailure> {
+        let Some(server_addr) = self.endpoint.direct_socket_addr().filter(|_| self.udp_enabled)
+        else {
+            return Err(DialFailure {
+                reply: Reply::CommandNotSupported,
+                kind: FailureKind::ProtocolError,
+            });
+        };
         let target_wire = encode_socks5_target(target)?;
 
         let mut ctrl_tcp = TcpStream::connect(server_addr).await.map_err(|err| {
@@ -320,29 +388,11 @@ impl Socks5Upstream {
             .await
             .map_err(|_| DialFailure::general())?;
 
-        let mut frame = Vec::with_capacity(3 + target_wire.len() + payload.len());
-        frame.extend_from_slice(&[0, 0, 0]); // RSV=0, FRAG=0
-        frame.extend_from_slice(&target_wire);
-        frame.extend_from_slice(payload);
-        sock.send(&frame).await.map_err(|_| DialFailure::general())?;
-
-        let mut recv_buf = vec![0u8; 65_535];
-        let mut ctrl_eof = [0u8; 1];
-        let n = tokio::select! {
-            res = sock.recv(&mut recv_buf) => res.map_err(|_| DialFailure::general())?,
-            _ = ctrl_tcp.read(&mut ctrl_eof) => return Err(DialFailure::general()),
-        };
-        if n < 10 || recv_buf[0] != 0 || recv_buf[1] != 0 || recv_buf[2] != 0 {
-            return Err(DialFailure {
-                reply: Reply::GeneralFailure,
-                kind: FailureKind::ProtocolError,
-            });
-        }
-        let (_, _, consumed) = parse_socks5_target_slice(&recv_buf[3..n]).map_err(|_| DialFailure {
-            reply: Reply::GeneralFailure,
-            kind: FailureKind::ProtocolError,
-        })?;
-        Ok(recv_buf[3 + consumed..n].to_vec())
+        Ok(Socks5UdpSession {
+            socket: sock,
+            control: ctrl_tcp,
+            target_wire,
+        })
     }
 }
 

@@ -10,8 +10,6 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 cn-ir.workspace = true
 cn-rules.workspace = true
-
-[target.'cfg(not(target_os = "android"))'.dependencies]
 cn-dataplane.workspace = true
 cn-dns.workspace = true
 tokio.workspace = true

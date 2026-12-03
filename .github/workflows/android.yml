@@ -32,9 +32,25 @@ jobs:
           tools="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$tools/aarch64-linux-android29-clang"
           export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$tools/x86_64-linux-android29-clang"
+          export CC_aarch64_linux_android="$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"
+          export CC_x86_64_linux_android="$CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER"
+          export AR_aarch64_linux_android="$tools/llvm-ar"
+          export AR_x86_64_linux_android="$tools/llvm-ar"
           rustup target add aarch64-linux-android x86_64-linux-android
           for target in aarch64-linux-android x86_64-linux-android; do
             cargo build --release --target "$target" -p cn-ffi
+            # Check the static archive used by JNI for each ABI.
+            symbols=$("$tools/llvm-nm" --defined-only --extern-only --format=just-symbols \
+              "target/$target/release/libcn_ffi.a")
+            for symbol in cn_runtime_open cn_runtime_select_group cn_runtime_reload \
+              cn_runtime_stats cn_runtime_memory_warning cn_runtime_exchange_ipv4_udp \
+              cn_runtime_close cn_tun_open cn_tun_send_packet cn_tun_recv_packet \
+              cn_tun_memory_warning cn_tun_close; do
+              if ! grep -Fxq "$symbol" <<< "$symbols"; then
+                echo "Missing FFI symbol $symbol in $target/libcn_ffi.a" >&2
+                exit 1
+              fi
+            done
           done
       - name: Build and verify debug APK
         run: |

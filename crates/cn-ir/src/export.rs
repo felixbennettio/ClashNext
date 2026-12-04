@@ -242,12 +242,51 @@ pub(crate) fn export_tuic_credentials<'a>(
     Ok((required(uuid, "uuid")?, required(password, "password")?))
 }
 
+pub(crate) fn validate_anytls_export(
+    node: &OutboundNode,
+    password: &str,
+    padding_scheme: &[String],
+    prefix: &str,
+    padding_field: &str,
+) -> Result<(), ExportError> {
+    if password.trim().is_empty() {
+        return Err(ExportError::new(
+            format!("{prefix}.password"),
+            "must not be blank",
+        ));
+    }
+    if !padding_scheme.is_empty() {
+        return Err(ExportError::new(
+            format!("{prefix}.{padding_field}"),
+            "custom client padding cannot be exported for AnyTLS",
+        ));
+    }
+    if let Some(tls) = &node.tls {
+        if tls.skip_cert_verify {
+            return Err(ExportError::new(
+                format!("{prefix}.tls"),
+                "AnyTLS requires TLS certificate verification",
+            ));
+        }
+        if tls.utls_fingerprint.is_some() || tls.reality.is_some() || tls.ech_config.is_some() {
+            return Err(ExportError::new(
+                format!("{prefix}.tls"),
+                "AnyTLS does not support uTLS, REALITY, or ECH",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, ExportError> {
     let prefix = format!("proxies[{index}]");
     let mut m = Mapping::new();
     put(&mut m, "name", node.name.clone());
 
-    let implicit_tls = matches!(node.settings, OutboundSettings::Tuic { .. });
+    let implicit_tls = matches!(
+        node.settings,
+        OutboundSettings::Tuic { .. } | OutboundSettings::AnyTls { .. }
+    );
     let mandatory_tls = implicit_tls
         || matches!(
             node.settings,
@@ -409,6 +448,27 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
             put(&mut m, "type", "trojan");
             put(&mut m, "password", password.clone());
             export_clash_transport(&mut m, transport, &prefix)?;
+            true
+        }
+        OutboundSettings::AnyTls {
+            password,
+            padding_scheme,
+            idle_session_check_interval_secs,
+            idle_session_timeout_secs,
+            min_idle_session,
+        } => {
+            validate_anytls_export(node, password, padding_scheme, &prefix, "padding-scheme")?;
+            put(&mut m, "type", "anytls");
+            put(&mut m, "password", password.clone());
+            if let Some(interval) = idle_session_check_interval_secs {
+                put(&mut m, "idle-session-check-interval", u64::from(*interval));
+            }
+            if let Some(timeout) = idle_session_timeout_secs {
+                put(&mut m, "idle-session-timeout", u64::from(*timeout));
+            }
+            if let Some(min) = min_idle_session {
+                put(&mut m, "min-idle-session", u64::from(*min));
+            }
             true
         }
         OutboundSettings::Hysteria2 {

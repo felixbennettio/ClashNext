@@ -297,6 +297,12 @@ pub enum OutboundSettings {
         password: String,
         #[serde(default)]
         padding_scheme: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idle_session_check_interval_secs: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idle_session_timeout_secs: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_idle_session: Option<u8>,
     },
     ShadowTls {
         #[serde(default = "default_shadowtls_version")]
@@ -520,6 +526,7 @@ impl OutboundNode {
             | OutboundSettings::Trojan { .. }
             | OutboundSettings::Hysteria2 { .. }
             | OutboundSettings::Tuic { version: 5, .. }
+            | OutboundSettings::AnyTls { .. }
             | OutboundSettings::WireGuard { .. }
             | OutboundSettings::Tailscale { .. } => EngineTier::RustNative,
             OutboundSettings::Shadowsocks { plugin: None, .. } => EngineTier::RustNative,
@@ -535,7 +542,6 @@ impl OutboundNode {
             | OutboundSettings::Snell { .. }
             | OutboundSettings::Hysteria { .. }
             | OutboundSettings::Tuic { .. }
-            | OutboundSettings::AnyTls { .. }
             | OutboundSettings::ShadowTls { .. }
             | OutboundSettings::NaiveProxy { .. }
             | OutboundSettings::Mieru { .. }

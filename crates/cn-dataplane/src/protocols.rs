@@ -5,7 +5,7 @@ use crate::{
     map_connect_error,
     outbound::{ConfigError, DialFailure, TargetAddr, TargetHost},
     shadowtls::ShadowTls,
-    vless_udp::VlessUdp,
+    vless_udp::{packet_addr_prefix, Framing as UdpFraming, VlessUdp},
     telemetry::FailureKind,
     ws::CompiledStreamTransport,
     Reply,
@@ -1249,7 +1249,7 @@ impl VlessUpstream {
     }
 
     pub(crate) fn supports_udp(&self) -> bool {
-        self.udp_enabled && self.packet_encoding != VlessPacketEncoding::PacketAddr
+        self.udp_enabled
     }
 
     pub(crate) async fn open_udp_over_stream(
@@ -1260,13 +1260,19 @@ impl VlessUpstream {
         if !self.supports_udp() {
             return Err(DialFailure::protocol());
         }
-        let target_wire = encode_vless_target(target)?;
-        let (stream, xudp_target) = match self.packet_encoding {
-            VlessPacketEncoding::Fixed => (self.open_request(stream, VLESS_CMD_UDP, &target_wire).await?, None),
-            VlessPacketEncoding::Xudp => (self.open_request(stream, VLESS_CMD_MUX, &[]).await?, Some(target_wire)),
-            VlessPacketEncoding::PacketAddr => return Err(DialFailure::protocol()),
+        let (command, destination, framing) = match self.packet_encoding {
+            VlessPacketEncoding::Fixed => (VLESS_CMD_UDP, encode_vless_target(target)?, UdpFraming::Fixed),
+            VlessPacketEncoding::Xudp => (VLESS_CMD_MUX, Vec::new(), UdpFraming::Xudp(encode_vless_target(target)?)),
+            VlessPacketEncoding::PacketAddr => {
+                let prefix = packet_addr_prefix(target)?;
+                const PACKET_ADDR_HOST: &[u8] = b"sp.packet-addr.v2fly.arpa";
+                let mut destination = vec![0, 0, VLESS_ATYP_DOMAIN, PACKET_ADDR_HOST.len() as u8];
+                destination.extend_from_slice(PACKET_ADDR_HOST);
+                (VLESS_CMD_UDP, destination, UdpFraming::PacketAddr(prefix))
+            }
         };
-        Ok(VlessUdp::new(stream, xudp_target))
+        let stream = self.open_request(stream, command, &destination).await?;
+        Ok(VlessUdp::new(stream, framing))
     }
 
     async fn open_request(

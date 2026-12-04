@@ -1,7 +1,10 @@
-//! Fixed-destination UDP and XUDP over a VLESS stream.
+//! Fixed-destination UDP, XUDP and packetaddr over a VLESS stream.
 
-use crate::{outbound::DialFailure, protocols::BoxStream};
-use std::{io, mem};
+use crate::{
+    outbound::{DialFailure, TargetAddr, TargetHost},
+    protocols::BoxStream,
+};
+use std::{io, mem, net::IpAddr};
 use tokio::{
     io::{self as tokio_io, AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
     sync::Mutex,
@@ -18,25 +21,52 @@ const END: u8 = 3;
 const KEEP_ALIVE: u8 = 4;
 const DATA: u8 = 1;
 
+#[derive(Clone)]
+pub(crate) enum Framing {
+    Fixed,
+    Xudp(Vec<u8>),
+    PacketAddr(Vec<u8>),
+}
+
+pub(crate) fn packet_addr_prefix(target: TargetAddr<'_>) -> Result<Vec<u8>, DialFailure> {
+    let mut prefix = Vec::with_capacity(19);
+    match target.host {
+        TargetHost::Ip(IpAddr::V4(ip)) => {
+            prefix.push(1);
+            prefix.extend_from_slice(&ip.octets());
+        }
+        TargetHost::Ip(IpAddr::V6(ip)) => {
+            prefix.push(2);
+            prefix.extend_from_slice(&ip.octets());
+        }
+        TargetHost::Domain(_) => return Err(DialFailure::protocol()),
+    }
+    if target.port == 0 {
+        return Err(DialFailure::protocol());
+    }
+    prefix.extend_from_slice(&target.port.to_be_bytes());
+    Ok(prefix)
+}
+
 pub(crate) struct VlessUdp {
     reader: Mutex<PacketReader>,
     writer: Mutex<PacketWriter>,
 }
 
 impl VlessUdp {
-    pub(crate) fn new(stream: BoxStream, xudp_target: Option<Vec<u8>>) -> Self {
+    pub(crate) fn new(stream: BoxStream, framing: Framing) -> Self {
         let (reader, writer) = tokio_io::split(stream);
         Self {
             reader: Mutex::new(PacketReader {
                 stream: reader,
-                phase: Phase::initial(xudp_target.is_some()),
+                phase: Phase::initial(matches!(framing, Framing::Xudp(_))),
                 filled: 0,
-                target: xudp_target.clone(),
+                framing: framing.clone(),
                 failed: false,
             }),
             writer: Mutex::new(PacketWriter {
                 stream: writer,
-                target: xudp_target,
+                framing,
                 started: false,
                 usable: true,
             }),
@@ -44,19 +74,25 @@ impl VlessUdp {
     }
 
     pub(crate) async fn send(&self, payload: &[u8]) -> Result<(), DialFailure> {
-        let length = u16::try_from(payload.len()).map_err(|_| DialFailure::protocol())?;
         let mut tx = self.writer.lock().await;
         if !tx.usable {
             return Err(DialFailure::general());
         }
-        let mut frame = Vec::with_capacity(4 + MAX_METADATA + payload.len());
-        if let Some(target) = &tx.target {
+        let prefix = match &tx.framing {
+            Framing::PacketAddr(address) => address.as_slice(),
+            _ => &[],
+        };
+        let length =
+            u16::try_from(prefix.len() + payload.len()).map_err(|_| DialFailure::protocol())?;
+        let mut frame = Vec::with_capacity(4 + MAX_METADATA + usize::from(length));
+        if let Framing::Xudp(target) = &tx.framing {
             let status = if tx.started { KEEP } else { NEW };
             frame.extend_from_slice(&((5 + target.len()) as u16).to_be_bytes());
             frame.extend_from_slice(&[0, 0, status, DATA, UDP_NETWORK]);
             frame.extend_from_slice(target);
         }
         frame.extend_from_slice(&length.to_be_bytes());
+        frame.extend_from_slice(prefix);
         frame.extend_from_slice(payload);
         // A cancelled write can leave a partial frame on the wire.
         tx.usable = false;
@@ -94,7 +130,7 @@ impl VlessUdp {
 
 struct PacketWriter {
     stream: WriteHalf<BoxStream>,
-    target: Option<Vec<u8>>,
+    framing: Framing,
     started: bool,
     usable: bool,
 }
@@ -103,7 +139,7 @@ struct PacketReader {
     stream: ReadHalf<BoxStream>,
     phase: Phase,
     filled: usize,
-    target: Option<Vec<u8>>,
+    framing: Framing,
     failed: bool,
 }
 
@@ -126,7 +162,7 @@ impl Phase {
 
 impl PacketReader {
     async fn read_packet(&mut self) -> io::Result<Vec<u8>> {
-        let xudp = self.target.is_some();
+        let xudp = matches!(self.framing, Framing::Xudp(_));
         let mut steps = 0;
         loop {
             let bytes: &mut [u8] = match &mut self.phase {
@@ -150,10 +186,9 @@ impl PacketReader {
                     Phase::Metadata(vec![0; length])
                 }
                 Phase::Metadata(metadata) => {
-                    let target = self
-                        .target
-                        .as_deref()
-                        .expect("XUDP metadata requires a target");
+                    let Framing::Xudp(target) = &self.framing else {
+                        unreachable!("XUDP metadata requires a target");
+                    };
                     match reply_metadata(&metadata, target)? {
                         Some(deliver) => Phase::PayloadLength([0; 2], deliver),
                         None => Phase::initial(xudp),
@@ -162,7 +197,15 @@ impl PacketReader {
                 Phase::PayloadLength(bytes, deliver) => {
                     Phase::Payload(vec![0; usize::from(u16::from_be_bytes(bytes))], deliver)
                 }
-                Phase::Payload(payload, true) => return Ok(payload),
+                Phase::Payload(mut payload, true) => {
+                    if let Framing::PacketAddr(prefix) = &self.framing {
+                        if !payload.starts_with(prefix) {
+                            return Err(io::ErrorKind::InvalidData.into());
+                        }
+                        drop(payload.drain(..prefix.len()));
+                    }
+                    return Ok(payload);
+                }
                 Phase::Payload(_, false) => Phase::initial(xudp),
             };
             steps += 1;

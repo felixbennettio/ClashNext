@@ -14,9 +14,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo +stable test --workspace
+      - name: Check Rust 1.82 with compatible dependency resolution
+        env:
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+        run: |
+          rustup toolchain install 1.82.0 --profile minimal
+          cargo +stable generate-lockfile
+          cargo +1.82.0 check --workspace --locked
   apple-core:
     name: Apple / ${{ matrix.target }}
     runs-on: macos-15
+    env:
+      # Match apps/apple/project.yml for both Rust and native dependencies.
+      IPHONEOS_DEPLOYMENT_TARGET: '17.0'
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
     strategy:
       matrix:
         target: [aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-apple-darwin]

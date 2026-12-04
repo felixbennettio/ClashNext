@@ -199,6 +199,13 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
         "socks4a" => OutboundSettings::Socks4a {
             username: f.optional("username")?,
         },
+        "ssh" => OutboundSettings::Ssh {
+            username: f.text("username")?,
+            password: f.optional("password")?,
+            private_key: f.optional("private-key")?,
+            host_keys: f.optional("host-key")?.unwrap_or_default(),
+            private_key_passphrase: f.optional("private-key-passphrase")?,
+        },
         "ss" => OutboundSettings::Shadowsocks {
             cipher: f.text("cipher")?,
             password: f.text("password")?,
@@ -280,13 +287,18 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
     if port == 0 {
         return Err(error(format!("{}.port", f.path), "port must be nonzero"));
     }
+    let server = f.text("server")?;
+    let udp = f.optional("udp")?.unwrap_or(kind == "hysteria2");
+    if kind == "ssh" && udp {
+        return Err(error(format!("{}.udp", f.path), "SSH supports only TCP"));
+    }
     let node = OutboundNode {
         name,
         settings,
         tls,
         port,
-        server: f.text("server")?,
-        udp: f.optional("udp")?.unwrap_or(kind == "hysteria2"),
+        server,
+        udp,
         tfo: f.optional("tfo")?.unwrap_or(false),
         mptcp: f.optional("mptcp")?.unwrap_or(false),
         dialer_proxy: f.optional("dialer-proxy")?,
@@ -539,3 +551,41 @@ pub(crate) fn validate_outbounds(
 #[cfg(test)]
 #[path = "clash_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod ssh_tests {
+    use super::*;
+
+    #[test]
+    fn ssh_rejects_udp_and_unsupported_options() {
+        let profile = "\
+proxies:
+  - name: edge
+    type: ssh
+    server: 192.0.2.1
+    port: 22
+    username: alice
+    password: fixture
+    host-key: ['ssh-ed25519 fixture']
+";
+        for (option, path, reason) in [
+            ("udp: true", "proxies[0].udp", "SSH supports only TCP"),
+            (
+                "private-key-path: /fixture/key",
+                "proxies[0]",
+                "contains unsupported options",
+            ),
+            (
+                "host-key-algorithms: [ssh-ed25519]",
+                "proxies[0]",
+                "contains unsupported options",
+            ),
+            ("tls: true", "proxies[0]", "contains unsupported options"),
+            ("network: ws", "proxies[0]", "contains unsupported options"),
+        ] {
+            let err = import_clash_yaml(&format!("{profile}    {option}\n")).unwrap_err();
+            assert_eq!(err.path, path);
+            assert_eq!(err.reason, reason);
+        }
+    }
+}

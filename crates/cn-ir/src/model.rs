@@ -336,6 +336,10 @@ pub enum OutboundSettings {
         password: Option<String>,
         #[serde(default)]
         private_key: Option<String>,
+        #[serde(default)]
+        host_keys: Vec<String>,
+        #[serde(default)]
+        private_key_passphrase: Option<String>,
     },
     WireGuard {
         private_key: String,
@@ -512,6 +516,7 @@ impl OutboundNode {
             | OutboundSettings::Http { .. }
             | OutboundSettings::Socks { .. }
             | OutboundSettings::Socks4a { .. }
+            | OutboundSettings::Ssh { .. }
             | OutboundSettings::Trojan { .. }
             | OutboundSettings::Hysteria2 { .. }
             | OutboundSettings::Tuic { version: 5, .. }
@@ -535,8 +540,7 @@ impl OutboundNode {
             | OutboundSettings::NaiveProxy { .. }
             | OutboundSettings::Mieru { .. }
             | OutboundSettings::Juicity { .. }
-            | OutboundSettings::Masque { .. }
-            | OutboundSettings::Ssh { .. } => EngineTier::BridgeProvider,
+            | OutboundSettings::Masque { .. } => EngineTier::BridgeProvider,
         }
     }
 }
@@ -852,4 +856,32 @@ fn default_log_level() -> String {
 }
 fn default_controller_addr() -> String {
     "127.0.0.1:9090".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_ssh_ir_defaults_host_keys_and_passphrase() {
+        let node: OutboundNode = serde_json::from_str(
+            r#"{
+                "name":"edge", "server":"192.0.2.1", "port":22, "udp":false,
+                "settings":{"protocol":"ssh", "username":"alice", "password":"fixture"}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(node.kind(), ProtocolKind::Ssh);
+        assert_eq!(node.engine_tier(), EngineTier::RustNative);
+        assert_eq!(
+            node.settings,
+            OutboundSettings::Ssh {
+                username: "alice".into(),
+                password: Some("fixture".into()),
+                private_key: None,
+                host_keys: Vec::new(),
+                private_key_passphrase: None,
+            }
+        );
+    }
 }

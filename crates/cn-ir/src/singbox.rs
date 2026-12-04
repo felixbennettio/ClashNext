@@ -440,6 +440,13 @@ fn parse_singbox_node(
     let mptcp = f.optional::<bool>("tcp_multi_path")?.unwrap_or(false);
     let net_mode = f.optional::<String>("network")?;
     let mut udp = match net_mode.as_deref() {
+        None if kind == "ssh" => false,
+        Some("udp" | "tcp_and_udp") if kind == "ssh" => {
+            return Err(import_err(
+                format!("{}.network", f.path),
+                "SSH supports only TCP",
+            ))
+        }
         Some("udp") if kind == "hysteria2" => {
             return Err(import_err(
                 format!("{}.network", f.path),
@@ -494,6 +501,22 @@ fn parse_singbox_node(
                 };
                 (settings, None)
             }
+        }
+        "ssh" => {
+            // Sing-box accepts the inline key as a string or an array of lines.
+            let private_key = f
+                .optional::<OneOrMany<String>>("private_key")?
+                .map(|key| key.into_vec().join("\n"));
+            (
+                OutboundSettings::Ssh {
+                    username: f.text("user")?,
+                    password: f.optional("password")?,
+                    private_key,
+                    host_keys: f.optional("host_key")?.unwrap_or_default(),
+                    private_key_passphrase: f.optional("private_key_passphrase")?,
+                },
+                None,
+            )
         }
         "shadowsocks" => {
             let cipher = f.text("method")?;
@@ -894,6 +917,40 @@ fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, Expor
             }
             ("socks", false)
         }
+        OutboundSettings::Ssh {
+            username,
+            password,
+            private_key,
+            host_keys,
+            private_key_passphrase,
+        } => {
+            if node.udp {
+                return Err(ExportError::new(
+                    format!("{prefix}.network"),
+                    "SSH supports only TCP",
+                ));
+            }
+            if node.tls.is_some() {
+                return Err(ExportError::new(
+                    format!("{prefix}.tls"),
+                    "SSH does not support TLS",
+                ));
+            }
+            m.insert("user".into(), Value::String(username.clone()));
+            if !host_keys.is_empty() {
+                m.insert("host_key".into(), json!(host_keys));
+            }
+            if let Some(password) = password {
+                m.insert("password".into(), Value::String(password.clone()));
+            }
+            if let Some(private_key) = private_key {
+                m.insert("private_key".into(), Value::String(private_key.clone()));
+            }
+            if let Some(passphrase) = private_key_passphrase {
+                m.insert("private_key_passphrase".into(), Value::String(passphrase.clone()));
+            }
+            ("ssh", false)
+        }
         OutboundSettings::Shadowsocks {
             cipher,
             password,
@@ -1055,7 +1112,8 @@ fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, Expor
     out.insert("tag".into(), Value::String(node.name.clone()));
     out.insert("server".into(), Value::String(node.server.clone()));
     out.insert("server_port".into(), Value::from(node.port));
-    if !node.udp {
+    // SSH is implicitly TCP-only in Sing-box and has no network option.
+    if !node.udp && kind != "ssh" {
         out.insert("network".into(), Value::String("tcp".into()));
     }
     if node.tfo {
@@ -1292,6 +1350,150 @@ mod tests {
         assert_eq!(from_clash.find_node("edge"), Some(first));
         let back = import_singbox_json(&export_singbox_json(&from_clash).unwrap()).unwrap();
         assert_eq!(back.find_node("edge"), Some(first));
+    }
+
+    #[test]
+    fn ssh_round_trips_auth_and_host_pins_between_clash_and_singbox() {
+        let yaml = r#"
+proxies:
+  - name: key-auth
+    type: ssh
+    server: 192.0.2.1
+    port: 22
+    username: alice
+    host-key: ['ssh-ed25519 fixture', 'ssh-rsa fixture']
+    private-key: |
+      -----BEGIN OPENSSH PRIVATE KEY-----
+      fixture
+      -----END OPENSSH PRIVATE KEY-----
+    private-key-passphrase: fixture-passphrase
+  - name: password-auth
+    type: ssh
+    server: 192.0.2.2
+    port: 2222
+    username: bob
+    host-key: ['ssh-ed25519 fixture']
+    password: fixture-password
+    udp: false
+"#;
+        let original = import_clash_yaml(yaml).unwrap();
+        let key_auth = original.find_node("key-auth").unwrap();
+        assert_eq!(key_auth.kind(), ProtocolKind::Ssh);
+        assert!(!key_auth.udp);
+        assert!(key_auth.tls.is_none());
+
+        let json = export_singbox_json(&original).unwrap();
+        assert_eq!(import_singbox_json(&json).unwrap().nodes, original.nodes);
+        let mut data: Value = serde_json::from_str(&json).unwrap();
+        let key = &mut data["outbounds"][2];
+        assert_eq!(key["type"], "ssh");
+        assert_eq!(key["user"], "alice");
+        assert_eq!(
+            key["host_key"],
+            json!(["ssh-ed25519 fixture", "ssh-rsa fixture"])
+        );
+        assert_eq!(key["private_key_passphrase"], "fixture-passphrase");
+        assert!(key.get("network").is_none());
+        let pem = key["private_key"].as_str().unwrap();
+        assert_eq!(
+            pem,
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture\n-----END OPENSSH PRIVATE KEY-----\n"
+        );
+        let lines = json!(pem.split('\n').collect::<Vec<_>>());
+        key["private_key"] = lines;
+        assert_eq!(data["outbounds"][3]["password"], "fixture-password");
+
+        let from_lines = import_singbox_json(&data.to_string()).unwrap();
+        assert_eq!(from_lines.nodes, original.nodes);
+        let back = import_clash_yaml(&export_clash_yaml(&from_lines).unwrap()).unwrap();
+        assert_eq!(back.nodes, original.nodes);
+    }
+
+    #[test]
+    fn ssh_singbox_import_rejects_udp_and_unsupported_options() {
+        let outbound = json!({
+            "type": "ssh", "tag": "edge", "server": "192.0.2.1", "server_port": 22,
+            "user": "alice", "password": "fixture", "host_key": ["ssh-ed25519 fixture"],
+            "network": "tcp",
+        });
+        let profile = import_singbox_json(&json!({"outbounds": [&outbound]}).to_string()).unwrap();
+        assert!(!profile.find_node("edge").unwrap().udp);
+
+        for (field, value, path, reason) in [
+            (
+                "network",
+                json!("udp"),
+                "outbounds[0].network",
+                "SSH supports only TCP",
+            ),
+            (
+                "network",
+                json!("tcp_and_udp"),
+                "outbounds[0].network",
+                "SSH supports only TCP",
+            ),
+            (
+                "private_key_path",
+                json!("/fixture/key"),
+                "outbounds[0]",
+                "contains unsupported options",
+            ),
+            (
+                "host_key_algorithms",
+                json!(["ssh-ed25519"]),
+                "outbounds[0]",
+                "contains unsupported options",
+            ),
+            (
+                "tls",
+                json!({"enabled": true}),
+                "outbounds[0]",
+                "contains unsupported options",
+            ),
+            (
+                "private_key",
+                json!([false]),
+                "outbounds[0].private_key",
+                "invalid value",
+            ),
+        ] {
+            let mut candidate = outbound.clone();
+            candidate[field] = value;
+            let err = import_singbox_json(&json!({"outbounds": [candidate]}).to_string())
+                .unwrap_err();
+            assert_eq!(err.path, path);
+            assert_eq!(err.reason, reason);
+        }
+    }
+
+    #[test]
+    fn ssh_export_rejects_udp_and_tls_in_both_formats() {
+        let input = r#"{"outbounds":[{
+            "type":"ssh", "tag":"edge", "server":"192.0.2.1", "server_port":22,
+            "user":"alice", "password":"fixture", "host_key":["ssh-ed25519 fixture"]
+        }]}"#;
+        let mut profile = import_singbox_json(input).unwrap();
+        let edge = profile.nodes.len() - 1;
+        profile.nodes[edge].udp = true;
+        assert_eq!(
+            export_clash_yaml(&profile).unwrap_err().path,
+            "proxies[0].udp"
+        );
+        assert_eq!(
+            export_singbox_json(&profile).unwrap_err().path,
+            "nodes[2].network"
+        );
+
+        profile.nodes[edge].udp = false;
+        profile.nodes[edge].tls = Some(TlsOpts::default());
+        assert_eq!(
+            export_clash_yaml(&profile).unwrap_err().path,
+            "proxies[0].tls"
+        );
+        assert_eq!(
+            export_singbox_json(&profile).unwrap_err().path,
+            "nodes[2].tls"
+        );
     }
 
     #[test]

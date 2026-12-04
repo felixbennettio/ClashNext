@@ -10,6 +10,7 @@ use crate::{
     },
     socks4::Socks4Upstream,
     ss2022::{is_ss2022_cipher, Shadowsocks2022Upstream},
+    ssh::SshUpstream,
     telemetry::{FailureKind, Telemetry},
     vmess::VmessUpstream,
     wg_outbound::WireGuardOutbound,
@@ -482,6 +483,7 @@ pub(crate) enum RouteAction {
     Direct,
     Reject,
     Socks4(Socks4Upstream),
+    Ssh(SshUpstream),
     Socks5(Socks5Upstream),
     Http(HttpConnectUpstream),
     Trojan(TrojanUpstream),
@@ -498,6 +500,7 @@ impl RouteAction {
         match self {
             Self::Direct | Self::Reject => None,
             Self::Socks4(u) => Some(u.upstream_endpoint()),
+            Self::Ssh(u) => Some(u.upstream_endpoint()),
             Self::Socks5(u) => Some(u.upstream_endpoint()),
             Self::Http(u) => Some(u.upstream_endpoint()),
             Self::Trojan(u) => Some(u.upstream_endpoint()),
@@ -525,7 +528,7 @@ impl RouteAction {
             Self::Vmess(u) => u.supports_udp(),
             Self::Hysteria2(u) => u.udp_enabled(),
             Self::WireGuard(u, _) => u.udp_enabled(),
-            Self::Http(_) | Self::Vless(_) | Self::Socks4(_) => false,
+            Self::Http(_) | Self::Vless(_) | Self::Socks4(_) | Self::Ssh(_) => false,
         }
     }
 
@@ -544,6 +547,7 @@ impl fmt::Debug for RouteAction {
             Self::Direct => f.write_str("Direct"),
             Self::Reject => f.write_str("Reject"),
             Self::Socks4(u) => f.debug_tuple(u.name()).field(u.upstream_endpoint()).finish(),
+            Self::Ssh(u) => f.debug_tuple("SSH").field(u.upstream_endpoint()).finish(),
             Self::Socks5(u) => f.debug_tuple("Socks5").field(u.upstream_endpoint()).finish(),
             Self::Http(u) => f.debug_tuple("Http").field(u.upstream_endpoint()).finish(),
             Self::Trojan(u) => f.debug_tuple("Trojan").field(u.upstream_endpoint()).finish(),
@@ -1049,6 +1053,7 @@ impl OutboundTable {
                 RouteAction::Direct => "Direct",
                 RouteAction::Reject => "Reject",
                 RouteAction::Socks4(u) => u.name(),
+                RouteAction::Ssh(_) => "SSH",
                 RouteAction::Socks5(_) => "Socks5",
                 RouteAction::Http(_) => "Http",
                 RouteAction::Trojan(_) => "Trojan",
@@ -1479,6 +1484,7 @@ fn compile_node(node: &OutboundNode, roots: &RootCertStore) -> Result<RouteActio
         OutboundSettings::Socks { version: 4, .. } | OutboundSettings::Socks4a { .. } => {
             Ok(RouteAction::Socks4(Socks4Upstream::from_node(node)?))
         }
+        OutboundSettings::Ssh { .. } => Ok(RouteAction::Ssh(SshUpstream::from_node(node)?)),
         OutboundSettings::Socks { .. } => Ok(RouteAction::Socks5(Socks5Upstream::from_node(node)?)),
         OutboundSettings::Http { .. } => Ok(RouteAction::Http(HttpConnectUpstream::from_node(
             node, roots,

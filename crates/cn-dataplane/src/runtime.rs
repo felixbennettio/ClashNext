@@ -730,6 +730,10 @@ impl ProxyRuntime {
                     let stream = upstream.connect(&target).await?;
                     return Ok((stream, None, Vec::new()));
                 }
+                if let RouteAction::Ssh(upstream) = action {
+                    let (stream, local_addr) = upstream.connect(target).await?;
+                    return Ok((stream, local_addr, Vec::new()));
+                }
                 let (transport, local_addr, leases) = self
                     .open_endpoint_transport(policy, endpoint, hop_num)
                     .await?;
@@ -737,6 +741,7 @@ impl ProxyRuntime {
                     RouteAction::Direct
                     | RouteAction::Reject
                     | RouteAction::WireGuard(..)
+                    | RouteAction::Ssh(_)
                     | RouteAction::Hysteria2(_) => {
                         unreachable!()
                     }
@@ -1367,7 +1372,10 @@ impl ProxyRuntime {
                         }
                     }
                 }
-                RouteAction::Http(_) | RouteAction::Vless(_) | RouteAction::Socks4(_) => {
+                RouteAction::Http(_)
+                | RouteAction::Vless(_)
+                | RouteAction::Socks4(_)
+                | RouteAction::Ssh(_) => {
                     last_failure = Reply::CommandNotSupported;
                 }
             }

@@ -97,7 +97,7 @@ async fn mock_peer(socket: UdpSocket, mut peer: Peer) {
 }
 
 #[tokio::test]
-async fn mesh_outbound_routes_tcp_and_udp_from_one_runtime() {
+async fn amnezia_outbound_routes_tcp_and_udp_from_one_runtime() {
     timeout(WAIT, async {
         let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let endpoint = UdpSocket::bind(local).await.unwrap();
@@ -108,8 +108,6 @@ async fn mesh_outbound_routes_tcp_and_udp_from_one_runtime() {
         let server_key = StaticSecret::from([42; 32]);
         let client_pub = PublicKey::from(&client_key);
         let server_pub = PublicKey::from(&server_key);
-        let server = Peer::new(server_key, client_pub, None, 2, vec![format!("{CLIENT}/32").parse().unwrap()], MTU).unwrap();
-        let peer_task = tokio::spawn(mock_peer(endpoint, server));
         let direct_task = tokio::spawn(async move {
             let mut data = [0; 64];
             let (len, source) = loopback.recv_from(&mut data).await.unwrap();
@@ -127,10 +125,18 @@ async fn mesh_outbound_routes_tcp_and_udp_from_one_runtime() {
     ip: {CLIENT}/32
     allowed-ips: ['{SERVER}/32']
     udp: true
+    amnezia-wg-option: {{jc: 3, jmin: 73, jmax: 90, s1: 20, s2: 26, h1: 123456789, h2: 234567890, h3: 345678901, h4: 456789012}}
 rules: ['IP-CIDR,{SERVER}/32,mesh,no-resolve','IP-CIDR,127.0.0.1/32,DIRECT,no-resolve','MATCH,REJECT']
 ",
             STANDARD.encode(client_key.to_bytes()), STANDARD.encode(server_pub.as_bytes()),
         )).unwrap();
+        let mut server_settings = OutboundPeerConfig::try_from(&profile.nodes[0]).unwrap();
+        *server_settings.private_key = server_key.to_bytes();
+        server_settings.public_key = *client_pub.as_bytes();
+        server_settings.ipv4 = SERVER;
+        server_settings.allowed_ips = vec![format!("{CLIENT}/32").parse().unwrap()];
+        let server = Peer::from_outbound_config(&server_settings, 2).unwrap();
+        let peer_task = tokio::spawn(mock_peer(endpoint, server));
         let runtime = ProxyRuntime::from_profile(&profile).unwrap();
         let ingress = MixedServer::bind_runtime(local, Arc::clone(&runtime), Limits::default()).await.unwrap();
         let ingress_addr = ingress.local_addr().unwrap();

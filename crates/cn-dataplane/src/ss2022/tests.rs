@@ -108,7 +108,7 @@ async fn native_udp_drops_replayed_authenticated_packets() {
             ))
             .unwrap();
             let upstream =
-                Shadowsocks2022Upstream::from_node(profile.find_node("edge").unwrap()).unwrap();
+                Shadowsocks2022Upstream::from_node(profile.find_node("edge").unwrap(), &rustls::RootCertStore::empty()).unwrap();
             let flow = upstream.open_udp(TARGET).await.unwrap();
             let client = async {
                 flow.send(b"udp ping").await.unwrap();

@@ -2,7 +2,7 @@ use crate::model::*;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_yaml::{Mapping, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -183,6 +183,36 @@ fn hysteria2_bandwidth(f: &mut Fields, key: &str) -> Result<Option<u32>> {
         .ok_or_else(|| error(format!("{}.{key}", f.path), "expected a bandwidth in Mbps"))
 }
 
+fn shadowtls_plugin_opts(f: &mut Fields) -> Result<BTreeMap<String, String>> {
+    let mut opts = Fields {
+        path: format!("{}.plugin-opts", f.path),
+        map: f.required("plugin-opts")?,
+    };
+    let host = opts.text("host")?;
+    if !is_shadowtls_dns_name(&host) {
+        return Err(error(format!("{}.host", opts.path), "expected a DNS name"));
+    }
+    let password = opts.text("password")?;
+    let version = match opts.required::<Value>("version")? {
+        Value::Number(value) => value.as_u64().and_then(|v| u8::try_from(v).ok()),
+        Value::String(value) => value.parse::<u8>().ok(),
+        _ => None,
+    }
+    .filter(|v| (1..=3).contains(v))
+    .ok_or_else(|| {
+        error(
+            format!("{}.version", opts.path),
+            "expected ShadowTLS version 1, 2, or 3",
+        )
+    })?;
+    opts.finish()?;
+    Ok(BTreeMap::from([
+        ("host".into(), host),
+        ("password".into(), password),
+        ("version".into(), version.to_string()),
+    ]))
+}
+
 fn node(mut f: Fields) -> Result<OutboundNode> {
     let name = f.text("name")?;
     let kind = f.text("type")?;
@@ -206,12 +236,22 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
             host_keys: f.optional("host-key")?.unwrap_or_default(),
             private_key_passphrase: f.optional("private-key-passphrase")?,
         },
-        "ss" => OutboundSettings::Shadowsocks {
-            cipher: f.text("cipher")?,
-            password: f.text("password")?,
-            plugin: f.optional("plugin")?,
-            plugin_opts: f.optional("plugin-opts")?.unwrap_or_default(),
-        },
+        "ss" => {
+            let cipher = f.text("cipher")?;
+            let password = f.text("password")?;
+            let plugin = f.optional::<String>("plugin")?;
+            let plugin_opts = if plugin.as_deref() == Some(SHADOWTLS_PLUGIN) {
+                shadowtls_plugin_opts(&mut f)?
+            } else {
+                f.optional("plugin-opts")?.unwrap_or_default()
+            };
+            OutboundSettings::Shadowsocks {
+                cipher,
+                password,
+                plugin,
+                plugin_opts,
+            }
+        }
         "ssr" => OutboundSettings::ShadowsocksR {
             cipher: f.text("cipher")?,
             password: f.text("password")?,
@@ -350,6 +390,15 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
         .unwrap_or(matches!(kind.as_str(), "hysteria2" | "tuic"));
     if kind == "ssh" && udp {
         return Err(error(format!("{}.udp", f.path), "SSH supports only TCP"));
+    }
+    if udp
+        && matches!(&settings, OutboundSettings::Shadowsocks { plugin: Some(plugin), .. }
+            if plugin == SHADOWTLS_PLUGIN)
+    {
+        return Err(error(
+            format!("{}.udp", f.path),
+            "the ShadowTLS plugin supports only TCP",
+        ));
     }
     let node = OutboundNode {
         name,

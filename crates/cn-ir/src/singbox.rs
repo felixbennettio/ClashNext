@@ -409,6 +409,44 @@ fn parse_anytls_singbox_tls(f: &mut JsonFields) -> ImportResult<TlsOpts> {
     Ok(opts)
 }
 
+fn parse_shadowtls_singbox_tls(f: &mut JsonFields, server: &str) -> ImportResult<(String, TlsOpts)> {
+    let mut tls = JsonFields {
+        path: format!("{}.tls", f.path),
+        map: f.required("tls")?,
+    };
+    if !tls.optional::<bool>("enabled")?.unwrap_or(false) {
+        return Err(import_err(&tls.path, "ShadowTLS requires enabled TLS"));
+    }
+    if tls.optional::<bool>("insecure")?.unwrap_or(false) {
+        return Err(import_err(
+            format!("{}.insecure", tls.path),
+            "ShadowTLS requires TLS certificate verification",
+        ));
+    }
+    let sni = tls
+        .optional::<String>("server_name")?
+        .unwrap_or_else(|| server.into());
+    if !is_shadowtls_dns_name(&sni) {
+        return Err(import_err(
+            format!("{}.server_name", tls.path),
+            "ShadowTLS requires a DNS name for the TLS handshake",
+        ));
+    }
+    let alpn = tls
+        .optional::<OneOrMany<String>>("alpn")?
+        .map(OneOrMany::into_vec)
+        .unwrap_or_default();
+    // Reject TLS features the native client cannot honor, including uTLS, ECH and REALITY.
+    tls.finish()?;
+    let opts = TlsOpts {
+        enabled: true,
+        sni: Some(sni.clone()),
+        alpn,
+        ..Default::default()
+    };
+    Ok((sni, opts))
+}
+
 // Accept Go duration components when the total is a bounded whole number of seconds.
 fn anytls_duration_secs(raw: &str) -> Option<u32> {
     const SECOND: u128 = 1_000_000_000;
@@ -539,6 +577,13 @@ fn parse_singbox_node(
                 "Sing-box AnyTLS has no network option",
             ))
         }
+        None if kind == "shadowtls" => false,
+        Some(_) if kind == "shadowtls" => {
+            return Err(import_err(
+                format!("{}.network", f.path),
+                "Sing-box ShadowTLS is TCP-only and has no network option",
+            ));
+        }
         None if kind == "ssh" => false,
         Some("udp" | "tcp_and_udp") if kind == "ssh" => {
             return Err(import_err(
@@ -621,6 +666,12 @@ fn parse_singbox_node(
             let cipher = f.text("method")?;
             let password = f.text("password")?;
             let plugin = f.optional::<String>("plugin")?;
+            if plugin.as_deref() == Some(SHADOWTLS_PLUGIN) {
+                return Err(import_err(
+                    format!("{}.plugin", f.path),
+                    "Sing-box requires a standalone ShadowTLS outbound and detour, not a Shadowsocks plugin",
+                ));
+            }
             let plugin_opts = f
                 .optional::<BTreeMap<String, String>>("plugin_opts")?
                 .unwrap_or_default();
@@ -668,6 +719,30 @@ fn parse_singbox_node(
                     min_idle_session: f.optional("min_idle_session")?,
                 },
                 Some(parse_anytls_singbox_tls(f)?),
+            )
+        }
+        "shadowtls" => {
+            // Sing-box defaults an unspecified version to v1.
+            let version = f.optional::<u8>("version")?.unwrap_or(1);
+            if !(1..=3).contains(&version) {
+                return Err(import_err(
+                    format!("{}.version", f.path),
+                    "expected ShadowTLS version 1, 2, or 3",
+                ));
+            }
+            let password = if version == 1 {
+                f.optional("password")?.unwrap_or_default()
+            } else {
+                f.text("password")?
+            };
+            let (handshake_sni, tls) = parse_shadowtls_singbox_tls(f, &server)?;
+            (
+                OutboundSettings::ShadowTls {
+                    version,
+                    password,
+                    handshake_sni,
+                },
+                Some(tls),
             )
         }
         "vmess" => {
@@ -1016,6 +1091,63 @@ pub fn export_singbox_json(profile: &IrProfile) -> Result<String, ExportError> {
         .map_err(|_| ExportError::new("profile", "failed to serialize Sing-box JSON"))
 }
 
+fn validate_shadowtls_singbox_export(
+    node: &OutboundNode,
+    version: u8,
+    password: &str,
+    handshake_sni: &str,
+    prefix: &str,
+) -> Result<(), ExportError> {
+    if node.udp {
+        return Err(ExportError::new(
+            format!("{prefix}.network"),
+            "ShadowTLS supports only TCP",
+        ));
+    }
+    if !(1..=3).contains(&version) {
+        return Err(ExportError::new(
+            format!("{prefix}.version"),
+            "expected ShadowTLS version 1, 2, or 3",
+        ));
+    }
+    if version != 1 && password.trim().is_empty() {
+        return Err(ExportError::new(
+            format!("{prefix}.password"),
+            "must not be blank",
+        ));
+    }
+    let tls = node
+        .tls
+        .as_ref()
+        .filter(|tls| tls.enabled)
+        .ok_or_else(|| ExportError::new(format!("{prefix}.tls"), "ShadowTLS requires enabled TLS"))?;
+    if tls.skip_cert_verify {
+        return Err(ExportError::new(
+            format!("{prefix}.tls.insecure"),
+            "ShadowTLS requires TLS certificate verification",
+        ));
+    }
+    if tls.utls_fingerprint.is_some() || tls.ech_config.is_some() || tls.reality.is_some() {
+        return Err(ExportError::new(
+            format!("{prefix}.tls"),
+            "ShadowTLS does not support uTLS, ECH, or REALITY",
+        ));
+    }
+    if !is_shadowtls_dns_name(handshake_sni) {
+        return Err(ExportError::new(
+            format!("{prefix}.tls.server_name"),
+            "ShadowTLS requires a DNS name for the TLS handshake",
+        ));
+    }
+    if tls.sni.as_deref().is_some_and(|sni| sni != handshake_sni) {
+        return Err(ExportError::new(
+            format!("{prefix}.tls.server_name"),
+            "conflicts with the ShadowTLS handshake name",
+        ));
+    }
+    Ok(())
+}
+
 fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, ExportError> {
     let prefix = format!("nodes[{index}]");
     match &node.settings {
@@ -1113,6 +1245,12 @@ fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, Expor
             plugin,
             plugin_opts,
         } => {
+            if plugin.as_deref() == Some(SHADOWTLS_PLUGIN) {
+                return Err(ExportError::new(
+                    format!("{prefix}.plugin"),
+                    "the Mihomo ShadowTLS plugin cannot be exported to Sing-box without rewriting the outbound as a detour chain",
+                ));
+            }
             m.insert("method".into(), Value::String(cipher.clone()));
             m.insert("password".into(), Value::String(password.clone()));
             if let Some(pl) = plugin {
@@ -1167,6 +1305,18 @@ fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, Expor
                 m.insert("min_idle_session".into(), Value::from(*min));
             }
             ("anytls", true)
+        }
+        OutboundSettings::ShadowTls {
+            version,
+            password,
+            handshake_sni,
+        } => {
+            validate_shadowtls_singbox_export(node, *version, password, handshake_sni, &prefix)?;
+            m.insert("version".into(), Value::from(*version));
+            if !password.is_empty() {
+                m.insert("password".into(), Value::String(password.clone()));
+            }
+            ("shadowtls", true)
         }
         OutboundSettings::Vmess {
             uuid,
@@ -1328,8 +1478,8 @@ fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, Expor
     out.insert("tag".into(), Value::String(node.name.clone()));
     out.insert("server".into(), Value::String(node.server.clone()));
     out.insert("server_port".into(), Value::from(node.port));
-    // SSH is implicitly TCP-only in Sing-box and has no network option.
-    if !node.udp && kind != "ssh" {
+    // SSH and ShadowTLS are implicitly TCP-only in Sing-box.
+    if !node.udp && !matches!(kind, "ssh" | "shadowtls") {
         out.insert("network".into(), Value::String("tcp".into()));
     }
     if node.tfo {
@@ -1372,7 +1522,11 @@ fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, Expor
             }
             let mut tm = Map::new();
             tm.insert("enabled".into(), Value::Bool(true));
-            if let Some(sni) = &tls.sni {
+            let sni = match &node.settings {
+                OutboundSettings::ShadowTls { handshake_sni, .. } => Some(handshake_sni),
+                _ => tls.sni.as_ref(),
+            };
+            if let Some(sni) = sni {
                 tm.insert("server_name".into(), Value::String(sni.clone()));
             }
             if tls.skip_cert_verify {
@@ -1553,6 +1707,131 @@ fn export_singbox_rule(rule: &RuleSpec, index: usize) -> Result<Value, ExportErr
 mod tests {
     use super::*;
     use crate::{clash::import_clash_yaml, export::export_clash_yaml};
+
+    fn shadowtls_singbox_outbound() -> Value {
+        json!({
+            "type": "shadowtls", "tag": "stls-edge", "server": "192.0.2.10", "server_port": 443,
+            "version": 3, "password": "stls-fixture-password",
+            "tls": {"enabled": true, "server_name": "handshake.example.org", "alpn": ["h2", "http/1.1"]}
+        })
+    }
+
+    #[test]
+    fn shadowtls_singbox_round_trips_tls_and_detours() {
+        let mut shadowtls = shadowtls_singbox_outbound();
+        shadowtls["detour"] = json!("DIRECT");
+        let ss = json!({
+            "type": "shadowsocks", "tag": "ss-edge", "server": "192.0.2.10", "server_port": 443,
+            "method": "aes-128-gcm", "password": "ss-fixture-password", "network": "tcp", "detour": "stls-edge"
+        });
+        let profile = import_singbox_json(&json!({"outbounds": [ss, shadowtls.clone()]}).to_string()).unwrap();
+        let node = profile.find_node("stls-edge").unwrap();
+        assert_eq!(node.kind(), ProtocolKind::ShadowTls);
+        assert_eq!(node.engine_tier(), EngineTier::RustNative);
+        assert!(!node.udp);
+        assert_eq!(node.settings, OutboundSettings::ShadowTls {
+            version: 3,
+            password: "stls-fixture-password".into(),
+            handshake_sni: "handshake.example.org".into(),
+        });
+        let tls = node.tls.as_ref().unwrap();
+        assert!(tls.enabled);
+        assert!(!tls.skip_cert_verify);
+        assert_eq!(tls.sni.as_deref(), Some("handshake.example.org"));
+        assert_eq!(tls.alpn, ["h2", "http/1.1"]);
+        let encoded = export_singbox_json(&profile).unwrap();
+        let doc: Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(doc["outbounds"][2]["detour"], "stls-edge");
+        assert_eq!(doc["outbounds"][3], shadowtls);
+        assert_eq!(import_singbox_json(&encoded).unwrap(), profile);
+
+        let err = export_clash_yaml(&profile).unwrap_err();
+        assert_eq!(err.path, "proxies[1].type");
+        assert!(!err.to_string().contains("fixture-password"));
+    }
+
+    #[test]
+    fn shadowtls_singbox_preserves_older_versions_and_defaults_to_the_server_dns_name() {
+        let mut outbound = shadowtls_singbox_outbound();
+        outbound["server"] = json!("edge.example.org");
+        outbound["version"] = json!(2);
+        outbound["tls"] = json!({"enabled": true, "alpn": "h2"});
+        let profile = import_singbox_json(&json!({"outbounds": [outbound.clone()]}).to_string()).unwrap();
+        let node = profile.find_node("stls-edge").unwrap();
+        assert_eq!(node.engine_tier(), EngineTier::BridgeProvider);
+        assert!(matches!(&node.settings, OutboundSettings::ShadowTls { version: 2, handshake_sni, .. }
+            if handshake_sni == "edge.example.org"));
+        assert_eq!(node.tls.as_ref().unwrap().alpn, ["h2"]);
+        let encoded = export_singbox_json(&profile).unwrap();
+        assert_eq!(import_singbox_json(&encoded).unwrap(), profile);
+
+        let fields = outbound.as_object_mut().unwrap();
+        fields.remove("version");
+        fields.remove("password");
+        let profile = import_singbox_json(&json!({"outbounds": [outbound]}).to_string()).unwrap();
+        let node = profile.find_node("stls-edge").unwrap();
+        assert_eq!(node.engine_tier(), EngineTier::BridgeProvider);
+        assert!(matches!(&node.settings, OutboundSettings::ShadowTls { version: 1, password, .. }
+            if password.is_empty()));
+        let encoded = export_singbox_json(&profile).unwrap();
+        assert_eq!(import_singbox_json(&encoded).unwrap(), profile);
+    }
+
+    #[test]
+    fn shadowtls_singbox_rejects_unsupported_inputs_with_indexed_redacted_errors() {
+        for (tls, path) in [
+            (json!(null), "outbounds[0].tls"),
+            (json!({}), "outbounds[0].tls"),
+            (json!({"enabled": false}), "outbounds[0].tls"),
+            (json!({"enabled": true}), "outbounds[0].tls.server_name"),
+            (json!({"enabled": true, "server_name": "bad name"}), "outbounds[0].tls.server_name"),
+            (json!({"enabled": true, "insecure": true}), "outbounds[0].tls.insecure"),
+        ] {
+            let mut outbound = shadowtls_singbox_outbound();
+            outbound["tls"] = tls;
+            let err = import_singbox_json(&json!({"outbounds": [outbound]}).to_string()).unwrap_err();
+            assert_eq!(err.path, path);
+            assert!(!err.to_string().contains("stls-fixture-password"));
+        }
+        for opt in ["utls", "ech", "reality", "disable_sni", "stls-fixture-password"] {
+            let mut outbound = shadowtls_singbox_outbound();
+            outbound["tls"][opt] = json!(false);
+            let err = import_singbox_json(&json!({"outbounds": [outbound]}).to_string()).unwrap_err();
+            assert_eq!(err.path, "outbounds[0].tls");
+            assert!(!err.to_string().contains("stls-fixture-password"));
+        }
+        for network in ["udp", "tcp_and_udp", "tcp"] {
+            let mut outbound = shadowtls_singbox_outbound();
+            outbound["network"] = json!(network);
+            let err = import_singbox_json(&json!({"outbounds": [outbound]}).to_string()).unwrap_err();
+            assert_eq!(err.path, "outbounds[0].network");
+        }
+        let ss = json!({
+            "type": "shadowsocks", "tag": "ss-edge", "server": "192.0.2.10", "server_port": 443,
+            "method": "aes-128-gcm", "password": "ss-fixture-password", "plugin": "shadow-tls"
+        });
+        let err = import_singbox_json(&json!({"outbounds": [ss]}).to_string()).unwrap_err();
+        assert_eq!(err.path, "outbounds[0].plugin");
+        assert!(!err.to_string().contains("fixture-password"));
+    }
+
+    #[test]
+    fn shadowtls_singbox_export_rejects_udp_insecure_or_conflicting_tls() {
+        let profile = import_singbox_json(&json!({"outbounds": [shadowtls_singbox_outbound()]}).to_string()).unwrap();
+        let mut edited = profile.clone();
+        edited.nodes[2].udp = true;
+        assert_eq!(edited.nodes[2].engine_tier(), EngineTier::BridgeProvider);
+        assert_eq!(export_singbox_json(&edited).unwrap_err().path, "nodes[2].network");
+        edited = profile.clone();
+        edited.nodes[2].tls = None;
+        assert_eq!(export_singbox_json(&edited).unwrap_err().path, "nodes[2].tls");
+        edited = profile.clone();
+        edited.nodes[2].tls.as_mut().unwrap().skip_cert_verify = true;
+        assert_eq!(export_singbox_json(&edited).unwrap_err().path, "nodes[2].tls.insecure");
+        edited = profile;
+        edited.nodes[2].tls.as_mut().unwrap().sni = Some("conflicting.example.org".into());
+        assert_eq!(export_singbox_json(&edited).unwrap_err().path, "nodes[2].tls.server_name");
+    }
 
     const ANYTLS_CLASH: &str = "\
 proxies:

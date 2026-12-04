@@ -152,3 +152,115 @@ fn rejects_invalid_ports_references_and_unsupported_semantics() {
         assert!(!err.to_string().contains("private-fixture"));
     }
 }
+
+const SHADOWTLS_CLASH: &str = "\
+proxies:
+  - name: stls-edge
+    type: ss
+    server: 192.0.2.1
+    port: 443
+    cipher: aes-128-gcm
+    password: ss-fixture-password
+    plugin: shadow-tls
+    dialer-proxy: DIRECT
+";
+
+#[test]
+fn shadowtls_plugin_round_trips_numeric_version_and_tcp_only() {
+    use crate::export::export_clash_yaml;
+
+    for (cipher, version_yaml, version, tier) in [
+        ("aes-128-gcm", "2", 2, EngineTier::BridgeProvider),
+        ("aes-128-gcm", "3", 3, EngineTier::RustNative),
+        ("2022-blake3-aes-128-gcm", "'3'", 3, EngineTier::RustNative),
+    ] {
+        let base = SHADOWTLS_CLASH.replace("aes-128-gcm", cipher);
+        let profile = import_clash_yaml(&format!(
+            "{base}    plugin-opts: {{host: example.org, password: tls-fixture-password, version: {version_yaml}}}\n"
+        ))
+        .unwrap();
+        let node = profile.find_node("stls-edge").unwrap();
+        assert!(!node.udp);
+        assert!(node.tls.is_none());
+        assert_eq!(node.dialer_proxy.as_deref(), Some("DIRECT"));
+        assert_eq!(node.engine_tier(), tier);
+        assert_eq!(
+            node.settings,
+            OutboundSettings::Shadowsocks {
+                cipher: cipher.into(),
+                password: "ss-fixture-password".into(),
+                plugin: Some("shadow-tls".into()),
+                plugin_opts: BTreeMap::from([
+                    ("host".into(), "example.org".into()),
+                    ("password".into(), "tls-fixture-password".into()),
+                    ("version".into(), version.to_string()),
+                ]),
+            }
+        );
+
+        let yaml = export_clash_yaml(&profile).unwrap();
+        let doc: Value = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(
+            doc["proxies"][0]["plugin-opts"]["version"].as_u64(),
+            Some(version)
+        );
+        assert_eq!(doc["proxies"][0]["udp"].as_bool(), Some(false));
+        assert_eq!(import_clash_yaml(&yaml).unwrap(), profile);
+    }
+}
+
+#[test]
+fn shadowtls_plugin_rejects_unverified_options_and_cross_format_export() {
+    use crate::{export::export_clash_yaml, singbox::export_singbox_json};
+
+    let opts = "host: example.org, password: tls-fixture-password, version: 3";
+    let valid = format!("{SHADOWTLS_CLASH}    plugin-opts: {{{opts}}}\n");
+    for (yaml, path) in [
+        (format!("{valid}    udp: true\n"), "proxies[0].udp"),
+        (
+            valid.replace("version: 3", "version: 3, ss-fixture-password: true"),
+            "proxies[0].plugin-opts",
+        ),
+        (
+            valid.replace(", version: 3", ""),
+            "proxies[0].plugin-opts.version",
+        ),
+        (
+            valid.replace("version: 3", "version: 3.5"),
+            "proxies[0].plugin-opts.version",
+        ),
+    ] {
+        let err = import_clash_yaml(&yaml).unwrap_err();
+        assert_eq!(err.path, path);
+        assert!(!err.to_string().contains("fixture-password"));
+    }
+
+    let mut profile = import_clash_yaml(&valid).unwrap();
+    let err = export_singbox_json(&profile).unwrap_err();
+    assert_eq!(err.path, "nodes[2].plugin");
+    assert!(!err.to_string().contains("fixture-password"));
+
+    profile.nodes[2].udp = true;
+    assert_eq!(profile.nodes[2].engine_tier(), EngineTier::BridgeProvider);
+    assert_eq!(export_clash_yaml(&profile).unwrap_err().path, "proxies[0].udp");
+    profile.nodes[2].udp = false;
+    let OutboundSettings::Shadowsocks { plugin_opts, .. } = &mut profile.nodes[2].settings else {
+        panic!("expected Shadowsocks settings");
+    };
+    plugin_opts.insert("tls-fixture-password".into(), "true".into());
+    let err = export_clash_yaml(&profile).unwrap_err();
+    assert_eq!(err.path, "proxies[0].plugin-opts");
+    assert!(!err.to_string().contains("fixture-password"));
+}
+
+#[test]
+fn other_shadowsocks_plugin_versions_keep_string_representation() {
+    let yaml = format!(
+        "{}    plugin-opts: {{version: '3'}}\n",
+        SHADOWTLS_CLASH.replace("plugin: shadow-tls", "plugin: v2ray-plugin")
+    );
+    let profile = import_clash_yaml(&yaml).unwrap();
+    let out = crate::export::export_clash_yaml(&profile).unwrap();
+    let doc: Value = serde_yaml::from_str(&out).unwrap();
+    assert_eq!(doc["proxies"][0]["plugin-opts"]["version"].as_str(), Some("3"));
+}

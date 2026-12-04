@@ -4,6 +4,7 @@
 use crate::{
     map_connect_error,
     outbound::{ConfigError, DialFailure, TargetAddr, TargetHost},
+    shadowtls::ShadowTls,
     telemetry::FailureKind,
     ws::CompiledStreamTransport,
     Reply,
@@ -765,6 +766,7 @@ pub struct ShadowsocksUpstream {
     cipher: ShadowsocksCipher,
     master_key: Arc<[u8]>,
     udp_enabled: bool,
+    shadowtls: Option<ShadowTls>,
 }
 
 impl ShadowsocksUpstream {
@@ -779,7 +781,7 @@ impl ShadowsocksUpstream {
     pub(crate) fn supports_udp(&self) -> bool {
         self.udp_enabled && self.endpoint.direct_socket_addr().is_some()
     }
-    pub(crate) fn from_node(node: &OutboundNode) -> Result<Self, ConfigError> {
+    pub(crate) fn from_node(node: &OutboundNode, roots: &RootCertStore) -> Result<Self, ConfigError> {
         let endpoint = parse_node_endpoint(node, "Shadowsocks")?;
         let prefix = format!("proxies[{}]", node.name);
         if node.tls.as_ref().is_some_and(|t| t.enabled) {
@@ -800,7 +802,8 @@ impl ShadowsocksUpstream {
                 "expected Shadowsocks outbound settings",
             ));
         };
-        if plugin.is_some() {
+        let shadowtls = ShadowTls::from_plugin(node, roots)?;
+        if plugin.is_some() && shadowtls.is_none() {
             return Err(ConfigError::new(
                 format!("{prefix}.plugin"),
                 "Shadowsocks external plugins are not supported in native dataplane",
@@ -824,6 +827,7 @@ impl ShadowsocksUpstream {
             cipher: parsed_cipher,
             master_key: Arc::from(master_key),
             udp_enabled: node.udp,
+            shadowtls,
         })
     }
 
@@ -833,6 +837,9 @@ impl ShadowsocksUpstream {
         target: TargetAddr<'_>,
     ) -> Result<BoxStream, DialFailure> {
         let addr_wire = encode_socks5_target(target)?;
+        if let Some(shadowtls) = &self.shadowtls {
+            stream = shadowtls.wrap(stream).await?;
+        }
 
         let rng = SystemRandom::new();
         let salt_len = self.cipher.salt_len();

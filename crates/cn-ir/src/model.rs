@@ -413,6 +413,28 @@ fn default_native_udp() -> String {
 fn default_shadowtls_version() -> u8 {
     3
 }
+
+pub(crate) const SHADOWTLS_PLUGIN: &str = "shadow-tls";
+
+pub(crate) fn is_shadowtls_dns_name(name: &str) -> bool {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    !name.is_empty()
+        && name.len() <= 253
+        && name
+            .rsplit('.')
+            .next()
+            .is_some_and(|label| label.bytes().any(|byte| !byte.is_ascii_digit()))
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
 fn default_true() -> bool {
     true
 }
@@ -530,6 +552,17 @@ impl OutboundNode {
             | OutboundSettings::WireGuard { .. }
             | OutboundSettings::Tailscale { .. } => EngineTier::RustNative,
             OutboundSettings::Shadowsocks { plugin: None, .. } => EngineTier::RustNative,
+            OutboundSettings::ShadowTls { version: 3, .. } if !self.udp => EngineTier::RustNative,
+            OutboundSettings::Shadowsocks {
+                plugin: Some(plugin),
+                plugin_opts,
+                ..
+            } if plugin == SHADOWTLS_PLUGIN
+                && !self.udp
+                && plugin_opts.get("version").map(String::as_str) == Some("3") =>
+            {
+                EngineTier::RustNative
+            }
             OutboundSettings::Vless { transport, .. }
             | OutboundSettings::Vmess { transport, .. } => match transport {
                 TransportOpts::Xhttp { .. } => EngineTier::BridgeProvider,

@@ -75,10 +75,11 @@ pub(crate) struct Shadowsocks2022Upstream {
     config: Arc<ServerConfig>,
     context: SharedContext,
     udp_enabled: bool,
+    shadowtls: Option<crate::shadowtls::ShadowTls>,
 }
 
 impl Shadowsocks2022Upstream {
-    pub(crate) fn from_node(node: &OutboundNode) -> Result<Self, ConfigError> {
+    pub(crate) fn from_node(node: &OutboundNode, roots: &rustls::RootCertStore) -> Result<Self, ConfigError> {
         let prefix = format!("proxies[{}]", node.name);
         let err = |field, reason| ConfigError::new(format!("{prefix}.{field}"), reason);
         let OutboundSettings::Shadowsocks {
@@ -90,10 +91,11 @@ impl Shadowsocks2022Upstream {
         else {
             return Err(err("type", "expected Shadowsocks outbound settings"));
         };
-        if plugin.is_some() || !plugin_opts.is_empty() || node.tls.is_some() {
+        let shadowtls = crate::shadowtls::ShadowTls::from_plugin(node, roots)?;
+        if node.tls.is_some() || (shadowtls.is_none() && (plugin.is_some() || !plugin_opts.is_empty())) {
             return Err(err(
                 "transport",
-                "Shadowsocks 2022 plugins and TLS are unsupported",
+                "Shadowsocks 2022 supports only the native ShadowTLS v3 plugin",
             ));
         }
         let method = cipher_kind(cipher)
@@ -131,6 +133,7 @@ impl Shadowsocks2022Upstream {
             config: Arc::new(config),
             context: Arc::new(context),
             udp_enabled: node.udp,
+            shadowtls,
         })
     }
 
@@ -149,6 +152,10 @@ impl Shadowsocks2022Upstream {
     ) -> Result<BoxStream, DialFailure> {
         let target = target_address(target)?;
         let method = self.config.method();
+        let transport = match &self.shadowtls {
+            Some(shadowtls) => shadowtls.wrap(transport).await?,
+            None => transport,
+        };
         let transport = FirstHeader {
             inner: transport,
             bytes: [0; MAX_RESPONSE_HEADER],

@@ -736,6 +736,7 @@ impl ProxyRuntime {
                     | RouteAction::Hysteria2(_) => {
                         unreachable!()
                     }
+                    RouteAction::Socks4(u) => u.connect_over_stream(transport, target).await,
                     RouteAction::Socks5(u) => u.connect_over_stream(transport, target).await,
                     RouteAction::Http(u) => u.connect_over_stream(transport, target).await,
                     RouteAction::Trojan(u) => u.connect_over_stream(transport, target).await,
@@ -1351,7 +1352,7 @@ impl ProxyRuntime {
                         }
                     }
                 }
-                RouteAction::Http(_) | RouteAction::Vless(_) => {
+                RouteAction::Http(_) | RouteAction::Vless(_) | RouteAction::Socks4(_) => {
                     last_failure = Reply::CommandNotSupported;
                 }
             }

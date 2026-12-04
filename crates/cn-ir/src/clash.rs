@@ -196,6 +196,9 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
             username: f.optional("username")?,
             password: f.optional("password")?,
         },
+        "socks4a" => OutboundSettings::Socks4a {
+            username: f.optional("username")?,
+        },
         "ss" => OutboundSettings::Shadowsocks {
             cipher: f.text("cipher")?,
             password: f.text("password")?,

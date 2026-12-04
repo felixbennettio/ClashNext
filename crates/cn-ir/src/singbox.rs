@@ -439,7 +439,7 @@ fn parse_singbox_node(
     let tfo = f.optional::<bool>("tcp_fast_open")?.unwrap_or(false);
     let mptcp = f.optional::<bool>("tcp_multi_path")?.unwrap_or(false);
     let net_mode = f.optional::<String>("network")?;
-    let udp = match net_mode.as_deref() {
+    let mut udp = match net_mode.as_deref() {
         Some("udp") if kind == "hysteria2" => {
             return Err(import_err(
                 format!("{}.network", f.path),
@@ -465,9 +465,9 @@ fn parse_singbox_node(
         }
         "socks" => {
             let version = match f.optional::<String>("version")?.as_deref() {
-                None | Some("5") => 5,
-                Some("4") => 4,
-                Some("4a") => 4,
+                None | Some("5") => "5",
+                Some("4") => "4",
+                Some("4a") => "4a",
                 Some(_) => {
                     return Err(import_err(
                         format!("{}.version", f.path),
@@ -477,19 +477,23 @@ fn parse_singbox_node(
             };
             let username = f.optional::<String>("username")?;
             let password = f.optional::<String>("password")?;
-            let tls = if version == 5 {
-                parse_singbox_tls(f, false)?
+            if version == "5" {
+                (
+                    OutboundSettings::Socks { version: 5, username, password },
+                    parse_singbox_tls(f, false)?,
+                )
             } else {
-                None
-            };
-            (
-                OutboundSettings::Socks {
-                    version,
-                    username,
-                    password,
-                },
-                tls,
-            )
+                if password.is_some() || (net_mode.is_some() && udp) {
+                    return Err(import_err(&f.path, "SOCKS4 and SOCKS4a accept a user ID over TCP"));
+                }
+                udp = false;
+                let settings = if version == "4a" {
+                    OutboundSettings::Socks4a { username }
+                } else {
+                    OutboundSettings::Socks { version: 4, username, password: None }
+                };
+                (settings, None)
+            }
         }
         "shadowsocks" => {
             let cipher = f.text("method")?;
@@ -883,6 +887,13 @@ fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, Expor
             }
             ("socks", *version == 5)
         }
+        OutboundSettings::Socks4a { username } => {
+            m.insert("version".into(), Value::String("4a".into()));
+            if let Some(username) = username {
+                m.insert("username".into(), Value::String(username.clone()));
+            }
+            ("socks", false)
+        }
         OutboundSettings::Shadowsocks {
             cipher,
             password,
@@ -1268,6 +1279,20 @@ fn export_singbox_rule(rule: &RuleSpec, index: usize) -> Result<Value, ExportErr
 mod tests {
     use super::*;
     use crate::{clash::import_clash_yaml, export::export_clash_yaml};
+
+    #[test]
+    fn socks4a_round_trip_keeps_remote_dns_and_tcp_only() {
+        let json = r#"{"outbounds":[{"type":"socks","tag":"edge","server":"127.0.0.1","server_port":1080,"version":"4a","username":"alice"}]}"#;
+        let profile = import_singbox_json(json).unwrap();
+        let first = profile.find_node("edge").unwrap();
+        assert_eq!(first.kind(), crate::model::ProtocolKind::Socks4a);
+        assert!(!first.udp);
+        let clash = export_clash_yaml(&profile).unwrap();
+        let from_clash = import_clash_yaml(&clash).unwrap();
+        assert_eq!(from_clash.find_node("edge"), Some(first));
+        let back = import_singbox_json(&export_singbox_json(&from_clash).unwrap()).unwrap();
+        assert_eq!(back.find_node("edge"), Some(first));
+    }
 
     #[test]
     fn hysteria2_preserves_salamander_tls_bandwidth_and_tcp_only_mode() {

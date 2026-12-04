@@ -259,6 +259,13 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
             }
             *version == 5
         }
+        OutboundSettings::Socks4a { username } => {
+            put(&mut m, "type", "socks4a");
+            if let Some(username) = username {
+                put(&mut m, "username", username.clone());
+            }
+            false
+        }
         OutboundSettings::Shadowsocks {
             cipher,
             password,

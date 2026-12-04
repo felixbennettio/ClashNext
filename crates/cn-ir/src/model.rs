@@ -204,6 +204,10 @@ pub enum OutboundSettings {
         #[serde(default)]
         password: Option<String>,
     },
+    Socks4a {
+        #[serde(default)]
+        username: Option<String>,
+    },
     Shadowsocks {
         cipher: String,
         password: String,
@@ -477,6 +481,7 @@ impl OutboundNode {
             OutboundSettings::Reject { drop_silently: true } => ProtocolKind::RejectDrop,
             OutboundSettings::Http { .. } => ProtocolKind::Http,
             OutboundSettings::Socks { version: 4, .. } => ProtocolKind::Socks4,
+            OutboundSettings::Socks4a { .. } => ProtocolKind::Socks4a,
             OutboundSettings::Socks { .. } => ProtocolKind::Socks5,
             OutboundSettings::Shadowsocks { .. } => ProtocolKind::Shadowsocks,
             OutboundSettings::ShadowsocksR { .. } => ProtocolKind::ShadowsocksR,
@@ -506,6 +511,7 @@ impl OutboundNode {
             | OutboundSettings::Reject { .. }
             | OutboundSettings::Http { .. }
             | OutboundSettings::Socks { .. }
+            | OutboundSettings::Socks4a { .. }
             | OutboundSettings::Trojan { .. }
             | OutboundSettings::Hysteria2 { .. }
             | OutboundSettings::Tuic { version: 5, .. }

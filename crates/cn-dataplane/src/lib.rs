@@ -20,6 +20,7 @@ pub mod prober;
 pub mod protocols;
 pub mod runtime;
 pub mod sniff;
+mod socks4;
 pub mod telemetry;
 pub mod tun;
 mod tun_udp;

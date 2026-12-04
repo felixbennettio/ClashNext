@@ -87,6 +87,16 @@ async fn tcp_start(stream: &mut TlsStream<TcpStream>, id: u32) {
     reply(stream, 7, id, &[]).await;
 }
 
+async fn check_payload(stream: &mut TlsStream<TcpStream>, id: u32, expected: &[u8]) {
+    let mut received = Vec::new();
+    while received.len() < expected.len() {
+        let (command, stream_id, chunk) = read_frame(stream).await;
+        assert_eq!((command, stream_id), (2, id));
+        received.extend_from_slice(&chunk);
+    }
+    assert_eq!(received, expected);
+}
+
 #[tokio::test]
 async fn reuses_tls_session_and_applies_padding_updates_to_new_connections() {
     timeout(Duration::from_secs(15), async {
@@ -112,9 +122,16 @@ async fn reuses_tls_session_and_applies_padding_updates_to_new_connections() {
                     tcp_start(&mut peer, id).await;
                 }
                 reply(&mut peer, 8, 17, &[]).await;
-                let mut received = vec![read_frame(&mut peer).await, read_frame(&mut peer).await];
-                received.sort_by_key(|frame| frame.0);
-                assert_eq!(received, vec![(2, id, b"ping".to_vec()), (9, 17, vec![])]);
+                let mut payload = Vec::new();
+                let mut heartbeat = false;
+                while payload.len() < 4 || !heartbeat {
+                    match read_frame(&mut peer).await {
+                        (9, 17, bytes) if !heartbeat && bytes.is_empty() => heartbeat = true,
+                        (2, stream, bytes) if stream == id => payload.extend_from_slice(&bytes),
+                        _ => panic!("unexpected AnyTLS reply"),
+                    }
+                }
+                assert_eq!(payload, b"ping");
                 reply(&mut peer, 2, id, b"pong").await;
                 if id == 1 {
                     reply(&mut peer, 3, id, &[]).await;
@@ -228,7 +245,7 @@ async fn cli_proxy_forwards_anytls_tcp_and_uot() {
             check_settings(&mut stream, DEFAULT_PADDING.as_bytes()).await;
             reply(&mut stream, 10, 0, b"v=2").await;
             tcp_start(&mut stream, 1).await;
-            assert_eq!(read_frame(&mut stream).await, (2, 1, b"tcp ping".to_vec()));
+            check_payload(&mut stream, 1, b"tcp ping").await;
             reply(&mut stream, 2, 1, b"tcp pong").await;
             reply(&mut stream, 3, 1, &[]).await;
             assert_eq!(read_frame(&mut stream).await, (1, 2, vec![]));
@@ -241,10 +258,7 @@ async fn cli_proxy_forwards_anytls_tcp_and_uot() {
                 (2, 2, [&[1][..], TARGET_WIRE].concat())
             );
             reply(&mut stream, 7, 2, &[]).await;
-            assert_eq!(
-                read_frame(&mut stream).await,
-                (2, 2, b"\x00\x08udp ping".to_vec())
-            );
+            check_payload(&mut stream, 2, b"\x00\x08udp ping").await;
             reply(&mut stream, 2, 2, b"\x00").await;
             reply(&mut stream, 2, 2, b"\x08udp ").await;
             reply(&mut stream, 2, 2, b"pong").await;

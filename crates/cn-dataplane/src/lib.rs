@@ -35,6 +35,7 @@ pub mod udp;
 mod vmess;
 mod wg_outbound;
 pub mod ws;
+mod xhttp;
 use cn_rules::RuleTable;
 use outbound::OutboundTable;
 use protocols::{BoxStream, PrefixedStream};

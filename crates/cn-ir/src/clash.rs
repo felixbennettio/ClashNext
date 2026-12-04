@@ -80,6 +80,14 @@ struct H2 {
     path: Option<String>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Xhttp {
+    path: Option<String>,
+    host: Option<String>,
+    mode: Option<String>,
+}
+
 fn transport(f: &mut Fields) -> Result<TransportOpts> {
     match f.optional::<String>("network")?.as_deref().unwrap_or("tcp") {
         "tcp" => Ok(TransportOpts::Tcp),
@@ -89,6 +97,27 @@ fn transport(f: &mut Fields) -> Result<TransportOpts> {
                 path: ws.path.unwrap_or_else(|| "/".into()),
                 headers: ws.headers,
                 max_early_data: ws.max_early_data,
+            })
+        }
+        "xhttp" => {
+            let xhttp: Xhttp = f.optional("xhttp-opts")?.unwrap_or_default();
+            let mode = xhttp
+                .mode
+                .filter(|mode| !mode.is_empty())
+                .unwrap_or_else(|| "auto".into());
+            if !matches!(
+                mode.as_str(),
+                "auto" | "stream-one" | "stream-up" | "packet-up"
+            ) {
+                return Err(error(
+                    format!("{}.xhttp-opts.mode", f.path),
+                    "unsupported XHTTP mode",
+                ));
+            }
+            Ok(TransportOpts::Xhttp {
+                path: xhttp.path.unwrap_or_else(|| "/".into()),
+                host: xhttp.host,
+                mode,
             })
         }
         "h2" => {
@@ -287,12 +316,24 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
             obfs: f.text("obfs")?,
             obfs_param: f.optional("obfs-param")?.unwrap_or_default(),
         },
-        "vmess" => OutboundSettings::Vmess {
-            uuid: f.text("uuid")?,
-            alter_id: f.optional("alterId")?.unwrap_or(0),
-            cipher: f.optional("cipher")?.unwrap_or_else(|| "auto".into()),
-            transport: transport(&mut f)?,
-        },
+        "vmess" => {
+            let uuid = f.text("uuid")?;
+            let alter_id = f.optional("alterId")?.unwrap_or(0);
+            let cipher = f.optional("cipher")?.unwrap_or_else(|| "auto".into());
+            let transport = transport(&mut f)?;
+            if matches!(transport, TransportOpts::Xhttp { .. }) {
+                return Err(error(
+                    format!("{}.network", f.path),
+                    "Mihomo VMess does not support network xhttp",
+                ));
+            }
+            OutboundSettings::Vmess {
+                uuid,
+                alter_id,
+                cipher,
+                transport,
+            }
+        }
         "vless" => OutboundSettings::Vless {
             uuid: f.text("uuid")?,
             flow: f.optional("flow")?,
@@ -313,10 +354,13 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
         "trojan" => {
             let password = f.text("password")?;
             let transport = transport(&mut f)?;
-            if matches!(transport, TransportOpts::H2 { .. }) {
+            if matches!(
+                transport,
+                TransportOpts::H2 { .. } | TransportOpts::Xhttp { .. }
+            ) {
                 return Err(error(
                     format!("{}.network", f.path),
-                    "Mihomo Trojan does not support network h2",
+                    "Mihomo Trojan does not support network h2 or xhttp",
                 ));
             }
             OutboundSettings::Trojan {

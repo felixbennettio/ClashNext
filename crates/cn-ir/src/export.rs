@@ -472,6 +472,12 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
             cipher,
             transport,
         } => {
+            if matches!(transport, TransportOpts::Xhttp { .. }) {
+                return Err(ExportError::new(
+                    format!("{prefix}.network"),
+                    "Mihomo VMess does not support network xhttp",
+                ));
+            }
             put(&mut m, "type", "vmess");
             put(&mut m, "uuid", uuid.clone());
             put(&mut m, "alterId", u64::from(*alter_id));
@@ -496,10 +502,13 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
             password,
             transport,
         } => {
-            if matches!(transport, TransportOpts::H2 { .. }) {
+            if matches!(
+                transport,
+                TransportOpts::H2 { .. } | TransportOpts::Xhttp { .. }
+            ) {
                 return Err(ExportError::new(
                     format!("{prefix}.network"),
-                    "Mihomo Trojan does not support network h2",
+                    "Mihomo Trojan does not support network h2 or xhttp",
                 ));
             }
             put(&mut m, "type", "trojan");
@@ -782,6 +791,17 @@ fn export_clash_transport(
                 Value::Sequence(hosts.iter().cloned().map(Value::String).collect()),
             );
             m.insert(key("h2-opts"), Value::Mapping(h2));
+            Ok(())
+        }
+        TransportOpts::Xhttp { path, host, mode } => {
+            put(m, "network", "xhttp");
+            let mut xhttp = Mapping::new();
+            if let Some(host) = host {
+                put(&mut xhttp, "host", host.clone());
+            }
+            put(&mut xhttp, "path", path.clone());
+            put(&mut xhttp, "mode", mode.clone());
+            m.insert(key("xhttp-opts"), Value::Mapping(xhttp));
             Ok(())
         }
         TransportOpts::Grpc { service_name } => {

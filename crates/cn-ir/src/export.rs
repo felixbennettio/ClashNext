@@ -220,7 +220,10 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
     let mut m = Mapping::new();
     put(&mut m, "name", node.name.clone());
 
-    let mandatory_tls = matches!(node.settings, OutboundSettings::Trojan { .. });
+    let mandatory_tls = matches!(
+        node.settings,
+        OutboundSettings::Trojan { .. } | OutboundSettings::Hysteria2 { .. }
+    );
     let supports_tls = match &node.settings {
         OutboundSettings::Http { username, password } => {
             put(&mut m, "type", "http");
@@ -331,6 +334,37 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
             put(&mut m, "type", "trojan");
             put(&mut m, "password", password.clone());
             export_clash_transport(&mut m, transport, &prefix)?;
+            true
+        }
+        OutboundSettings::Hysteria2 {
+            password,
+            obfs_salamander,
+            up_mbps,
+            down_mbps,
+            port_hopping,
+            hop_interval_secs,
+        } => {
+            put(&mut m, "type", "hysteria2");
+            put(&mut m, "password", password.clone());
+            if let Some(obfs_password) = obfs_salamander {
+                put(&mut m, "obfs", "salamander");
+                put(&mut m, "obfs-password", obfs_password.clone());
+            }
+            if let Some(up) = up_mbps {
+                put(&mut m, "up", u64::from(*up));
+            }
+            if let Some(down) = down_mbps {
+                put(&mut m, "down", u64::from(*down));
+            }
+            if let Some(ports) = port_hopping {
+                put(&mut m, "ports", ports.clone());
+            }
+            if *hop_interval_secs != super::model::default_hop_interval() {
+                put(&mut m, "hop-interval", u64::from(*hop_interval_secs));
+            }
+            if !node.udp {
+                put(&mut m, "udp", false);
+            }
             true
         }
         OutboundSettings::WireGuard {

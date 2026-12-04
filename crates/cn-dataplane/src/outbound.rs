@@ -2,12 +2,14 @@
 //! `dialer-proxy` chain validation and native outbound dispatch.
 
 use crate::{
+    hysteria2::Hysteria2Upstream,
     protocols::{
         bind_udp_matching, encode_socks5_target, parse_node_endpoint, udp_reply_payload_offset,
         BoxStream, HttpConnectUpstream, ShadowsocksUpstream, TrojanUpstream, UpstreamEndpoint,
         VlessUpstream, UDP_BUFFER_LEN,
     },
     telemetry::{FailureKind, Telemetry},
+    vmess::VmessUpstream,
     wg_outbound::WireGuardOutbound,
     Reply,
 };
@@ -482,6 +484,8 @@ pub(crate) enum RouteAction {
     Trojan(TrojanUpstream),
     Shadowsocks(ShadowsocksUpstream),
     Vless(VlessUpstream),
+    Vmess(VmessUpstream),
+    Hysteria2(Hysteria2Upstream),
     WireGuard(WireGuardOutbound, Option<Arc<OutboundNode>>),
 }
 
@@ -494,6 +498,8 @@ impl RouteAction {
             Self::Trojan(u) => Some(u.upstream_endpoint()),
             Self::Shadowsocks(u) => Some(u.upstream_endpoint()),
             Self::Vless(u) => Some(u.upstream_endpoint()),
+            Self::Vmess(u) => Some(u.upstream_endpoint()),
+            Self::Hysteria2(u) => Some(u.upstream_endpoint()),
             Self::WireGuard(u, _) => Some(u.upstream_endpoint()),
         }
     }
@@ -509,6 +515,8 @@ impl RouteAction {
             Self::Socks5(u) => u.supports_udp(),
             Self::Shadowsocks(u) => u.supports_udp(),
             Self::Trojan(u) => u.supports_udp(),
+            Self::Vmess(u) => u.supports_udp(),
+            Self::Hysteria2(u) => u.udp_enabled(),
             Self::WireGuard(u, _) => u.udp_enabled(),
             Self::Http(_) | Self::Vless(_) => false,
         }
@@ -536,7 +544,15 @@ impl fmt::Debug for RouteAction {
                 .field(u.upstream_endpoint())
                 .finish(),
             Self::Vless(u) => f.debug_tuple("Vless").field(u.upstream_endpoint()).finish(),
-            Self::WireGuard(u, _) => f.debug_tuple("WireGuard").field(u.upstream_endpoint()).finish(),
+            Self::Vmess(u) => f.debug_tuple("Vmess").field(u.upstream_endpoint()).finish(),
+            Self::Hysteria2(u) => f
+                .debug_tuple("Hysteria2")
+                .field(u.upstream_endpoint())
+                .finish(),
+            Self::WireGuard(u, _) => f
+                .debug_tuple("WireGuard")
+                .field(u.upstream_endpoint())
+                .finish(),
         }
     }
 }
@@ -1025,6 +1041,8 @@ impl OutboundTable {
                 RouteAction::Trojan(_) => "Trojan",
                 RouteAction::Shadowsocks(_) => "Shadowsocks",
                 RouteAction::Vless(_) => "Vless",
+                RouteAction::Vmess(_) => "Vmess",
+                RouteAction::Hysteria2(_) => "Hysteria2",
                 RouteAction::WireGuard(..) => "WireGuard",
             };
             let udp = action.supports_udp();
@@ -1445,9 +1463,9 @@ fn compile_node(node: &OutboundNode, roots: &RootCertStore) -> Result<RouteActio
         }
         OutboundSettings::Reject { .. } => Ok(RouteAction::Reject),
         OutboundSettings::Socks { .. } => Ok(RouteAction::Socks5(Socks5Upstream::from_node(node)?)),
-        OutboundSettings::Http { .. } => {
-            Ok(RouteAction::Http(HttpConnectUpstream::from_node(node, roots)?))
-        }
+        OutboundSettings::Http { .. } => Ok(RouteAction::Http(HttpConnectUpstream::from_node(
+            node, roots,
+        )?)),
         OutboundSettings::Trojan { .. } => {
             Ok(RouteAction::Trojan(TrojanUpstream::from_node(node, roots)?))
         }
@@ -1457,6 +1475,12 @@ fn compile_node(node: &OutboundNode, roots: &RootCertStore) -> Result<RouteActio
         OutboundSettings::Vless { .. } => {
             Ok(RouteAction::Vless(VlessUpstream::from_node(node, roots)?))
         }
+        OutboundSettings::Vmess { .. } => {
+            Ok(RouteAction::Vmess(VmessUpstream::from_node(node, roots)?))
+        }
+        OutboundSettings::Hysteria2 { .. } => Ok(RouteAction::Hysteria2(
+            Hysteria2Upstream::from_node(node, roots)?,
+        )),
         OutboundSettings::WireGuard { .. } => {
             let upstream = WireGuardOutbound::from_node(node)?;
             let config = upstream

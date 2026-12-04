@@ -161,6 +161,28 @@ fn amnezia_wg(f: &mut Fields) -> Result<Option<AmneziaWgOpts>> {
     Ok(Some(opts))
 }
 
+fn hysteria2_bandwidth(f: &mut Fields, key: &str) -> Result<Option<u32>> {
+    let Some(value) = f.optional::<Value>(key)? else {
+        return Ok(None);
+    };
+    let bandwidth = match value {
+        Value::Number(value) => value.as_u64().and_then(|value| u32::try_from(value).ok()),
+        Value::String(value) => {
+            let mut parts = value.split_ascii_whitespace();
+            let rate = parts.next().and_then(|rate| rate.parse().ok());
+            match (parts.next(), parts.next()) {
+                (None, None) => rate,
+                (Some(unit), None) if unit.eq_ignore_ascii_case("mbps") => rate,
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    bandwidth
+        .map(Some)
+        .ok_or_else(|| error(format!("{}.{key}", f.path), "expected a bandwidth in Mbps"))
+}
+
 fn node(mut f: Fields) -> Result<OutboundNode> {
     let name = f.text("name")?;
     let kind = f.text("type")?;
@@ -215,6 +237,30 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
             password: f.text("password")?,
             transport: transport(&mut f)?,
         },
+        "hysteria2" => {
+            let obfs = f.optional::<String>("obfs")?;
+            let obfs_password = f.optional::<String>("obfs-password")?;
+            let obfs_salamander = match (obfs.as_deref(), obfs_password) {
+                (None, None) => None,
+                (Some("salamander"), Some(password)) if !password.is_empty() => Some(password),
+                _ => {
+                    return Err(error(
+                        format!("{}.obfs", f.path),
+                        "expected Salamander with a nonempty obfs-password",
+                    ))
+                }
+            };
+            OutboundSettings::Hysteria2 {
+                password: f.text("password")?,
+                obfs_salamander,
+                up_mbps: hysteria2_bandwidth(&mut f, "up")?,
+                down_mbps: hysteria2_bandwidth(&mut f, "down")?,
+                port_hopping: f.optional("ports")?,
+                hop_interval_secs: f
+                    .optional("hop-interval")?
+                    .unwrap_or_else(super::model::default_hop_interval),
+            }
+        }
         _ => {
             return Err(error(
                 format!("{}.type", f.path),
@@ -223,7 +269,8 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
         }
     };
     let tls = match kind.as_str() {
-        "trojan" | "http" | "socks5" | "vmess" | "vless" => tls(&mut f, kind == "trojan")?,
+        "trojan" | "hysteria2" => tls(&mut f, true)?,
+        "http" | "socks5" | "vmess" | "vless" => tls(&mut f, false)?,
         _ => None,
     };
     let port = f.required("port")?;
@@ -236,7 +283,7 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
         tls,
         port,
         server: f.text("server")?,
-        udp: f.optional("udp")?.unwrap_or(false),
+        udp: f.optional("udp")?.unwrap_or(kind == "hysteria2"),
         tfo: f.optional("tfo")?.unwrap_or(false),
         mptcp: f.optional("mptcp")?.unwrap_or(false),
         dialer_proxy: f.optional("dialer-proxy")?,

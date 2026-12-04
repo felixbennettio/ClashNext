@@ -274,8 +274,9 @@ fn parse_singbox_group(
         "urltest" => {
             let test_url = f.optional("url")?.unwrap_or_else(default_probe_url);
             let interval_secs = match f.optional::<String>("interval")? {
-                Some(raw) => parse_duration_secs(&raw)
-                    .ok_or_else(|| import_err(format!("{}.interval", f.path), "invalid duration"))?,
+                Some(raw) => parse_duration_secs(&raw).ok_or_else(|| {
+                    import_err(format!("{}.interval", f.path), "invalid duration")
+                })?,
                 None => default_probe_interval(),
             };
             let tolerance_ms = f.optional("tolerance")?.unwrap_or_else(default_tolerance);
@@ -439,6 +440,12 @@ fn parse_singbox_node(
     let mptcp = f.optional::<bool>("tcp_multi_path")?.unwrap_or(false);
     let net_mode = f.optional::<String>("network")?;
     let udp = match net_mode.as_deref() {
+        Some("udp") if kind == "hysteria2" => {
+            return Err(import_err(
+                format!("{}.network", f.path),
+                "UDP-only Hysteria2 nodes are unsupported",
+            ))
+        }
         None | Some("tcp_and_udp") | Some("udp") => true,
         Some("tcp") => false,
         Some(_) => {
@@ -521,6 +528,46 @@ fn parse_singbox_node(
                     alter_id,
                     cipher,
                     transport,
+                },
+                tls,
+            )
+        }
+        "hysteria2" => {
+            let password = f.text("password")?;
+            let tls = parse_singbox_tls(f, true)?;
+            let obfs_salamander = if let Some(map) = f.optional::<Map<String, Value>>("obfs")? {
+                let mut obfs = JsonFields {
+                    path: format!("{}.obfs", f.path),
+                    map,
+                };
+                if obfs.text("type")? != "salamander" {
+                    return Err(import_err(&obfs.path, "unsupported Hysteria2 obfuscation"));
+                }
+                let password = obfs.text("password")?;
+                obfs.finish()?;
+                Some(password)
+            } else {
+                None
+            };
+            let hop_interval_secs = match f.optional::<String>("hop_interval")? {
+                Some(raw) => parse_duration_secs(&raw)
+                    .filter(|&secs| secs != 0)
+                    .ok_or_else(|| {
+                        import_err(format!("{}.hop_interval", f.path), "invalid hop interval")
+                    })?,
+                None => super::model::default_hop_interval(),
+            };
+            let port_hopping = f
+                .optional::<Vec<String>>("server_ports")?
+                .map(|ports| ports.join(",").replace(':', "-"));
+            (
+                OutboundSettings::Hysteria2 {
+                    password,
+                    obfs_salamander,
+                    up_mbps: f.optional("up_mbps")?,
+                    down_mbps: f.optional("down_mbps")?,
+                    port_hopping,
+                    hop_interval_secs,
                 },
                 tls,
             )
@@ -797,7 +844,10 @@ fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, Expor
         _ => {}
     }
 
-    let mandatory_tls = matches!(node.settings, OutboundSettings::Trojan { .. });
+    let mandatory_tls = matches!(
+        node.settings,
+        OutboundSettings::Trojan { .. } | OutboundSettings::Hysteria2 { .. }
+    );
     let mut m = Map::new();
     let (kind, tls_allowed) = match &node.settings {
         OutboundSettings::Http { username, password } => {
@@ -877,6 +927,42 @@ fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, Expor
                 m.insert("transport".into(), tr);
             }
             ("vmess", true)
+        }
+        OutboundSettings::Hysteria2 {
+            password,
+            obfs_salamander,
+            up_mbps,
+            down_mbps,
+            port_hopping,
+            hop_interval_secs,
+        } => {
+            m.insert("password".into(), Value::String(password.clone()));
+            if let Some(obfs_password) = obfs_salamander {
+                m.insert(
+                    "obfs".into(),
+                    json!({"type": "salamander", "password": obfs_password}),
+                );
+            }
+            if let Some(up) = up_mbps {
+                m.insert("up_mbps".into(), Value::from(*up));
+            }
+            if let Some(down) = down_mbps {
+                m.insert("down_mbps".into(), Value::from(*down));
+            }
+            if let Some(ports) = port_hopping {
+                let ports: Vec<_> = ports
+                    .split(',')
+                    .map(|range| range.trim().replace('-', ":"))
+                    .collect();
+                m.insert("server_ports".into(), json!(ports));
+            }
+            if *hop_interval_secs != super::model::default_hop_interval() {
+                m.insert(
+                    "hop_interval".into(),
+                    Value::String(format!("{hop_interval_secs}s")),
+                );
+            }
+            ("hysteria2", true)
         }
         OutboundSettings::Vless {
             uuid,
@@ -1182,6 +1268,52 @@ fn export_singbox_rule(rule: &RuleSpec, index: usize) -> Result<Value, ExportErr
 mod tests {
     use super::*;
     use crate::{clash::import_clash_yaml, export::export_clash_yaml};
+
+    #[test]
+    fn hysteria2_preserves_salamander_tls_bandwidth_and_tcp_only_mode() {
+        let yaml = r#"
+proxies:
+  - name: hy
+    type: hysteria2
+    server: 198.51.100.10
+    port: 443
+    password: credential
+    sni: hy.example
+    alpn: [h3]
+    obfs: salamander
+    obfs-password: obfs-credential
+    up: '50 Mbps'
+    down: 100
+    ports: '20000-20100,443'
+    hop-interval: 20
+    udp: false
+rules:
+  - MATCH,hy
+"#;
+        let profile = import_clash_yaml(yaml).unwrap();
+        let first = profile.find_node("hy").unwrap();
+        assert!(!first.udp);
+        assert!(first.tls.as_ref().unwrap().enabled);
+        let json = export_singbox_json(&profile).unwrap();
+        let data: Value = serde_json::from_str(&json).unwrap();
+        let node = data["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["tag"] == "hy")
+            .unwrap();
+        assert_eq!(node["server_ports"], json!(["20000:20100", "443"]));
+        assert_eq!(node["obfs"]["type"], "salamander");
+        let from_json = import_singbox_json(&json).unwrap();
+        assert_eq!(from_json.find_node("hy"), Some(first));
+        let back = import_clash_yaml(&export_clash_yaml(&from_json).unwrap()).unwrap();
+        assert_eq!(back.find_node("hy"), Some(first));
+
+        let invalid = yaml.replace("obfs: salamander", "obfs: unexpected-credential");
+        let err = import_clash_yaml(&invalid).unwrap_err().to_string();
+        assert!(err.contains("obfs"));
+        assert!(!err.contains("credential"));
+    }
 
     #[test]
     fn round_trips_clash_to_singbox_to_clash_preserving_nodes_groups_and_rules() {

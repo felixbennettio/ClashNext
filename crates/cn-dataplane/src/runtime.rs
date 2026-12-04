@@ -1,6 +1,7 @@
 //! Atomic policy hot-reload (`ArcSwap`), DNS/Fake-IP integration, and stateful group/telemetry coordinator.
 
 use crate::{
+    hysteria2::Hysteria2Udp,
     map_connect_error,
     outbound::{
         hash_target_addr, ConfigError, DialFailure, OutboundTable, RouteAction, SelectionError,
@@ -15,6 +16,7 @@ use crate::{
         ConnectionSnapshot, FailureKind, NodeLease, SessionGuard, Telemetry, TelemetrySnapshot,
         TrafficWindowSnapshot,
     },
+    vmess::VmessUdp,
     wg_outbound::{OuterSocket, WireGuardUdp},
     Host, Reply, Request,
 };
@@ -74,7 +76,29 @@ pub(crate) enum UdpFlowTransport {
         port: u16,
     },
     Trojan(TrojanUdpSession),
+    Proxy(ProxyUdpSession),
     WireGuard(WireGuardUdp),
+}
+
+pub(crate) enum ProxyUdpSession {
+    Vmess(VmessUdp),
+    Hysteria2(Hysteria2Udp),
+}
+
+impl ProxyUdpSession {
+    pub(crate) async fn send(&self, payload: &[u8]) -> Result<(), DialFailure> {
+        match self {
+            Self::Vmess(session) => session.send(payload).await,
+            Self::Hysteria2(session) => session.send(payload).await,
+        }
+    }
+
+    pub(crate) async fn recv(&self) -> Result<Vec<u8>, DialFailure> {
+        match self {
+            Self::Vmess(session) => session.recv().await,
+            Self::Hysteria2(session) => session.recv().await,
+        }
+    }
 }
 
 enum WireGuardOuterTransport {
@@ -698,11 +722,18 @@ impl ProxyRuntime {
                     let stream = upstream.connect_tcp(remote, outer).await?;
                     return Ok((stream, None, Vec::new()));
                 }
+                if let RouteAction::Hysteria2(upstream) = action {
+                    let stream = upstream.connect(&target).await?;
+                    return Ok((stream, None, Vec::new()));
+                }
                 let (transport, local_addr, leases) = self
                     .open_endpoint_transport(policy, endpoint, hop_num)
                     .await?;
                 let stream = match action {
-                    RouteAction::Direct | RouteAction::Reject | RouteAction::WireGuard(..) => {
+                    RouteAction::Direct
+                    | RouteAction::Reject
+                    | RouteAction::WireGuard(..)
+                    | RouteAction::Hysteria2(_) => {
                         unreachable!()
                     }
                     RouteAction::Socks5(u) => u.connect_over_stream(transport, target).await,
@@ -710,6 +741,7 @@ impl ProxyRuntime {
                     RouteAction::Trojan(u) => u.connect_over_stream(transport, target).await,
                     RouteAction::Shadowsocks(u) => u.connect_over_stream(transport, target).await,
                     RouteAction::Vless(u) => u.connect_over_stream(transport, target).await,
+                    RouteAction::Vmess(u) => u.connect_over_stream(transport, &target).await,
                 }?;
                 Ok::<_, DialFailure>((stream, local_addr, leases))
             }
@@ -910,6 +942,17 @@ impl ProxyRuntime {
                         .await?;
                     let session = upstream.open_udp_over_stream(stream, target).await?;
                     Ok((UdpFlowTransport::Trojan(session), leases))
+                }
+                RouteAction::Vmess(upstream) if upstream.supports_udp() => {
+                    let (stream, _, leases) = self
+                        .open_endpoint_transport(policy, upstream.upstream_endpoint(), hop_num)
+                        .await?;
+                    let session = upstream.open_udp_over_stream(stream, &target).await?;
+                    Ok((UdpFlowTransport::Proxy(ProxyUdpSession::Vmess(session)), leases))
+                }
+                RouteAction::Hysteria2(upstream) if upstream.udp_enabled() => {
+                    let session = upstream.open_udp(&target).await?;
+                    Ok((UdpFlowTransport::Proxy(ProxyUdpSession::Hysteria2(session)), Vec::new()))
                 }
                 RouteAction::WireGuard(upstream, _) if upstream.udp_enabled() => {
                     let remote = self.resolve_wireguard_target(target, destination).await?;
@@ -1270,20 +1313,26 @@ impl ProxyRuntime {
                         }
                     }
                 }
-                RouteAction::WireGuard(..) => {
+                RouteAction::WireGuard(..) | RouteAction::Vmess(_) | RouteAction::Hysteria2(_) => {
                     let started = Instant::now();
                     let exchange = async {
                         let (transport, _leases) = self
                             .open_udp_proxy_transport(&policy, action, target_addr, destination, 1)
                             .await?;
-                        let UdpFlowTransport::WireGuard(session) = transport else {
-                            unreachable!();
-                        };
-                        send_wireguard_datagram(&session, payload).await?;
-                        let mut buf = vec![0; 65_535];
-                        let n = session.recv(&mut buf).await.map_err(transport_io_failure)?;
-                        buf.truncate(n);
-                        Ok::<_, DialFailure>(buf)
+                        match transport {
+                            UdpFlowTransport::WireGuard(session) => {
+                                send_wireguard_datagram(&session, payload).await?;
+                                let mut buf = vec![0; 65_535];
+                                let n = session.recv(&mut buf).await.map_err(transport_io_failure)?;
+                                buf.truncate(n);
+                                Ok(buf)
+                            }
+                            UdpFlowTransport::Proxy(session) => {
+                                session.send(payload).await?;
+                                session.recv().await
+                            }
+                            _ => unreachable!(),
+                        }
                     };
                     match timeout(deadline, exchange).await {
                         Ok(Ok(reply_bytes)) => {
@@ -1479,7 +1528,7 @@ async fn pump_wireguard_outer(
             }
         }
         WireGuardOuterTransport::Proxy(
-            UdpFlowTransport::Direct(_) | UdpFlowTransport::Shadowsocks { .. },
+            UdpFlowTransport::Direct(_) | UdpFlowTransport::Shadowsocks { .. } | UdpFlowTransport::Proxy(_),
         ) => Err(DialFailure::protocol()),
     }
 }

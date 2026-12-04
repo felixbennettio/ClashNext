@@ -99,6 +99,13 @@ impl RealityTls {
     }
 
     pub(crate) async fn wrap_stream(&self, stream: BoxStream) -> Result<BoxStream, DialFailure> {
+        Ok(Box::new(self.connect_io(stream).await?))
+    }
+
+    pub(crate) async fn connect_io<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        &self,
+        stream: T,
+    ) -> Result<tokio_rustls_reality::client::TlsStream<T>, DialFailure> {
         let mut provider = rustls_shadowtls::crypto::ring::default_provider();
         provider.kx_groups = vec![&REALITY_X25519];
         let auth = Arc::new(Mutex::new(None));
@@ -134,7 +141,7 @@ impl RealityTls {
         .await
         .map_err(|_| DialFailure::general())?
         .map_err(|_| DialFailure::protocol())?;
-        Ok(Box::new(stream))
+        Ok(stream)
     }
 }
 

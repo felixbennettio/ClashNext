@@ -105,3 +105,60 @@ async fn cli_proxy_forwards_http2_vless_and_half_closes() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires the built cn binary (desktop CLI workflow)"]
+async fn cli_proxy_forwards_http2_trojan_tcp_and_udp() {
+    use sha2::{Digest, Sha224};
+
+    timeout(Duration::from_secs(20), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let chain = issue_localhost_chain(SERVER_NAME, [85; 32], [86; 32]);
+        let mut tls = chain.server_config().as_ref().clone();
+        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(tls));
+        let profile = serde_json::json!({
+            "outbounds": [{
+                "type": "trojan", "tag": "edge", "server": "127.0.0.1", "server_port": port,
+                "password": "h2-peer-password",
+                "tls": {"enabled": true, "server_name": SERVER_NAME},
+                "transport": {"type": "http", "host": [AUTHORITY], "path": PATH, "method": "PATCH"}
+            }],
+            "route": {"final": "edge"}
+        });
+        let proxy =
+            CliProxy::start_with_format(&profile.to_string(), "singbox", Some(&chain.ca_der)).await;
+        let peer = async {
+            for udp in [false, true] {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let tls = acceptor.accept(tcp).await.unwrap();
+                assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+                let mut stream = accept_raw_test_tunnel(tls, AUTHORITY, PATH, Method::PATCH).await;
+                let mut expected = hex::encode(Sha224::digest(b"h2-peer-password")).into_bytes();
+                expected.extend_from_slice(b"\r\n");
+                expected.push(if udp { 3 } else { 1 });
+                expected.extend_from_slice(b"\x03\x09echo.test\0\x35\r\n");
+                let response: &[u8] = if udp {
+                    expected.extend_from_slice(b"\x03\x09echo.test\0\x35\0\x08\r\nudp ping");
+                    b"\x03\x09echo.test\0\x35\0\x08\r\nudp pong"
+                } else {
+                    expected.extend_from_slice(b"tcp ping");
+                    b"tcp pong"
+                };
+                let mut received = vec![0; expected.len()];
+                stream.read_exact(&mut received).await.unwrap();
+                assert_eq!(received, expected);
+                stream.write_all(response).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        };
+        let client = async {
+            proxy.check_tcp("echo.test", 53).await;
+            proxy.check_udp("echo.test", 53).await;
+        };
+        tokio::join!(peer, client);
+    })
+    .await
+    .expect("Trojan over HTTP/2 CLI peer deadline");
+}

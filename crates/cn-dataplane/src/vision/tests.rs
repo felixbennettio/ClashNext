@@ -3,7 +3,7 @@ use crate::cli_test_support::CliProxy;
 use cn_dns::test_pki::issue_localhost_chain;
 use std::time::Duration;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
     time::timeout,
 };
@@ -209,19 +209,34 @@ fn recognizes_fragmented_server_hello_plus_application_record() {
 #[tokio::test]
 #[ignore = "run with CLASHNEXT_TEST_CN pointing to the built CLI"]
 async fn cli_proxy_forwards_vless_vision_xudp() {
-    timeout(Duration::from_secs(20), async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let chain = issue_localhost_chain(NAME, [108; 32], [109; 32]);
-        let yaml =
-            profile(listener.local_addr().unwrap().port()).replace("udp: false", "udp: true");
-        let cli = CliProxy::start(&yaml, Some(&chain.ca_der)).await;
-        let id = *uuid::Uuid::parse_str(ID).unwrap().as_bytes();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let chain = issue_localhost_chain(NAME, [108; 32], [109; 32]);
+    let yaml = profile(listener.local_addr().unwrap().port()).replace("udp: false", "udp: true");
+    let cli = CliProxy::start(&yaml, Some(&chain.ca_der)).await;
+    let transport = async {
+        let (socket, _) = listener.accept().await.unwrap();
+        TlsAcceptor::from(chain.server_config())
+            .accept(socket)
+            .await
+            .unwrap()
+    };
+    let id = *uuid::Uuid::parse_str(ID).unwrap().as_bytes();
+    cli_vision_xudp(&cli, &listener, id, transport).await;
+}
+
+pub(crate) async fn cli_vision_xudp<T: AsyncRead + AsyncWrite + Unpin>(
+    cli: &CliProxy,
+    listener: &TcpListener,
+    id: [u8; 16],
+    transport: impl std::future::Future<Output = tokio_rustls::server::TlsStream<T>>,
+) {
+    timeout(Duration::from_secs(12), async {
         let peer = async {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut tls = TlsAcceptor::from(chain.server_config())
-                .accept(socket)
-                .await
-                .unwrap();
+            let mut tls = transport.await;
+            assert_eq!(
+                tls.get_ref().1.protocol_version(),
+                Some(rustls::ProtocolVersion::TLSv1_3)
+            );
             let mut expected = vec![0];
             expected.extend_from_slice(&id);
             expected.extend_from_slice(b"\x12\x0a\x10xtls-rprx-vision\x03");

@@ -20,6 +20,7 @@ pub mod telemetry;
 pub mod tun;
 mod tun_udp;
 pub mod udp;
+mod wg_outbound;
 pub mod ws;
 use cn_rules::RuleTable;
 use outbound::OutboundTable;

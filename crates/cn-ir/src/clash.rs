@@ -134,6 +134,33 @@ fn tls(f: &mut Fields, mandatory: bool) -> Result<Option<TlsOpts>> {
     }))
 }
 
+// Mihomo's numeric AmneziaWG 1.5 subset. Require all fields and reject
+// newer header ranges and packet signatures the IR cannot represent.
+pub(crate) const AMNEZIA_WG_OPTION: &str = "amnezia-wg-option";
+
+fn amnezia_wg(f: &mut Fields) -> Result<Option<AmneziaWgOpts>> {
+    let Some(map) = f.optional::<Mapping>(AMNEZIA_WG_OPTION)? else {
+        return Ok(None);
+    };
+    let mut awg = Fields {
+        path: format!("{}.{AMNEZIA_WG_OPTION}", f.path),
+        map,
+    };
+    let opts = AmneziaWgOpts {
+        jc: awg.required("jc")?,
+        jmin: awg.required("jmin")?,
+        jmax: awg.required("jmax")?,
+        s1: awg.required("s1")?,
+        s2: awg.required("s2")?,
+        h1: awg.required("h1")?,
+        h2: awg.required("h2")?,
+        h3: awg.required("h3")?,
+        h4: awg.required("h4")?,
+    };
+    awg.finish()?;
+    Ok(Some(opts))
+}
+
 fn node(mut f: Fields) -> Result<OutboundNode> {
     let name = f.text("name")?;
     let kind = f.text("type")?;
@@ -182,7 +209,7 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
             mtu: f.optional("mtu")?.unwrap_or(1420),
             keepalive_secs: f.optional("persistent-keepalive")?.unwrap_or(0),
             reserved: f.optional("reserved")?,
-            amnezia: None,
+            amnezia: amnezia_wg(&mut f)?,
         },
         "trojan" => OutboundSettings::Trojan {
             password: f.text("password")?,

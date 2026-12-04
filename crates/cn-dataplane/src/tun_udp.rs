@@ -3,9 +3,10 @@
 use crate::{
     outbound::Socks5UdpSession,
     protocols::{BoxStream, TrojanUdpSession},
-    runtime::{udp_target, ProxyRuntime, UdpFlow, UdpFlowTransport},
+    runtime::{send_wireguard_datagram, udp_target, ProxyRuntime, UdpFlow, UdpFlowTransport},
     telemetry::FailureKind,
     tun::encode_udp_reply,
+    wg_outbound::WireGuardUdp,
     Host, Request,
 };
 use std::{
@@ -133,6 +134,12 @@ impl Flow<'_> {
                     result = self.read_trojan(&mut reader, &target_wire) => result,
                 }
             }
+            UdpFlowTransport::WireGuard(session) => {
+                tokio::select! {
+                    result = self.upload(input, first, UpstreamWriter::WireGuard(&session)) => result,
+                    result = self.read_wireguard(&session) => result,
+                }
+            }
             UdpFlowTransport::Shadowsocks {
                 upstream,
                 host,
@@ -213,10 +220,15 @@ impl Flow<'_> {
         let mut next = Some(first);
         while let Some(payload) = next.take() {
             if payload.len() <= limit {
-                timeout(OP_TIMEOUT, writer.send(&payload))
+                let sent = timeout(OP_TIMEOUT, writer.send(&payload))
                     .await
-                    .map_err(|_| FailureKind::TimedOut)??;
-                self.runtime.record_udp_flow_traffic(payload.len(), 0);
+                    .map_err(|_| FailureKind::TimedOut)?;
+                match sent {
+                    Ok(()) => self.runtime.record_udp_flow_traffic(payload.len(), 0),
+                    // The configured peer MTU can be smaller than the TUN MTU.
+                    Err(FailureKind::ProtocolError) if matches!(writer, UpstreamWriter::WireGuard(_)) => {}
+                    Err(kind) => return Err(kind),
+                }
             }
             next = self.next_payload(&mut input, limit).await;
         }
@@ -248,6 +260,21 @@ impl Flow<'_> {
         }
     }
 
+    async fn read_wireguard(&self, session: &WireGuardUdp) -> Result<(), FailureKind> {
+        let mut buffer = vec![0; self.payload_limit + 1];
+        loop {
+            let n = match session.recv(&mut buffer).await {
+                Ok(n) => n,
+                Err(err) if err.kind() == io::ErrorKind::InvalidData => continue,
+                Err(_) => return Err(FailureKind::GeneralFailure),
+            };
+            if n <= self.payload_limit {
+                self.runtime.record_udp_flow_traffic(0, n);
+                self.emit(&buffer[..n]);
+            }
+        }
+    }
+
     async fn read_trojan(
         &self,
         reader: &mut ReadHalf<BoxStream>,
@@ -274,6 +301,7 @@ enum UpstreamWriter<'a> {
     Direct(&'a UdpSocket),
     Socks5(&'a UdpSocket, &'a [u8]),
     Trojan(&'a mut WriteHalf<BoxStream>, &'a [u8]),
+    WireGuard(&'a WireGuardUdp),
 }
 
 impl UpstreamWriter<'_> {
@@ -293,6 +321,9 @@ impl UpstreamWriter<'_> {
                     .await
                     .map_err(|err| err.kind)
             }
+            Self::WireGuard(session) => send_wireguard_datagram(session, payload)
+                .await
+                .map_err(|err| err.kind),
         }
     }
 }

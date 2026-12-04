@@ -21,6 +21,7 @@ use ring::{
 use rustls::{pki_types::ServerName, ClientConfig, RootCertStore};
 use sha2::Sha224;
 use std::{
+    collections::{HashSet, VecDeque},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
@@ -43,6 +44,7 @@ const ATYP_DOMAIN: u8 = 3;
 const ATYP_IPV6: u8 = 4;
 const SS_TAG_LEN: usize = 16;
 const SS_MAX_PAYLOAD: usize = 0x3fff;
+const SS_UDP_SALT_WINDOW: usize = 4096;
 pub(crate) const UDP_BUFFER_LEN: usize = 65_535;
 
 const VLESS_VERSION: u8 = 0x00;
@@ -921,35 +923,80 @@ impl ShadowsocksUpstream {
         self.exchange_udp_impl(target, payload, true).await
     }
 
+    pub(crate) async fn open_udp_session(
+        &self,
+        target: SocketAddr,
+    ) -> Result<ShadowsocksUdpSession, DialFailure> {
+        let server = self.udp_server_addr()?;
+        let target_wire = encode_socks5_target(TargetAddr {
+            host: TargetHost::Ip(target.ip()),
+            port: target.port(),
+        })?;
+        Ok(ShadowsocksUdpSession {
+            socket: Self::connect_udp_socket(server).await?,
+            upstream: self.clone(),
+            target_wire,
+            salts: parking_lot::Mutex::new(ShadowsocksUdpSalts::default()),
+        })
+    }
+
     async fn exchange_udp_impl(
         &self,
         target: TargetAddr<'_>,
         payload: &[u8],
         verify_target: bool,
     ) -> Result<Vec<u8>, DialFailure> {
-        let Some(server_addr) = self.endpoint.direct_socket_addr() else {
-            return Err(DialFailure {
-                reply: Reply::CommandNotSupported,
-                kind: FailureKind::ProtocolError,
-            });
-        };
-        if !self.udp_enabled || payload.len() > 65_000 {
-            return Err(DialFailure {
-                reply: Reply::CommandNotSupported,
-                kind: FailureKind::ProtocolError,
-            });
+        let server = self.udp_server_addr()?;
+        if payload.len() > 65_000 {
+            return Err(Self::udp_unsupported());
         }
         let addr_wire = encode_socks5_target(target)?;
-        let rng = SystemRandom::new();
+        let packet = self.encode_udp_packet(&addr_wire, payload)?;
+        let sock = Self::connect_udp_socket(server).await?;
+        sock.send(&packet).await.map_err(ss_udp_io_failure)?;
+
+        let mut recv_buf = vec![0; UDP_BUFFER_LEN];
+        let n = sock.recv(&mut recv_buf).await.map_err(ss_udp_io_failure)?;
         let salt_len = self.cipher.salt_len();
-        let mut client_salt = vec![0u8; salt_len];
-        rng.fill(&mut client_salt).map_err(|_| DialFailure {
-            reply: Reply::GeneralFailure,
-            kind: FailureKind::GeneralFailure,
-        })?;
-        let write_key = derive_aead_key(self.cipher, &self.master_key, &client_salt);
+        if n >= salt_len && recv_buf[..salt_len] == packet[..salt_len] {
+            return Err(DialFailure::protocol());
+        }
+        let expected = verify_target.then_some(addr_wire.as_slice());
+        Ok(self.decode_udp_packet(&mut recv_buf[..n], expected)?.to_vec())
+    }
+
+    fn udp_server_addr(&self) -> Result<SocketAddr, DialFailure> {
+        self.endpoint
+            .direct_socket_addr()
+            .filter(|_| self.udp_enabled)
+            .ok_or_else(Self::udp_unsupported)
+    }
+
+    fn udp_unsupported() -> DialFailure {
+        DialFailure {
+            reply: Reply::CommandNotSupported,
+            kind: FailureKind::ProtocolError,
+        }
+    }
+
+    async fn connect_udp_socket(server: SocketAddr) -> Result<UdpSocket, DialFailure> {
+        let sock = UdpSocket::bind(bind_udp_matching(server))
+            .await
+            .map_err(ss_udp_io_failure)?;
+        sock.connect(server).await.map_err(ss_udp_io_failure)?;
+        Ok(sock)
+    }
+
+    fn encode_udp_packet(&self, addr_wire: &[u8], payload: &[u8]) -> Result<Vec<u8>, DialFailure> {
+        let salt_len = self.cipher.salt_len();
+        let mut client_salt = [0u8; 32];
+        let client_salt = &mut client_salt[..salt_len];
+        SystemRandom::new()
+            .fill(client_salt)
+            .map_err(|_| DialFailure::general())?;
+        let write_key = derive_aead_key(self.cipher, &self.master_key, client_salt);
         let mut body = Vec::with_capacity(addr_wire.len() + payload.len() + SS_TAG_LEN);
-        body.extend_from_slice(&addr_wire);
+        body.extend_from_slice(addr_wire);
         body.extend_from_slice(payload);
         write_key
             .seal_in_place_append_tag(
@@ -957,64 +1004,118 @@ impl ShadowsocksUpstream {
                 Aad::empty(),
                 &mut body,
             )
-            .map_err(|_| DialFailure {
-                reply: Reply::GeneralFailure,
-                kind: FailureKind::ProtocolError,
-            })?;
+            .map_err(|_| DialFailure::protocol())?;
         let mut packet = Vec::with_capacity(salt_len + body.len());
-        packet.extend_from_slice(&client_salt);
+        packet.extend_from_slice(client_salt);
         packet.extend_from_slice(&body);
+        Ok(packet)
+    }
 
-        let bind_addr = bind_udp_matching(server_addr);
-        let sock = UdpSocket::bind(bind_addr).await.map_err(|err| {
-            let reply = map_connect_error(err);
-            DialFailure {
-                reply,
-                kind: FailureKind::from_reply(reply, false),
-            }
-        })?;
-        sock.connect(server_addr).await.map_err(|err| {
-            let reply = map_connect_error(err);
-            DialFailure {
-                reply,
-                kind: FailureKind::from_reply(reply, false),
-            }
-        })?;
-        sock.send(&packet).await.map_err(|err| {
-            let reply = map_connect_error(err);
-            DialFailure {
-                reply,
-                kind: FailureKind::from_reply(reply, false),
-            }
-        })?;
-
-        let mut recv_buf = vec![0; UDP_BUFFER_LEN];
-        let n = sock.recv(&mut recv_buf).await.map_err(|err| {
-            let reply = map_connect_error(err);
-            DialFailure {
-                reply,
-                kind: FailureKind::from_reply(reply, false),
-            }
-        })?;
-        if n < salt_len + SS_TAG_LEN + 7 || recv_buf[..salt_len] == client_salt[..] {
-            return Err(DialFailure {
-                reply: Reply::GeneralFailure,
-                kind: FailureKind::ProtocolError,
-            });
+    fn decode_udp_packet<'a>(
+        &self,
+        packet: &'a mut [u8],
+        expected_target: Option<&[u8]>,
+    ) -> Result<&'a [u8], DialFailure> {
+        let salt_len = self.cipher.salt_len();
+        if packet.len() < salt_len + SS_TAG_LEN + 7 {
+            return Err(DialFailure::protocol());
         }
-        let read_key = derive_aead_key(self.cipher, &self.master_key, &recv_buf[..salt_len]);
+        let (salt, body) = packet.split_at_mut(salt_len);
+        let read_key = derive_aead_key(self.cipher, &self.master_key, salt);
         let plain = read_key
-            .open_in_place(
-                Nonce::assume_unique_for_key([0u8; 12]),
-                Aad::empty(),
-                &mut recv_buf[salt_len..n],
-            )
-            .map_err(|_| DialFailure {
-                reply: Reply::GeneralFailure,
-                kind: FailureKind::ProtocolError,
-            })?;
-        let consumed = udp_reply_payload_offset(plain, verify_target.then_some(addr_wire.as_slice()))?;
-        Ok(plain[consumed..].to_vec())
+            .open_in_place(Nonce::assume_unique_for_key([0u8; 12]), Aad::empty(), body)
+            .map_err(|_| DialFailure::protocol())?;
+        let consumed = udp_reply_payload_offset(plain, expected_target)?;
+        Ok(&plain[consumed..])
+    }
+}
+
+fn ss_udp_io_failure(error: io::Error) -> DialFailure {
+    let reply = map_connect_error(error);
+    DialFailure {
+        reply,
+        kind: FailureKind::from_reply(reply, false),
+    }
+}
+
+pub(crate) struct ShadowsocksUdpSession {
+    socket: UdpSocket,
+    upstream: ShadowsocksUpstream,
+    target_wire: Vec<u8>,
+    salts: parking_lot::Mutex<ShadowsocksUdpSalts>,
+}
+
+impl ShadowsocksUdpSession {
+    pub(crate) async fn send(&self, payload: &[u8]) -> Result<(), DialFailure> {
+        if payload.len() > 65_000 {
+            return Err(ShadowsocksUpstream::udp_unsupported());
+        }
+        let packet = self.upstream.encode_udp_packet(&self.target_wire, payload)?;
+        let salt = self.packet_salt(&packet).ok_or_else(DialFailure::protocol)?;
+        {
+            let mut salts = self.salts.lock();
+            // Reserve before sending so a reflected packet cannot race the receive task.
+            if salts.received.contains(&salt) || !salts.sent.insert(salt) {
+                return Err(DialFailure::protocol());
+            }
+        }
+        let sent = self.socket.send(&packet).await.map_err(ss_udp_io_failure)?;
+        if sent != packet.len() {
+            return Err(DialFailure::protocol());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn recv<'a>(&self, buf: &'a mut [u8]) -> Result<Option<&'a [u8]>, DialFailure> {
+        let n = self.socket.recv(buf).await.map_err(ss_udp_io_failure)?;
+        let packet = &mut buf[..n];
+        let Some(salt) = self.packet_salt(packet) else {
+            return Ok(None);
+        };
+        let Ok(payload) = self.upstream.decode_udp_packet(packet, Some(&self.target_wire)) else {
+            return Ok(None);
+        };
+        // Only authenticated replies for this peer enter the receive window.
+        let mut salts = self.salts.lock();
+        Ok((!salts.sent.contains(&salt) && salts.received.insert(salt)).then_some(payload))
+    }
+
+    fn packet_salt(&self, packet: &[u8]) -> Option<[u8; 32]> {
+        let salt_len = self.upstream.cipher.salt_len();
+        let mut salt = [0; 32];
+        salt[..salt_len].copy_from_slice(packet.get(..salt_len)?);
+        Some(salt)
+    }
+}
+
+#[derive(Default)]
+struct ShadowsocksUdpSalts {
+    sent: RecentSalts,
+    received: RecentSalts,
+}
+
+#[derive(Default)]
+struct RecentSalts {
+    order: VecDeque<[u8; 32]>,
+    seen: HashSet<[u8; 32]>,
+}
+
+impl RecentSalts {
+    fn contains(&self, salt: &[u8; 32]) -> bool {
+        self.seen.contains(salt)
+    }
+
+    fn insert(&mut self, salt: [u8; 32]) -> bool {
+        if self.contains(&salt) {
+            return false;
+        }
+        if self.order.len() == SS_UDP_SALT_WINDOW {
+            let oldest = self.order.pop_front().expect("full salt window");
+            self.seen.remove(&oldest);
+        }
+        self.order.push_back(salt);
+        self.seen.insert(salt);
+        true
     }
 }
 

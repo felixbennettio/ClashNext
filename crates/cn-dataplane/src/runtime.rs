@@ -14,6 +14,7 @@ use crate::{
         ConnectionSnapshot, FailureKind, NodeLease, SessionGuard, Telemetry, TelemetrySnapshot,
         TrafficWindowSnapshot,
     },
+    wg_outbound::{OuterSocket, WireGuardUdp},
     Host, Reply, Request,
 };
 use arc_swap::ArcSwap;
@@ -37,9 +38,14 @@ use std::{
 };
 use thiserror::Error;
 use tokio::{
+    io::{self as tokio_io, AsyncReadExt},
     net::{TcpStream, UdpSocket},
+    sync::mpsc,
     time::timeout,
 };
+
+const WG_OUTER_QUEUE: usize = 8;
+const WG_OUTER_IO_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -67,6 +73,7 @@ pub(crate) enum UdpFlowTransport {
         port: u16,
     },
     Trojan(TrojanUdpSession),
+    WireGuard(WireGuardUdp),
 }
 
 pub(crate) struct UdpFlow {
@@ -388,7 +395,7 @@ impl ProxyRuntime {
                 }
                 _ => {
                     if let Ok((stream, _, leases)) = self
-                        .dial_route_action(policy, node_name, action, target_addr, 1)
+                        .dial_route_action(policy, node_name, action, target_addr, None, 1)
                         .await
                     {
                         return Ok((stream, Some(node_name.to_owned()), leases));
@@ -610,7 +617,7 @@ impl ProxyRuntime {
                     }
                 }
                 _ => match self
-                    .dial_route_action(&policy, node_name, action, target_addr, 1)
+                    .dial_route_action(&policy, node_name, action, target_addr, destination, 1)
                     .await
                 {
                     Ok((stream, local, leases)) => {
@@ -647,6 +654,7 @@ impl ProxyRuntime {
         node_name: &'a str,
         action: &'a RouteAction,
         target: TargetAddr<'a>,
+        destination: Option<IpAddr>,
         hop_num: usize,
     ) -> Pin<
         Box<
@@ -657,34 +665,40 @@ impl ProxyRuntime {
     > {
         Box::pin(async move {
             if hop_num > MAX_CHAIN_HOPS {
-                return Err(DialFailure {
-                    reply: Reply::GeneralFailure,
-                    kind: FailureKind::ProtocolError,
-                });
+                return Err(DialFailure::protocol());
             }
-            let Some(endpoint) = action.upstream_endpoint() else {
-                return Err(DialFailure {
-                    reply: Reply::NotAllowed,
-                    kind: FailureKind::PermissionDenied,
-                });
-            };
+            let endpoint = action.upstream_endpoint().ok_or(DialFailure {
+                reply: Reply::NotAllowed,
+                kind: FailureKind::PermissionDenied,
+            })?;
 
             let started = Instant::now();
-            let (transport, local_addr, mut leases) = self
-                .open_endpoint_transport(policy, node_name, endpoint, hop_num)
-                .await?;
+            let opened = async {
+                if let RouteAction::WireGuard(upstream) = action {
+                    let remote = self.resolve_wireguard_target(target, destination).await?;
+                    let outer = self.open_wireguard_outer(policy, endpoint, hop_num);
+                    let stream = upstream.connect_tcp(remote, outer).await?;
+                    return Ok((stream, None, Vec::new()));
+                }
+                let (transport, local_addr, leases) = self
+                    .open_endpoint_transport(policy, endpoint, hop_num)
+                    .await?;
+                let stream = match action {
+                    RouteAction::Direct | RouteAction::Reject | RouteAction::WireGuard(_) => {
+                        unreachable!()
+                    }
+                    RouteAction::Socks5(u) => u.connect_over_stream(transport, target).await,
+                    RouteAction::Http(u) => u.connect_over_stream(transport, target).await,
+                    RouteAction::Trojan(u) => u.connect_over_stream(transport, target).await,
+                    RouteAction::Shadowsocks(u) => u.connect_over_stream(transport, target).await,
+                    RouteAction::Vless(u) => u.connect_over_stream(transport, target).await,
+                }?;
+                Ok::<_, DialFailure>((stream, local_addr, leases))
+            }
+            .await;
 
-            let handshake_res = match action {
-                RouteAction::Direct | RouteAction::Reject => unreachable!(),
-                RouteAction::Socks5(u) => u.connect_over_stream(transport, target).await,
-                RouteAction::Http(u) => u.connect_over_stream(transport, target).await,
-                RouteAction::Trojan(u) => u.connect_over_stream(transport, target).await,
-                RouteAction::Shadowsocks(u) => u.connect_over_stream(transport, target).await,
-                RouteAction::Vless(u) => u.connect_over_stream(transport, target).await,
-            };
-
-            match handshake_res {
-                Ok(stream) => {
+            match opened {
+                Ok((stream, local_addr, mut leases)) => {
                     let lease = self
                         .telemetry
                         .record_node_success(node_name, started.elapsed());
@@ -702,7 +716,6 @@ impl ProxyRuntime {
     async fn open_endpoint_transport(
         &self,
         policy: &CompiledPolicy,
-        node_name: &str,
         endpoint: &UpstreamEndpoint,
         hop_num: usize,
     ) -> Result<(BoxStream, Option<SocketAddr>, Vec<NodeLease>), DialFailure> {
@@ -712,12 +725,7 @@ impl ProxyRuntime {
                     let local = tcp.local_addr().ok();
                     Ok((Box::new(tcp) as BoxStream, local, Vec::new()))
                 }
-                Err(err) => {
-                    let reply = map_connect_error(err);
-                    let kind = FailureKind::from_reply(reply, false);
-                    self.telemetry.record_node_failure(node_name, kind);
-                    Err(DialFailure { reply, kind })
-                }
+                Err(err) => Err(transport_io_failure(err)),
             },
             UpstreamEndpoint::Detour { via, host, port } => {
                 let detour_candidates = {
@@ -726,14 +734,6 @@ impl ProxyRuntime {
                         .outbounds
                         .resolve_candidates(via, &selections, &self.telemetry)
                 };
-                if detour_candidates.is_empty() {
-                    let kind = FailureKind::PermissionDenied;
-                    self.telemetry.record_node_failure(node_name, kind);
-                    return Err(DialFailure {
-                        reply: Reply::NotAllowed,
-                        kind,
-                    });
-                }
                 let hop_target = TargetAddr {
                     host: host.as_target_host(),
                     port: *port,
@@ -756,6 +756,7 @@ impl ProxyRuntime {
                             detour_name,
                             detour_action,
                             hop_target,
+                            None,
                             hop_num + 1,
                         )
                         .await
@@ -764,10 +765,137 @@ impl ProxyRuntime {
                         Err(df) => last_err = df,
                     }
                 }
-                self.telemetry.record_node_failure(node_name, last_err.kind);
                 Err(last_err)
             }
         }
+    }
+
+    async fn resolve_wireguard_target(
+        &self,
+        target: TargetAddr<'_>,
+        destination: Option<IpAddr>,
+    ) -> Result<SocketAddr, DialFailure> {
+        let ip = match (target.host, destination) {
+            (TargetHost::Ip(ip), _) => Some(ip),
+            // The existing DIRECT policy synthesizes loopback for localhost. A
+            // domain target on WireGuard must still follow the configured DNS route.
+            (TargetHost::Domain(name), Some(ip))
+                if !name.strip_suffix('.').unwrap_or(name).eq_ignore_ascii_case("localhost") =>
+            {
+                Some(ip)
+            }
+            (TargetHost::Domain(name), _) => match self.dns() {
+                Some(dns) => dns.resolve_ip_for_routing(name).await.ok().flatten(),
+                None => None,
+            },
+        };
+        ip.map(|ip| SocketAddr::new(ip, target.port))
+            .ok_or(DialFailure {
+                reply: Reply::HostUnreachable,
+                kind: FailureKind::HostUnreachable,
+            })
+    }
+
+    async fn open_wireguard_outer(
+        &self,
+        policy: &CompiledPolicy,
+        endpoint: &UpstreamEndpoint,
+        hop_num: usize,
+    ) -> Result<OuterSocket, DialFailure> {
+        if let UpstreamEndpoint::Direct(remote) = endpoint {
+            return connect_udp(*remote)
+                .await
+                .map(OuterSocket::direct)
+                .map_err(transport_io_failure);
+        }
+        // OutboundTable's cycle check covers all group members and dialer-proxy edges.
+        // The hop limit still applies when an outer UDP hop switches back to TCP.
+        if hop_num >= MAX_CHAIN_HOPS {
+            return Err(DialFailure::protocol());
+        }
+        let Some((via, target)) = endpoint.detour_target() else {
+            return Err(DialFailure::protocol());
+        };
+        if !matches!(target.host, TargetHost::Ip(_)) {
+            return Err(DialFailure::protocol());
+        }
+        let candidates = {
+            let selections = self.selections.read();
+            policy.outbounds.resolve_candidates_hashed(
+                via,
+                &selections,
+                &self.telemetry,
+                hash_target_addr(target),
+            )
+        };
+        let mut last_failure = DialFailure {
+            reply: Reply::NotAllowed,
+            kind: FailureKind::PermissionDenied,
+        };
+        for (node, action) in candidates {
+            if !action.supports_wireguard_outer() {
+                continue;
+            }
+            let started = Instant::now();
+            let open = self.open_udp_proxy_transport(policy, action, target, None, hop_num + 1);
+            let failure = match timeout(WG_OUTER_IO_TIMEOUT, open).await {
+                Ok(Ok((transport, mut leases))) => {
+                    leases.push(self.telemetry.record_node_success(node, started.elapsed()));
+                    return Ok(relay_wireguard_outer(
+                        transport,
+                        node.to_owned(),
+                        self.telemetry.clone(),
+                        leases,
+                    ));
+                }
+                Ok(Err(failure)) => failure,
+                Err(_) => outer_timed_out(),
+            };
+            self.telemetry.record_node_failure(node, failure.kind);
+            last_failure = failure;
+        }
+        Err(last_failure)
+    }
+
+    fn open_udp_proxy_transport<'a>(
+        &'a self,
+        policy: &'a CompiledPolicy,
+        action: &'a RouteAction,
+        target: TargetAddr<'a>,
+        destination: Option<IpAddr>,
+        hop_num: usize,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<(UdpFlowTransport, Vec<NodeLease>), DialFailure>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            if hop_num > MAX_CHAIN_HOPS {
+                return Err(DialFailure::protocol());
+            }
+            match action {
+                RouteAction::Socks5(upstream) => {
+                    let session = upstream.open_udp(target).await?;
+                    Ok((UdpFlowTransport::Socks5(session), Vec::new()))
+                }
+                RouteAction::Trojan(upstream) => {
+                    let (stream, _, leases) = self
+                        .open_endpoint_transport(policy, upstream.upstream_endpoint(), hop_num)
+                        .await?;
+                    let session = upstream.open_udp_over_stream(stream, target).await?;
+                    Ok((UdpFlowTransport::Trojan(session), leases))
+                }
+                RouteAction::WireGuard(upstream) if upstream.udp_enabled() => {
+                    let remote = self.resolve_wireguard_target(target, destination).await?;
+                    let outer =
+                        self.open_wireguard_outer(policy, upstream.upstream_endpoint(), hop_num);
+                    let session = upstream.connect_udp(remote, outer).await?;
+                    Ok((UdpFlowTransport::WireGuard(session), Vec::new()))
+                }
+                _ => Err(DialFailure {
+                    reply: Reply::CommandNotSupported,
+                    kind: FailureKind::ProtocolError,
+                }),
+            }
+        })
     }
 
     async fn resolve_udp_route<'a>(
@@ -933,23 +1061,7 @@ impl ProxyRuntime {
                 _ => {}
             }
             let started = Instant::now();
-            let opened = async {
-                let (transport, leases) = match action {
-                    RouteAction::Socks5(upstream) => {
-                        let session = upstream.open_udp(target_addr).await?;
-                        (UdpFlowTransport::Socks5(session), Vec::new())
-                    }
-                    RouteAction::Trojan(upstream) => {
-                        let (stream, _, leases) = self
-                            .open_endpoint_transport(&policy, node, upstream.upstream_endpoint(), 1)
-                            .await?;
-                        let session = upstream.open_udp_over_stream(stream, target_addr).await?;
-                        (UdpFlowTransport::Trojan(session), leases)
-                    }
-                    _ => unreachable!("handled above"),
-                };
-                Ok((transport, leases))
-            };
+            let opened = self.open_udp_proxy_transport(&policy, action, target_addr, destination, 1);
             match timeout(attempt_timeout, opened).await {
                 Ok(Ok((transport, mut leases))) => {
                     leases.push(self.telemetry.record_node_success(node, started.elapsed()));
@@ -1105,7 +1217,7 @@ impl ProxyRuntime {
                     let started = Instant::now();
                     let fut = async {
                         let (transport, _, _leases) = self
-                            .open_endpoint_transport(&policy, node_name, u.upstream_endpoint(), 1)
+                            .open_endpoint_transport(&policy, u.upstream_endpoint(), 1)
                             .await?;
                         u.exchange_udp_over_stream(transport, target_addr, payload)
                             .await
@@ -1130,12 +1242,192 @@ impl ProxyRuntime {
                         }
                     }
                 }
+                RouteAction::WireGuard(_) => {
+                    let started = Instant::now();
+                    let exchange = async {
+                        let (transport, _leases) = self
+                            .open_udp_proxy_transport(&policy, action, target_addr, destination, 1)
+                            .await?;
+                        let UdpFlowTransport::WireGuard(session) = transport else {
+                            unreachable!();
+                        };
+                        send_wireguard_datagram(&session, payload).await?;
+                        let mut buf = vec![0; 65_535];
+                        let n = session.recv(&mut buf).await.map_err(transport_io_failure)?;
+                        buf.truncate(n);
+                        Ok::<_, DialFailure>(buf)
+                    };
+                    match timeout(deadline, exchange).await {
+                        Ok(Ok(reply_bytes)) => {
+                            self.record_udp_exchange_success(Some(node_name), started.elapsed());
+                            self.record_udp_flow_traffic(payload.len(), reply_bytes.len());
+                            return Ok(reply_bytes);
+                        }
+                        Ok(Err(DialFailure { reply, kind })) => {
+                            self.telemetry.record_node_failure(node_name, kind);
+                            last_failure = reply;
+                        }
+                        Err(_) => {
+                            self.telemetry
+                                .record_node_failure(node_name, FailureKind::TimedOut);
+                            last_failure = Reply::GeneralFailure;
+                        }
+                    }
+                }
                 RouteAction::Http(_) | RouteAction::Vless(_) => {
                     last_failure = Reply::CommandNotSupported;
                 }
             }
         }
         Err(last_failure)
+    }
+}
+
+fn transport_io_failure(error: io::Error) -> DialFailure {
+    let reply = map_connect_error(error);
+    DialFailure {
+        reply,
+        kind: FailureKind::from_reply(reply, false),
+    }
+}
+
+fn outer_timed_out() -> DialFailure {
+    DialFailure {
+        reply: Reply::GeneralFailure,
+        kind: FailureKind::TimedOut,
+    }
+}
+
+pub(crate) async fn send_wireguard_datagram(
+    session: &WireGuardUdp,
+    payload: &[u8],
+) -> Result<(), DialFailure> {
+    let sent = session.send(payload).await.map_err(|error| {
+        if error.kind() == io::ErrorKind::InvalidInput {
+            return DialFailure {
+                reply: Reply::CommandNotSupported,
+                kind: FailureKind::ProtocolError,
+            };
+        }
+        transport_io_failure(error)
+    })?;
+    if sent != payload.len() {
+        return Err(DialFailure::protocol());
+    }
+    Ok(())
+}
+
+fn relay_wireguard_outer(
+    transport: UdpFlowTransport,
+    node: String,
+    telemetry: Arc<Telemetry>,
+    leases: Vec<NodeLease>,
+) -> OuterSocket {
+    let (input, incoming) = mpsc::channel(WG_OUTER_QUEUE);
+    let (outgoing, output) = mpsc::channel(WG_OUTER_QUEUE);
+    let worker = tokio::spawn(async move {
+        let _leases = leases;
+        tokio::select! {
+            biased;
+            _ = outgoing.closed() => {},
+            result = pump_wireguard_outer(transport, incoming, &outgoing) => {
+                if let Err(failure) = result {
+                    telemetry.record_node_failure(&node, failure.kind);
+                }
+            }
+        }
+    });
+    OuterSocket::relayed(input, output, worker)
+}
+
+async fn pump_wireguard_outer(
+    transport: UdpFlowTransport,
+    mut input: mpsc::Receiver<Vec<u8>>,
+    output: &mpsc::Sender<Vec<u8>>,
+) -> Result<(), DialFailure> {
+    match transport {
+        UdpFlowTransport::Socks5(Socks5UdpSession {
+            socket,
+            mut control,
+            target_wire,
+        }) => {
+            let upload = async {
+                while let Some(payload) = input.recv().await {
+                    let send = Socks5UdpSession::send(&socket, &target_wire, &payload);
+                    timeout(WG_OUTER_IO_TIMEOUT, send)
+                        .await
+                        .map_err(|_| outer_timed_out())??;
+                }
+                Ok(())
+            };
+            let download = async {
+                let mut buf = vec![0; 65_535];
+                loop {
+                    let n = socket.recv(&mut buf).await.map_err(transport_io_failure)?;
+                    if let Ok(payload) = Socks5UdpSession::reply_payload(&buf[..n], Some(&target_wire)) {
+                        let _ = output.try_send(payload.to_vec());
+                    }
+                }
+            };
+            let mut unexpected = [0];
+            tokio::select! {
+                biased;
+                _ = control.read(&mut unexpected) => Err(DialFailure::general()),
+                result = upload => result,
+                result = download => result,
+            }
+        }
+        UdpFlowTransport::Trojan(TrojanUdpSession { stream, target_wire }) => {
+            let (mut reader, mut writer) = tokio_io::split(stream);
+            let upload = async {
+                while let Some(payload) = input.recv().await {
+                    let len = u16::try_from(payload.len()).map_err(|_| DialFailure::protocol())?;
+                    let send = TrojanUdpSession::send(&mut writer, &target_wire, len, &payload);
+                    timeout(WG_OUTER_IO_TIMEOUT, send)
+                        .await
+                        .map_err(|_| outer_timed_out())??;
+                }
+                Ok(())
+            };
+            let download = async {
+                loop {
+                    let atyp = reader.read_u8().await.map_err(transport_io_failure)?;
+                    let read = TrojanUdpSession::read_frame(&mut reader, atyp, Some(&target_wire));
+                    let payload = timeout(WG_OUTER_IO_TIMEOUT, read)
+                        .await
+                        .map_err(|_| outer_timed_out())??;
+                    let _ = output.try_send(payload);
+                }
+            };
+            tokio::select! {
+                result = upload => result,
+                result = download => result,
+            }
+        }
+        UdpFlowTransport::WireGuard(session) => {
+            let upload = async {
+                while let Some(payload) = input.recv().await {
+                    timeout(WG_OUTER_IO_TIMEOUT, send_wireguard_datagram(&session, &payload))
+                        .await
+                        .map_err(|_| outer_timed_out())??;
+                }
+                Ok(())
+            };
+            let download = async {
+                let mut buf = vec![0; 65_535];
+                loop {
+                    let n = session.recv(&mut buf).await.map_err(transport_io_failure)?;
+                    let _ = output.try_send(buf[..n].to_vec());
+                }
+            };
+            tokio::select! {
+                result = upload => result,
+                result = download => result,
+            }
+        }
+        UdpFlowTransport::Direct(_) | UdpFlowTransport::Shadowsocks { .. } => {
+            Err(DialFailure::protocol())
+        }
     }
 }
 

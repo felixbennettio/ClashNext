@@ -13,7 +13,7 @@ const TARGET: &[u8] = b"\0\x35\x02\x09echo.test";
 #[tokio::test]
 async fn resumes_partial_frame_after_cancelled_read() {
     let (client, mut peer) = tokio_io::duplex(128);
-    let session = VlessUdp::new(Box::new(client), None);
+    let session = VlessUdp::new(Box::new(client), Framing::Fixed);
     peer.write_all(&[0]).await.unwrap();
     {
         let mut read = std::pin::pin!(session.recv());
@@ -30,7 +30,7 @@ async fn resumes_partial_frame_after_cancelled_read() {
 #[tokio::test]
 async fn xudp_preserves_boundaries_and_rejects_wrong_reply_target() {
     let (client, mut peer) = tokio_io::duplex(256);
-    let session = VlessUdp::new(Box::new(client), Some(TARGET.to_vec()));
+    let session = VlessUdp::new(Box::new(client), Framing::Xudp(TARGET.to_vec()));
     for status in [NEW, KEEP] {
         session.send(b"ping").await.unwrap();
         let mut frame = vec![0; 2 + 5 + TARGET.len() + 2 + 4];
@@ -97,4 +97,78 @@ async fn cli_proxy_forwards_vless_udp_and_xudp() {
             tokio::join!(peer, client);
         }).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn packetaddr_preserves_datagrams_and_checks_the_source() {
+    timeout(Duration::from_secs(5), async {
+        for (ip, kind) in [("192.0.2.7", 1), ("2001:db8::7", 2)] {
+            let target = TargetAddr {
+                host: TargetHost::Ip(ip.parse().unwrap()),
+                port: 53,
+            };
+            let prefix = packet_addr_prefix(target).unwrap();
+            assert_eq!(prefix[0], kind);
+            let (client, mut peer) = tokio_io::duplex(256);
+            let session = VlessUdp::new(Box::new(client), Framing::PacketAddr(prefix.clone()));
+            session.send(&[]).await.unwrap();
+            assert_eq!(peer.read_u16().await.unwrap() as usize, prefix.len());
+            let mut wire = vec![0; prefix.len()];
+            peer.read_exact(&mut wire).await.unwrap();
+            assert_eq!(wire, prefix);
+
+            peer.write_u16((prefix.len() + 3) as u16).await.unwrap();
+            peer.write_all(&prefix).await.unwrap();
+            peer.write_all(b"yes").await.unwrap();
+            assert_eq!(session.recv().await.unwrap(), b"yes");
+
+            *wire.last_mut().unwrap() = 54;
+            peer.write_u16(wire.len() as u16).await.unwrap();
+            peer.write_all(&wire).await.unwrap();
+            assert!(session.recv().await.is_err());
+            assert!(session.send(&vec![0; u16::MAX as usize]).await.is_err());
+        }
+        let domain = TargetAddr {
+            host: TargetHost::Domain("echo.test"),
+            port: 53,
+        };
+        assert!(packet_addr_prefix(domain).is_err());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires the built cn binary (desktop CLI workflow)"]
+async fn cli_proxy_forwards_vless_packetaddr() {
+    use tokio::net::UdpSocket;
+
+    timeout(Duration::from_secs(20), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let yaml = format!("proxies:\n  - {{name: edge, type: vless, server: 127.0.0.1, port: {port}, uuid: {ID}, udp: true, packet-encoding: packetaddr}}\nrules: ['MATCH,edge']\n");
+        let peer = async {
+            let (mut wire, _) = listener.accept().await.unwrap();
+            let mut expected = vec![0];
+            expected.extend_from_slice(uuid::Uuid::parse_str(ID).unwrap().as_bytes());
+            expected.extend_from_slice(b"\0\x02\0\0\x02\x19sp.packet-addr.v2fly.arpa");
+            expected.extend_from_slice(b"\0\x0f\x01\xc0\0\x02\x07\0\x35udp ping");
+            let mut received = vec![0; expected.len()];
+            wire.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, expected);
+            wire.write_all(b"\0\0\0\x0f\x01\xc0\0\x02\x07\0\x35udp pong").await.unwrap();
+        };
+        let client = async {
+            let proxy = CliProxy::start(&yaml, None).await;
+            let (_control, relay) = proxy.request(3, &[1, 0, 0, 0, 0, 0, 0]).await;
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            socket.connect(relay).await.unwrap();
+            let request = b"\0\0\0\x01\xc0\0\x02\x07\0\x35udp ping";
+            assert_eq!(socket.send(request).await.unwrap(), request.len());
+            let mut response = [0; 128];
+            let size = socket.recv(&mut response).await.unwrap();
+            assert_eq!(&response[..size], b"\0\0\0\x01\xc0\0\x02\x07\0\x35udp pong");
+        };
+        tokio::join!(peer, client);
+    }).await.unwrap();
 }

@@ -547,6 +547,13 @@ fn parse_singbox_node(
             let mut local_ipv4 = None;
             let mut local_ipv6 = None;
             for a in addrs {
+                // Validate a CIDR before normalization drops the IPv4 prefix.
+                if a.contains('/') && a.parse::<IpNet>().is_err() {
+                    return Err(import_err(
+                        format!("{}.local_address", f.path),
+                        "invalid WireGuard local address CIDR",
+                    ));
+                }
                 let bare = a.split('/').next().unwrap_or(&a);
                 if bare.contains(':') {
                     local_ipv6 = Some(a);
@@ -1240,6 +1247,43 @@ rules:
         assert_eq!(ir2.nodes, ir3.nodes);
         assert_eq!(ir2.groups, ir3.groups);
         assert_eq!(ir2.rules, ir3.rules);
+    }
+
+    #[test]
+    fn singbox_wireguard_preserves_reserved_and_rejects_awg_options() {
+        let wireguard = r#"{
+            "outbounds": [{
+                "type": "wireguard", "tag": "warp", "server": "192.0.2.1", "server_port": 51820,
+                "private_key": "fixture-private-key", "peer_public_key": "fixture-public-key",
+                "local_address": ["10.0.0.2/24", "fd00::2/64"], "reserved": [3, 2, 1]
+            }]
+        }"#;
+        let profile = import_singbox_json(wireguard).unwrap();
+        let node = profile.find_node("warp").unwrap();
+        let OutboundSettings::WireGuard {
+            local_ipv4,
+            reserved,
+            amnezia,
+            ..
+        } = &node.settings
+        else {
+            panic!("expected WireGuard settings");
+        };
+        assert_eq!(local_ipv4, "10.0.0.2");
+        assert_eq!(*reserved, Some([3, 2, 1]));
+        assert!(amnezia.is_none());
+        let exported = export_singbox_json(&profile).unwrap();
+        assert_eq!(import_singbox_json(&exported).unwrap().nodes, profile.nodes);
+
+        let awg = wireguard.replace("\"reserved\"", "\"amnezia-wg-option\"");
+        assert_eq!(
+            import_singbox_json(&awg).unwrap_err().reason,
+            "contains unsupported options"
+        );
+        let bad_cidr = wireguard.replace("10.0.0.2/24", "10.0.0.2/33");
+        let err = import_singbox_json(&bad_cidr).unwrap_err();
+        assert_eq!(err.path, "outbounds[0].local_address");
+        assert!(!err.to_string().contains("10.0.0.2/33"));
     }
 
     #[test]

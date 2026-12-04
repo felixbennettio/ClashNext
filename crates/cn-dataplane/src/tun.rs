@@ -545,14 +545,14 @@ async fn forward_tcp(
     }
 }
 
-struct QueueDevice {
-    mtu: usize,
-    frame: Option<Vec<u8>>,
-    output: mpsc::Sender<Vec<u8>>,
+pub(crate) struct QueueDevice {
+    pub(crate) mtu: usize,
+    pub(crate) frame: Option<Vec<u8>>,
+    pub(crate) output: mpsc::Sender<Vec<u8>>,
 }
 
-struct Ingress(Vec<u8>);
-struct Egress<'a>(mpsc::Permit<'a, Vec<u8>>);
+pub(crate) struct Ingress(Vec<u8>);
+pub(crate) struct Egress<'a>(mpsc::Permit<'a, Vec<u8>>);
 
 impl Device for QueueDevice {
     type RxToken<'a> = Ingress;

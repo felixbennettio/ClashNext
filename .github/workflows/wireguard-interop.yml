@@ -16,11 +16,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Build unprivileged interop test
+      - name: Build interop test and desktop CLI
         run: |
           set -euo pipefail
           cargo test -p cn-mesh --test kernel_peer --no-run --message-format=json | jq -ser '[.[] | select(.reason == "compiler-artifact" and .target.name == "kernel_peer" and .executable != null) | .executable] | select(length == 1) | .[0]' > "$RUNNER_TEMP/kernel-test"
           test -x "$(<"$RUNNER_TEMP/kernel-test")"
+          cargo build -p cn
       - name: Exchange an authenticated echo with the kernel
         shell: bash
         run: |
@@ -31,7 +32,7 @@ jobs:
           fixture=$(mktemp -d "$RUNNER_TEMP/cn-wg.XXXXXX")
           ns="cn-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           sudo ip netns add "$ns"
-          trap 'sudo ip netns del "$ns"; rm -f "$fixture"/{client.key,server.pub}; rmdir "$fixture"' EXIT
+          trap 'sudo ip netns del "$ns"; rm -f "$fixture"/{client.key,server.pub,proxy.json}; rmdir "$fixture"' EXIT
           echo 'Preparing ephemeral client and kernel interface'
           wg genkey > "$fixture/client.key"
           peer=$(wg pubkey < "$fixture/client.key")
@@ -48,3 +49,4 @@ jobs:
           sudo ip netns exec "$ns" sudo -u "$(id -un)" env CN_WG_FIXTURE="$fixture" "$binary" --ignored --exact linux_kernel_answers_fresh_echo | tee "$RUNNER_TEMP/kernel-result"
           grep -Fq 'test linux_kernel_answers_fresh_echo ... ok' "$RUNNER_TEMP/kernel-result"
           sudo ip netns exec "$ns" wg show wg0 latest-handshakes | grep -Eq '[[:space:]][1-9][0-9]*$'
+          sudo ip netns exec "$ns" sudo -u "$(id -un)" python3 -I .github/scripts/wg_proxy.py "$PWD/target/debug/cn" "$fixture"

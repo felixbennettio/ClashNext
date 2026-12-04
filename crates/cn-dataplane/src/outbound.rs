@@ -1,5 +1,5 @@
 //! Validated outbound table, policy groups (`Select` / `Fallback` / `UrlTest`),
-//! `dialer-proxy` chain validation, and SOCKS5 / HTTP(S) / Trojan / Shadowsocks / VLESS dispatch.
+//! `dialer-proxy` chain validation and native outbound dispatch.
 
 use crate::{
     protocols::{
@@ -8,6 +8,7 @@ use crate::{
         VlessUpstream, UDP_BUFFER_LEN,
     },
     telemetry::{FailureKind, Telemetry},
+    wg_outbound::WireGuardOutbound,
     Reply,
 };
 use cn_dns::resolver::webpki_root_store;
@@ -480,6 +481,7 @@ pub(crate) enum RouteAction {
     Trojan(TrojanUpstream),
     Shadowsocks(ShadowsocksUpstream),
     Vless(VlessUpstream),
+    WireGuard(WireGuardOutbound),
 }
 
 impl RouteAction {
@@ -491,6 +493,7 @@ impl RouteAction {
             Self::Trojan(u) => Some(u.upstream_endpoint()),
             Self::Shadowsocks(u) => Some(u.upstream_endpoint()),
             Self::Vless(u) => Some(u.upstream_endpoint()),
+            Self::WireGuard(u) => Some(u.upstream_endpoint()),
         }
     }
 
@@ -505,8 +508,16 @@ impl RouteAction {
             Self::Socks5(u) => u.supports_udp(),
             Self::Shadowsocks(u) => u.supports_udp(),
             Self::Trojan(u) => u.supports_udp(),
+            Self::WireGuard(u) => u.udp_enabled(),
             Self::Http(_) | Self::Vless(_) => false,
         }
+    }
+
+    pub(crate) fn supports_wireguard_outer(&self) -> bool {
+        // The outer peer needs one persistent, bidirectional UDP association.
+        // The Shadowsocks UDP helper currently opens a socket per exchange.
+        matches!(self, Self::Socks5(_) | Self::Trojan(_) | Self::WireGuard(_))
+            && self.supports_udp()
     }
 }
 
@@ -523,6 +534,7 @@ impl fmt::Debug for RouteAction {
                 .field(u.upstream_endpoint())
                 .finish(),
             Self::Vless(u) => f.debug_tuple("Vless").field(u.upstream_endpoint()).finish(),
+            Self::WireGuard(u) => f.debug_tuple("WireGuard").field(u.upstream_endpoint()).finish(),
         }
     }
 }
@@ -806,10 +818,15 @@ impl OutboundTable {
                 .upstream_endpoint()
                 .and_then(UpstreamEndpoint::detour_target)
             {
-                if !self.has_reachable_proxy_hop(via, 0) {
+                let wireguard_outer = matches!(action, RouteAction::WireGuard(_));
+                if !self.has_reachable_proxy_hop(via, 0, wireguard_outer) {
                     return Err(ConfigError::new(
                         format!("proxies[{name}].dialer-proxy"),
-                        "dialer-proxy must reference at least one proxy outbound",
+                        if wireguard_outer {
+                            "WireGuard dialer-proxy requires a persistent UDP proxy outbound"
+                        } else {
+                            "dialer-proxy must reference at least one proxy outbound"
+                        },
                     ));
                 }
             }
@@ -843,18 +860,22 @@ impl OutboundTable {
         hops
     }
 
-    fn has_reachable_proxy_hop(&self, target: &str, depth: usize) -> bool {
+    fn has_reachable_proxy_hop(&self, target: &str, depth: usize, wireguard_outer: bool) -> bool {
         if depth > MAX_GROUP_DEPTH {
             return false;
         }
         if let Some(action) = self.nodes.get(target) {
-            return action.upstream_endpoint().is_some();
+            return if wireguard_outer {
+                action.supports_wireguard_outer()
+            } else {
+                action.upstream_endpoint().is_some()
+            };
         }
         if let Some(group) = self.groups.get(target) {
             return group
                 .members
                 .iter()
-                .any(|m| self.has_reachable_proxy_hop(m, depth + 1));
+                .any(|m| self.has_reachable_proxy_hop(m, depth + 1, wireguard_outer));
         }
         false
     }
@@ -952,6 +973,7 @@ impl OutboundTable {
                 RouteAction::Trojan(_) => "Trojan",
                 RouteAction::Shadowsocks(_) => "Shadowsocks",
                 RouteAction::Vless(_) => "Vless",
+                RouteAction::WireGuard(_) => "WireGuard",
             };
             let udp = action.supports_udp();
             if let Some(ns) = snap.nodes.get(name) {
@@ -1382,6 +1404,9 @@ fn compile_node(node: &OutboundNode, roots: &RootCertStore) -> Result<RouteActio
         )),
         OutboundSettings::Vless { .. } => {
             Ok(RouteAction::Vless(VlessUpstream::from_node(node, roots)?))
+        }
+        OutboundSettings::WireGuard { .. } => {
+            Ok(RouteAction::WireGuard(WireGuardOutbound::from_node(node)?))
         }
         _ => Err(ConfigError::new(
             format!("proxies[{}].type", node.name),

@@ -1,6 +1,6 @@
 //! Canonical Clash / Mihomo YAML exporter from [`IrProfile`].
 
-use crate::model::*;
+use crate::{clash::AMNEZIA_WG_OPTION, model::*};
 use serde_yaml::{Mapping, Value};
 use thiserror::Error;
 
@@ -345,12 +345,6 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
             reserved,
             amnezia,
         } => {
-            if amnezia.is_some() {
-                return Err(ExportError::new(
-                    format!("{prefix}.amnezia"),
-                    "AmneziaWG options cannot be exported to standard Clash YAML",
-                ));
-            }
             put(&mut m, "type", "wireguard");
             put(&mut m, "private-key", private_key.clone());
             put(&mut m, "public-key", peer_public_key.clone());
@@ -378,6 +372,15 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
                     "reserved",
                     Value::Sequence(res.iter().map(|&b| Value::from(u64::from(b))).collect()),
                 );
+            }
+            if let Some(opts) = amnezia {
+                let value = serde_yaml::to_value(opts).map_err(|_| {
+                    ExportError::new(
+                        format!("{prefix}.{AMNEZIA_WG_OPTION}"),
+                        "failed to serialize AmneziaWG options",
+                    )
+                })?;
+                put(&mut m, AMNEZIA_WG_OPTION, value);
             }
             false
         }

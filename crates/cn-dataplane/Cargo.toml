@@ -11,6 +11,7 @@ arc-swap.workspace = true
 async-io = "2.6"
 base64.workspace = true
 blake2 = "0.10"
+boringtun.workspace = true
 bytes.workspace = true
 cn-dns.workspace = true
 cn-ir.workspace = true
@@ -45,10 +46,12 @@ smoltcp.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
+tokio-rustls-reality = { path = "../../third_party/tokio-rustls-reality", default-features = false, features = ["ring"] }
 url.workspace = true
 uuid.workspace = true
+x509-cert = { version = "=0.2.5", default-features = false }
+zeroize = "1"
 
 [dev-dependencies]
-boringtun.workspace = true
 # Enable the upstream classic AEAD server for the ShadowTLS test peer.
 shadowsocks = { version = "=1.22.0", default-features = false, features = ["aead-cipher"] }

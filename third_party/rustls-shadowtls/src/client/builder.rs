@@ -170,6 +170,7 @@ impl ConfigBuilder<ClientConfig, WantsClientCert> {
             alpn_protocols: Vec::new(),
             check_selected_alpn: true,
             shadowtls_session_id_signer: None,
+            reality_session_id_sealer: None,
             resumption: Resumption::default(),
             max_fragment_size: None,
             client_auth_cert_resolver,

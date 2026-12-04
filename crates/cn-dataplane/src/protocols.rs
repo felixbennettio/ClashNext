@@ -4,6 +4,7 @@
 use crate::{
     map_connect_error,
     outbound::{ConfigError, DialFailure, TargetAddr, TargetHost},
+    reality::RealityTls,
     shadowtls::ShadowTls,
     vless_udp::{packet_addr_prefix, Framing as UdpFraming, VlessUdp},
     telemetry::FailureKind,
@@ -11,7 +12,7 @@ use crate::{
     Reply,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use cn_ir::model::{OutboundNode, OutboundSettings, TlsOpts, VlessPacketEncoding};
+use cn_ir::model::{OutboundNode, OutboundSettings, TlsOpts, TransportOpts, VlessPacketEncoding};
 use md5::{Digest as _, Md5};
 use ring::{
     aead::{
@@ -1170,10 +1171,16 @@ pub(crate) fn bind_udp_matching(remote: SocketAddr) -> SocketAddr {
 }
 
 #[derive(Clone)]
+enum VlessTls {
+    Standard(CompiledTls),
+    Reality(RealityTls),
+}
+
+#[derive(Clone)]
 pub struct VlessUpstream {
     endpoint: UpstreamEndpoint,
     uuid_bytes: [u8; 16],
-    tls: Option<CompiledTls>,
+    tls: Option<VlessTls>,
     transport: CompiledStreamTransport,
     udp_enabled: bool,
     packet_encoding: VlessPacketEncoding,
@@ -1216,10 +1223,21 @@ impl VlessUpstream {
             .map_err(|_| ConfigError::new(format!("{prefix}.uuid"), "invalid VLESS UUID"))?;
         let host = endpoint.host();
         let tls_opts = node.tls.as_ref().filter(|opts| opts.enabled);
+        if node.tls.as_ref().is_some_and(|opts| opts.reality.is_some())
+            && (tls_opts.is_none() || !matches!(transport, TransportOpts::Tcp))
+        {
+            return Err(ConfigError::new(
+                format!("{prefix}.tls.reality"),
+                "VLESS REALITY requires TLS enabled and TCP transport",
+            ));
+        }
         let compiled_transport =
             CompiledStreamTransport::from_opts(&node.name, &host, node.port, tls_opts, transport)?;
         let tls = tls_opts
             .map(|opts| {
+                if opts.reality.is_some() {
+                    return RealityTls::from_opts(&node.name, opts).map(VlessTls::Reality);
+                }
                 CompiledTls::from_opts_with_alpn(
                     &node.name,
                     &host,
@@ -1227,6 +1245,7 @@ impl VlessUpstream {
                     roots,
                     compiled_transport.required_alpn(),
                 )
+                .map(VlessTls::Standard)
             })
             .transpose()?;
         Ok(Self {
@@ -1282,7 +1301,8 @@ impl VlessUpstream {
         target_wire: &[u8],
     ) -> Result<BoxStream, DialFailure> {
         let stream = match &self.tls {
-            Some(tls) => tls.wrap_stream(stream).await?,
+            Some(VlessTls::Standard(tls)) => tls.wrap_stream(stream).await?,
+            Some(VlessTls::Reality(tls)) => tls.wrap_stream(stream).await?,
             None => stream,
         };
         let mut stream = self.transport.wrap_stream(stream).await?;

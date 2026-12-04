@@ -457,6 +457,12 @@ pub trait SupportedKxGroup: Send + Sync + Debug {
 
 /// An in-progress key exchange originating from a [`SupportedKxGroup`].
 pub trait ActiveKeyExchange: Send + Sync {
+    /// Derive the additional authentication secret for REALITY using the
+    /// active ClientHello key share. Ordinary TLS groups do not implement this.
+    fn reality_shared_secret(&self, _peer_pub_key: &[u8]) -> Result<SharedSecret, Error> {
+        Err(Error::General("key share does not support REALITY".into()))
+    }
+
     /// Completes the key exchange, given the peer's public key.
     ///
     /// This method must return an error if `peer_pub_key` is invalid: either

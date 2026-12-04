@@ -1396,3 +1396,42 @@ rules:
     upstreams_thread.join().unwrap();
     daemon.stop();
 }
+
+#[test]
+fn socks4_and_socks4a_relay_tcp_and_propagate_rejection() {
+    let cases: [(&str, &[u8], &[u8]); 2] = [
+        ("socks4", b"\x01\xcb\x00\x71\x14", b"\x04\x01\x01\xbb\xcb\x00\x71\x14alice\0"),
+        ("socks4a", b"\x03\x09echo.test", b"\x04\x01\x01\xbb\x00\x00\x00\x01alice\0echo.test\0"),
+    ];
+    for (kind, target, request) in cases {
+        let peer = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = peer.local_addr().unwrap().port();
+        let upstream = thread::spawn(move || {
+            for status in [90, 91] {
+                let (mut stream, _) = accept_until(&peer).unwrap();
+                let mut bytes = vec![0; request.len()];
+                stream.read_exact(&mut bytes).unwrap();
+                assert_eq!(bytes, request);
+                stream.write_all(&[0, status, 0, 0, 0, 0, 0, 0]).unwrap();
+                if status == 90 {
+                    let mut data = [0; 4];
+                    stream.read_exact(&mut data).unwrap();
+                    assert_eq!(&data, b"ping");
+                    stream.write_all(b"pong").unwrap();
+                }
+            }
+        });
+        let yaml = format!("proxies:\n  - {{name: edge, type: {kind}, server: 127.0.0.1, port: {port}, username: alice}}\nrules: ['MATCH,edge']\n");
+        let cfg = profile(kind, &yaml);
+        let (_proxy, address) = spawn_proxy(&cfg, &["--listen", "127.0.0.1:0"]);
+        let (mut stream, code) = socks5_connect(address, target, 443);
+        assert_eq!(code, 0);
+        stream.write_all(b"ping").unwrap();
+        let mut bytes = [0; 4];
+        stream.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"pong");
+        let (_, code) = socks5_connect(address, target, 443);
+        assert_eq!(code, 4);
+        upstream.join().unwrap();
+    }
+}

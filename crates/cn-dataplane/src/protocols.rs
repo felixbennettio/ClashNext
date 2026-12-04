@@ -36,6 +36,7 @@ use tokio::{
     net::{TcpStream, UdpSocket},
 };
 use tokio_rustls::TlsConnector;
+use crate::vision::{self, RecordIo, VisionStream, VisionTls};
 use uuid::Uuid;
 pub(crate) trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
@@ -215,6 +216,17 @@ impl CompiledTls {
         roots: &RootCertStore,
         required_alpn: Option<&'static [u8]>,
     ) -> Result<Self, ConfigError> {
+        Self::compile(node_name, host, tls, roots, required_alpn, false)
+    }
+
+    fn compile(
+        node_name: &str,
+        host: &EndpointHost,
+        tls: &TlsOpts,
+        roots: &RootCertStore,
+        required_alpn: Option<&'static [u8]>,
+        only_tls13: bool,
+    ) -> Result<Self, ConfigError> {
         let prefix = format!("proxies[{node_name}].tls");
         if tls.skip_cert_verify {
             return Err(ConfigError::new(
@@ -244,8 +256,12 @@ impl CompiledTls {
             },
         };
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut client_cfg = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+        let builder = ClientConfig::builder_with_provider(provider);
+        let mut client_cfg = if only_tls13 {
+            builder.with_protocol_versions(&[&rustls::version::TLS13])
+        } else {
+            builder.with_safe_default_protocol_versions()
+        }
             .map_err(|_| ConfigError::new(&prefix, "invalid TLS protocol configuration"))?
             .with_root_certificates(roots.clone())
             .with_no_client_auth();
@@ -260,6 +276,9 @@ impl CompiledTls {
         } else if !tls.alpn.is_empty() {
             client_cfg.alpn_protocols = tls.alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
         }
+        if only_tls13 {
+            client_cfg.resumption = rustls::client::Resumption::disabled();
+        }
         Ok(Self {
             server_name,
             connector: TlsConnector::from(Arc::new(client_cfg)),
@@ -268,6 +287,13 @@ impl CompiledTls {
     }
 
     pub(crate) async fn wrap_stream(&self, stream: BoxStream) -> Result<BoxStream, DialFailure> {
+        Ok(Box::new(self.connect_io(stream).await?))
+    }
+
+    async fn connect_io<T: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: T,
+    ) -> Result<tokio_rustls::client::TlsStream<T>, DialFailure> {
         let tls = self
             .connector
             .connect(self.server_name.clone(), stream)
@@ -279,7 +305,7 @@ impl CompiledTls {
         if self.required_alpn.is_some() && tls.get_ref().1.alpn_protocol() != self.required_alpn {
             return Err(DialFailure::protocol());
         }
-        Ok(Box::new(tls))
+        Ok(tls)
     }
 }
 
@@ -1181,6 +1207,7 @@ pub struct VlessUpstream {
     endpoint: UpstreamEndpoint,
     uuid_bytes: [u8; 16],
     tls: Option<VlessTls>,
+    vision: bool,
     transport: CompiledStreamTransport,
     udp_enabled: bool,
     packet_encoding: VlessPacketEncoding,
@@ -1213,16 +1240,32 @@ impl VlessUpstream {
                 "expected VLESS outbound settings",
             ));
         };
-        if flow.as_deref().is_some_and(|f| !f.is_empty()) {
-            return Err(ConfigError::new(
-                format!("{prefix}.flow"),
-                "VLESS XTLS flow modes are not supported yet",
-            ));
-        }
+        let vision = match flow.as_deref() {
+            None | Some("") => false,
+            Some(vision::FLOW) => true,
+            Some(_) => {
+                return Err(ConfigError::new(
+                    format!("{prefix}.flow"),
+                    "unsupported VLESS flow",
+                ));
+            }
+        };
         let parsed_uuid = Uuid::parse_str(uuid)
             .map_err(|_| ConfigError::new(format!("{prefix}.uuid"), "invalid VLESS UUID"))?;
         let host = endpoint.host();
         let tls_opts = node.tls.as_ref().filter(|opts| opts.enabled);
+        if vision && (tls_opts.is_none() || !matches!(transport, TransportOpts::Tcp)) {
+            return Err(ConfigError::new(
+                format!("{prefix}.flow"),
+                "VLESS Vision requires TLS and TCP transport",
+            ));
+        }
+        if vision && node.udp {
+            return Err(ConfigError::new(
+                format!("{prefix}.udp"),
+                "VLESS Vision UDP is not supported yet",
+            ));
+        }
         if node.tls.as_ref().is_some_and(|opts| opts.reality.is_some())
             && (tls_opts.is_none() || !matches!(transport, TransportOpts::Tcp))
         {
@@ -1238,12 +1281,13 @@ impl VlessUpstream {
                 if opts.reality.is_some() {
                     return RealityTls::from_opts(&node.name, opts).map(VlessTls::Reality);
                 }
-                CompiledTls::from_opts_with_alpn(
+                CompiledTls::compile(
                     &node.name,
                     &host,
                     opts,
                     roots,
                     compiled_transport.required_alpn(),
+                    vision,
                 )
                 .map(VlessTls::Standard)
             })
@@ -1252,6 +1296,7 @@ impl VlessUpstream {
             endpoint,
             uuid_bytes: parsed_uuid.into_bytes(),
             tls,
+            vision,
             transport: compiled_transport,
             udp_enabled: node.udp,
             packet_encoding: *packet_encoding,
@@ -1300,6 +1345,28 @@ impl VlessUpstream {
         command: u8,
         target_wire: &[u8],
     ) -> Result<BoxStream, DialFailure> {
+        let mut header = Vec::with_capacity(1 + 16 + 1 + 1 + target_wire.len());
+        header.push(VLESS_VERSION);
+        header.extend_from_slice(&self.uuid_bytes);
+        if self.vision {
+            if command != VLESS_CMD_TCP {
+                return Err(DialFailure::protocol());
+            }
+            vision::append_addon(&mut header);
+            header.push(command);
+            header.extend_from_slice(target_wire);
+            vision::append_initial(&mut header, &self.uuid_bytes)
+                .map_err(|_| DialFailure::general())?;
+            let io = RecordIo::new(stream);
+            let mut tls = match &self.tls {
+                Some(VlessTls::Standard(tls)) => VisionTls::Standard(tls.connect_io(io).await?),
+                Some(VlessTls::Reality(tls)) => VisionTls::Reality(tls.connect_io(io).await?),
+                None => return Err(DialFailure::protocol()),
+            };
+            tls.write_all(&header).await.map_err(|_| DialFailure::general())?;
+            tls.flush().await.map_err(|_| DialFailure::general())?;
+            return Ok(Box::new(VisionStream::new(VlessStream::new(tls), self.uuid_bytes)));
+        }
         let stream = match &self.tls {
             Some(VlessTls::Standard(tls)) => tls.wrap_stream(stream).await?,
             Some(VlessTls::Reality(tls)) => tls.wrap_stream(stream).await?,
@@ -1307,9 +1374,6 @@ impl VlessUpstream {
         };
         let mut stream = self.transport.wrap_stream(stream).await?;
 
-        let mut header = Vec::with_capacity(1 + 16 + 1 + 1 + target_wire.len());
-        header.push(VLESS_VERSION);
-        header.extend_from_slice(&self.uuid_bytes);
         header.push(0x00); // Addons protobuf length = 0
         header.push(command);
         header.extend_from_slice(target_wire);
@@ -1331,12 +1395,16 @@ enum VlessReadState {
     Payload,
 }
 
-struct VlessStream<S> {
+pub(crate) struct VlessStream<S> {
     state: VlessReadState,
     inner: S,
 }
 
 impl<S> VlessStream<S> {
+    pub(crate) fn inner_mut(&mut self) -> &mut S {
+        &mut self.inner
+    }
+
     fn new(inner: S) -> Self {
         Self {
             state: VlessReadState::Header {

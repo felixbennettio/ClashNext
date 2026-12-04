@@ -1260,10 +1260,10 @@ impl VlessUpstream {
                 "VLESS Vision requires TLS and TCP transport",
             ));
         }
-        if vision && node.udp {
+        if vision && node.udp && !matches!(packet_encoding, VlessPacketEncoding::Xudp) {
             return Err(ConfigError::new(
-                format!("{prefix}.udp"),
-                "VLESS Vision UDP is not supported yet",
+                format!("{prefix}.packet-encoding"),
+                "VLESS Vision UDP requires XUDP packet encoding",
             ));
         }
         if node.tls.as_ref().is_some_and(|opts| opts.reality.is_some())
@@ -1316,12 +1316,16 @@ impl VlessUpstream {
         self.udp_enabled
     }
 
+    pub(crate) fn supports_udp_port(&self, port: u16) -> bool {
+        self.supports_udp() && (!self.vision || port != 443)
+    }
+
     pub(crate) async fn open_udp_over_stream(
         &self,
         stream: BoxStream,
         target: TargetAddr<'_>,
     ) -> Result<VlessUdp, DialFailure> {
-        if !self.supports_udp() {
+        if !self.supports_udp_port(target.port) {
             return Err(DialFailure::protocol());
         }
         let (command, destination, framing) = match self.packet_encoding {
@@ -1349,9 +1353,11 @@ impl VlessUpstream {
         header.push(VLESS_VERSION);
         header.extend_from_slice(&self.uuid_bytes);
         if self.vision {
-            if command != VLESS_CMD_TCP {
-                return Err(DialFailure::protocol());
-            }
+            let allow_raw = match command {
+                VLESS_CMD_TCP => true,
+                VLESS_CMD_MUX => false,
+                _ => return Err(DialFailure::protocol()),
+            };
             vision::append_addon(&mut header);
             header.push(command);
             header.extend_from_slice(target_wire);
@@ -1365,7 +1371,11 @@ impl VlessUpstream {
             };
             tls.write_all(&header).await.map_err(|_| DialFailure::general())?;
             tls.flush().await.map_err(|_| DialFailure::general())?;
-            return Ok(Box::new(VisionStream::new(VlessStream::new(tls), self.uuid_bytes)));
+            return Ok(Box::new(VisionStream::new(
+                VlessStream::new(tls),
+                self.uuid_bytes,
+                allow_raw,
+            )));
         }
         let stream = match &self.tls {
             Some(VlessTls::Standard(tls)) => tls.wrap_stream(stream).await?,

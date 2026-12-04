@@ -1014,7 +1014,7 @@ impl ProxyRuntime {
                         Vec::new(),
                     ))
                 }
-                RouteAction::Vless(upstream) if upstream.supports_udp() => {
+                RouteAction::Vless(upstream) if upstream.supports_udp_port(target.port) => {
                     let (stream, _, leases) = self
                         .open_endpoint_transport(policy, upstream.upstream_endpoint(), hop_num, false)
                         .await?;

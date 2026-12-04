@@ -1783,6 +1783,10 @@ rules: ['MATCH,h9']
                 "VLESS Vision requires TLS and TCP transport",
             ),
             (
+                "proxies:\n  - {name: edge, type: vless, server: 127.0.0.1, port: 443, uuid: a1b2c3d4-e5f6-47a8-9b0c-112233445566, flow: xtls-rprx-vision, tls: true, udp: true, packet-encoding: packetaddr}\nrules: ['MATCH,edge']",
+                "VLESS Vision UDP requires XUDP packet encoding",
+            ),
+            (
                 "proxies:\n  - {name: edge, type: socks5, server: 127.0.0.1, port: 1080, dialer-proxy: DIRECT}\nrules: ['MATCH,edge']",
                 "not DIRECT or REJECT",
             ),

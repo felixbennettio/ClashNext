@@ -193,3 +193,62 @@ fn recognizes_fragmented_server_hello_plus_application_record() {
     probe.observe(SERVER_APP);
     assert!(!probe.can_read_raw());
 }
+
+#[tokio::test]
+#[ignore = "run with CLASHNEXT_TEST_CN pointing to the built CLI"]
+async fn cli_proxy_forwards_vless_vision_xudp() {
+    timeout(Duration::from_secs(20), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let chain = issue_localhost_chain(NAME, [108; 32], [109; 32]);
+        let yaml =
+            profile(listener.local_addr().unwrap().port()).replace("udp: false", "udp: true");
+        let cli = CliProxy::start(&yaml, Some(&chain.ca_der)).await;
+        let id = *uuid::Uuid::parse_str(ID).unwrap().as_bytes();
+        let peer = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut tls = TlsAcceptor::from(chain.server_config())
+                .accept(socket)
+                .await
+                .unwrap();
+            let mut expected = vec![0];
+            expected.extend_from_slice(&id);
+            expected.extend_from_slice(b"\x12\x0a\x10xtls-rprx-vision\x03");
+            let mut received = vec![0; expected.len()];
+            tls.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, expected);
+            let mut uuid = [0; 16];
+            tls.read_exact(&mut uuid).await.unwrap();
+            assert_eq!(uuid, id);
+            assert_eq!(read_frame(&mut tls).await, (CONTINUE, Vec::new()));
+
+            const NEW: &[u8] = b"\0\x12\0\0\x01\x01\x02\0\x35\x02\x09echo.test\0\x05first";
+            assert_eq!(read_frame(&mut tls).await, (END, NEW.to_vec()));
+            let mut reply = vec![0, 0];
+            reply.extend_from_slice(&id);
+            peer_frame(&mut reply, CONTINUE, b"\0\x04\0");
+            peer_frame(&mut reply, END, b"\0\x02\x01\0\x03one");
+            tls.write_all(&reply).await.unwrap();
+            tls.flush().await.unwrap();
+        };
+        let client = async {
+            let (_control, relay) = cli.request(3, &[1, 0, 0, 0, 0, 0, 0]).await;
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            socket.connect(relay).await.unwrap();
+            let mut reply = [0; 64];
+            let send = b"\0\0\0\x03\x09echo.test\0\x35first";
+            assert_eq!(socket.send(send).await.unwrap(), send.len());
+            let n = socket.recv(&mut reply).await.unwrap();
+            assert_eq!(&reply[..n], b"\0\0\0\x03\x09echo.test\0\x35one");
+            let denied = b"\0\0\0\x03\x09echo.test\x01\xbbblocked";
+            assert_eq!(socket.send(denied).await.unwrap(), denied.len());
+            tokio::select! {
+                result = socket.recv(&mut reply) => panic!("unexpected UDP/443 reply: {result:?}"),
+                result = listener.accept() => panic!("UDP/443 dialed the relay: {result:?}"),
+                () = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+        };
+        tokio::join!(peer, client);
+    })
+    .await
+    .expect("Vision XUDP CLI peer deadline");
+}

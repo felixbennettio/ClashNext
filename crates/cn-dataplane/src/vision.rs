@@ -89,6 +89,7 @@ impl ReadState {
 pub(crate) struct VisionStream {
     tls: VlessStream<VisionTls>,
     uuid: [u8; 16],
+    allow_raw: bool,
     read: ReadState,
     server_tls: ServerTls,
     mode: Mode,
@@ -100,10 +101,11 @@ pub(crate) struct VisionStream {
 }
 
 impl VisionStream {
-    pub(crate) fn new(tls: VlessStream<VisionTls>, uuid: [u8; 16]) -> Self {
+    pub(crate) fn new(tls: VlessStream<VisionTls>, uuid: [u8; 16], allow_raw: bool) -> Self {
         Self {
             tls,
             uuid,
+            allow_raw,
             read: ReadState::Uuid {
                 bytes: [0; 16],
                 filled: 0,
@@ -173,6 +175,9 @@ impl AsyncRead for VisionStream {
                     if command > DIRECT {
                         return Poll::Ready(Err(invalid("unknown Vision padding command")));
                     }
+                    if command == DIRECT && !this.allow_raw {
+                        return Poll::Ready(Err(invalid("Vision XUDP requires outer TLS")));
+                    }
                     this.read = ReadState::Body {
                         command,
                         data: u16::from_be_bytes([data_hi, data_lo]).into(),
@@ -192,7 +197,9 @@ impl AsyncRead for VisionStream {
                         if bytes.is_empty() {
                             return Poll::Ready(Err(unexpected_eof()));
                         }
-                        this.server_tls.observe(bytes);
+                        if this.allow_raw {
+                            this.server_tls.observe(bytes);
+                        }
                         let received = bytes.len();
                         *data -= received;
                         output.advance(received);
@@ -269,12 +276,17 @@ impl AsyncWrite for VisionStream {
             return Poll::Ready(Ok(0));
         }
         let data = &input[..input.len().min(MAX_CONTENT)];
-        let (count, command) = match this.client_tls.application_end(data) {
-            Ok(Some(count)) if this.server_tls.tls13() => (count, DIRECT),
-            Ok(Some(count)) => (count, END),
-            Err(()) => (data.len(), END),
-            Ok(None) if this.probed + data.len() >= MAX_PROBE => (data.len(), END),
-            Ok(None) => (data.len(), CONTINUE),
+        let (count, command) = if this.allow_raw {
+            match this.client_tls.application_end(data) {
+                Ok(Some(count)) if this.server_tls.tls13() => (count, DIRECT),
+                Ok(Some(count)) => (count, END),
+                Err(()) => (data.len(), END),
+                Ok(None) if this.probed + data.len() >= MAX_PROBE => (data.len(), END),
+                Ok(None) => (data.len(), CONTINUE),
+            }
+        } else {
+            // XUDP carries datagrams, so end padding without dropping outer TLS.
+            (data.len(), END)
         };
         append_frame(&mut this.pending, command, &data[..count])?;
         this.probed += count;

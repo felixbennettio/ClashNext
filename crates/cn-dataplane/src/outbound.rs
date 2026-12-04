@@ -20,6 +20,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
 };
 use thiserror::Error;
 use tokio::{
@@ -481,7 +482,7 @@ pub(crate) enum RouteAction {
     Trojan(TrojanUpstream),
     Shadowsocks(ShadowsocksUpstream),
     Vless(VlessUpstream),
-    WireGuard(WireGuardOutbound),
+    WireGuard(WireGuardOutbound, Option<Arc<OutboundNode>>),
 }
 
 impl RouteAction {
@@ -493,7 +494,7 @@ impl RouteAction {
             Self::Trojan(u) => Some(u.upstream_endpoint()),
             Self::Shadowsocks(u) => Some(u.upstream_endpoint()),
             Self::Vless(u) => Some(u.upstream_endpoint()),
-            Self::WireGuard(u) => Some(u.upstream_endpoint()),
+            Self::WireGuard(u, _) => Some(u.upstream_endpoint()),
         }
     }
 
@@ -508,16 +509,17 @@ impl RouteAction {
             Self::Socks5(u) => u.supports_udp(),
             Self::Shadowsocks(u) => u.supports_udp(),
             Self::Trojan(u) => u.supports_udp(),
-            Self::WireGuard(u) => u.udp_enabled(),
+            Self::WireGuard(u, _) => u.udp_enabled(),
             Self::Http(_) | Self::Vless(_) => false,
         }
     }
 
     pub(crate) fn supports_wireguard_outer(&self) -> bool {
         // The outer peer needs one persistent, bidirectional UDP association.
-        // The Shadowsocks UDP helper currently opens a socket per exchange.
-        matches!(self, Self::Socks5(_) | Self::Trojan(_) | Self::WireGuard(_))
-            && self.supports_udp()
+        matches!(
+            self,
+            Self::Socks5(_) | Self::Trojan(_) | Self::Shadowsocks(_) | Self::WireGuard(..)
+        ) && self.supports_udp()
     }
 }
 
@@ -534,7 +536,7 @@ impl fmt::Debug for RouteAction {
                 .field(u.upstream_endpoint())
                 .finish(),
             Self::Vless(u) => f.debug_tuple("Vless").field(u.upstream_endpoint()).finish(),
-            Self::WireGuard(u) => f.debug_tuple("WireGuard").field(u.upstream_endpoint()).finish(),
+            Self::WireGuard(u, _) => f.debug_tuple("WireGuard").field(u.upstream_endpoint()).finish(),
         }
     }
 }
@@ -818,7 +820,7 @@ impl OutboundTable {
                 .upstream_endpoint()
                 .and_then(UpstreamEndpoint::detour_target)
             {
-                let wireguard_outer = matches!(action, RouteAction::WireGuard(_));
+                let wireguard_outer = matches!(action, RouteAction::WireGuard(..));
                 if !self.has_reachable_proxy_hop(via, 0, wireguard_outer) {
                     return Err(ConfigError::new(
                         format!("proxies[{name}].dialer-proxy"),
@@ -954,6 +956,56 @@ impl OutboundTable {
         Ok(())
     }
 
+    /// Replace only the WireGuard actors whose outer route can traverse this group.
+    /// Existing flows retain their actor handles from the previous policy snapshot.
+    pub(crate) fn refresh_wireguard_detours(&self, group: &str) -> Option<Self> {
+        let mut dependencies = HashMap::new();
+        let mut next = None;
+        for (name, action) in &self.nodes {
+            let RouteAction::WireGuard(_, Some(config)) = action else {
+                continue;
+            };
+            if self.detour_depends_on_group(name, group, &mut dependencies) {
+                let upstream = WireGuardOutbound::from_node(config)
+                    .expect("WireGuard node was validated when the policy was compiled");
+                next.get_or_insert_with(|| self.clone()).nodes.insert(
+                    name.clone(),
+                    RouteAction::WireGuard(upstream, Some(Arc::clone(config))),
+                );
+            }
+        }
+        next
+    }
+
+    fn detour_depends_on_group<'a>(
+        &'a self,
+        target: &'a str,
+        changed_group: &str,
+        memo: &mut HashMap<&'a str, bool>,
+    ) -> bool {
+        if target == changed_group {
+            return true;
+        }
+        if let Some(&cached) = memo.get(target) {
+            return cached;
+        }
+        // Policy compilation rejects cycles across both kinds of edge.
+        let depends = if let Some(group) = self.groups.get(target) {
+            group
+                .members
+                .iter()
+                .any(|member| self.detour_depends_on_group(member, changed_group, memo))
+        } else {
+            self.nodes
+                .get(target)
+                .and_then(RouteAction::upstream_endpoint)
+                .and_then(UpstreamEndpoint::detour_target)
+                .is_some_and(|(via, _)| self.detour_depends_on_group(via, changed_group, memo))
+        };
+        memo.insert(target, depends);
+        depends
+    }
+
     pub(crate) fn describe_proxies(
         &self,
         selections: &BTreeMap<String, String>,
@@ -973,7 +1025,7 @@ impl OutboundTable {
                 RouteAction::Trojan(_) => "Trojan",
                 RouteAction::Shadowsocks(_) => "Shadowsocks",
                 RouteAction::Vless(_) => "Vless",
-                RouteAction::WireGuard(_) => "WireGuard",
+                RouteAction::WireGuard(..) => "WireGuard",
             };
             let udp = action.supports_udp();
             if let Some(ns) = snap.nodes.get(name) {
@@ -1406,7 +1458,12 @@ fn compile_node(node: &OutboundNode, roots: &RootCertStore) -> Result<RouteActio
             Ok(RouteAction::Vless(VlessUpstream::from_node(node, roots)?))
         }
         OutboundSettings::WireGuard { .. } => {
-            Ok(RouteAction::WireGuard(WireGuardOutbound::from_node(node)?))
+            let upstream = WireGuardOutbound::from_node(node)?;
+            let config = upstream
+                .upstream_endpoint()
+                .detour_target()
+                .map(|_| Arc::new(node.clone()));
+            Ok(RouteAction::WireGuard(upstream, config))
         }
         _ => Err(ConfigError::new(
             format!("proxies[{}].type", node.name),

@@ -2,7 +2,7 @@
 
 use crate::{
     clash::{validate_outbounds, ImportError},
-    export::{export_tuic_credentials, ExportError},
+    export::{export_tuic_credentials, validate_anytls_export, ExportError},
     model::*,
 };
 use ipnet::IpNet;
@@ -380,6 +380,99 @@ fn parse_singbox_tls(f: &mut JsonFields, mandatory: bool) -> ImportResult<Option
     }))
 }
 
+fn parse_anytls_singbox_tls(f: &mut JsonFields) -> ImportResult<TlsOpts> {
+    let mut tls = JsonFields {
+        path: format!("{}.tls", f.path),
+        map: f.required("tls")?,
+    };
+    if !tls.optional::<bool>("enabled")?.unwrap_or(false) {
+        return Err(import_err(&tls.path, "AnyTLS requires enabled TLS"));
+    }
+    if tls.optional::<bool>("insecure")?.unwrap_or(false) {
+        return Err(import_err(
+            format!("{}.insecure", tls.path),
+            "AnyTLS requires TLS certificate verification",
+        ));
+    }
+    let opts = TlsOpts {
+        enabled: true,
+        sni: tls
+            .optional::<String>("server_name")?
+            .filter(|name| !name.is_empty()),
+        alpn: tls
+            .optional::<OneOrMany<String>>("alpn")?
+            .map(OneOrMany::into_vec)
+            .unwrap_or_default(),
+        ..Default::default()
+    };
+    tls.finish()?;
+    Ok(opts)
+}
+
+// Accept Go duration components when the total is a bounded whole number of seconds.
+fn anytls_duration_secs(raw: &str) -> Option<u32> {
+    const SECOND: u128 = 1_000_000_000;
+    let mut remaining = raw.strip_prefix('+').unwrap_or(raw);
+    if remaining == "0" {
+        return Some(0);
+    }
+    if remaining.is_empty() {
+        return None;
+    }
+    let mut nanos = 0u128;
+    while !remaining.is_empty() {
+        let number_end = remaining.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+        let (number, units) = remaining.split_at(number_end);
+        let unit_end = units
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(units.len());
+        let (unit, rest) = units.split_at(unit_end);
+        remaining = rest;
+        let scale = match unit {
+            "ns" => 1,
+            "us" | "µs" | "μs" => 1_000,
+            "ms" => 1_000_000,
+            "s" => SECOND,
+            "m" => 60 * SECOND,
+            "h" => 3600 * SECOND,
+            _ => return None,
+        };
+        let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+        if whole.is_empty() && fraction.is_empty() {
+            return None;
+        }
+        if !whole.is_empty() {
+            nanos = nanos.checked_add(whole.parse::<u128>().ok()?.checked_mul(scale)?)?;
+        }
+        let fraction = fraction.trim_end_matches('0');
+        if !fraction.is_empty() {
+            let denominator = 10u128.checked_pow(u32::try_from(fraction.len()).ok()?)?;
+            let scaled = fraction.parse::<u128>().ok()?.checked_mul(scale)?;
+            if scaled % denominator != 0 {
+                return None;
+            }
+            nanos = nanos.checked_add(scaled / denominator)?;
+        }
+    }
+    if nanos % SECOND != 0 {
+        return None;
+    }
+    u32::try_from(nanos / SECOND).ok()
+}
+
+fn parse_anytls_singbox_duration(f: &mut JsonFields, key: &str) -> ImportResult<Option<u32>> {
+    f.optional::<String>(key)?
+        .map(|raw| {
+            anytls_duration_secs(&raw).ok_or_else(|| {
+                import_err(
+                    format!("{}.{key}", f.path),
+                    "expected a nonnegative duration in whole seconds within the u32 range",
+                )
+            })
+        })
+        .transpose()
+}
+
 fn parse_singbox_transport(f: &mut JsonFields) -> ImportResult<TransportOpts> {
     let Some(map) = f.optional::<Map<String, Value>>("transport")? else {
         return Ok(TransportOpts::Tcp);
@@ -440,6 +533,12 @@ fn parse_singbox_node(
     let mptcp = f.optional::<bool>("tcp_multi_path")?.unwrap_or(false);
     let net_mode = f.optional::<String>("network")?;
     let mut udp = match net_mode.as_deref() {
+        Some(_) if kind == "anytls" => {
+            return Err(import_err(
+                format!("{}.network", f.path),
+                "Sing-box AnyTLS has no network option",
+            ))
+        }
         None if kind == "ssh" => false,
         Some("udp" | "tcp_and_udp") if kind == "ssh" => {
             return Err(import_err(
@@ -539,7 +638,37 @@ fn parse_singbox_node(
             let password = f.text("password")?;
             let tls = parse_singbox_tls(f, true)?;
             let transport = parse_singbox_transport(f)?;
-            (OutboundSettings::Trojan { password, transport }, tls)
+            (
+                OutboundSettings::Trojan {
+                    password,
+                    transport,
+                },
+                tls,
+            )
+        }
+        "anytls" => {
+            if f.optional::<Value>("padding_scheme")?.is_some() {
+                return Err(import_err(
+                    format!("{}.padding_scheme", f.path),
+                    "padding_scheme is only a Sing-box AnyTLS inbound option",
+                ));
+            }
+            (
+                OutboundSettings::AnyTls {
+                    password: f.text("password")?,
+                    padding_scheme: Vec::new(),
+                    idle_session_check_interval_secs: parse_anytls_singbox_duration(
+                        f,
+                        "idle_session_check_interval",
+                    )?,
+                    idle_session_timeout_secs: parse_anytls_singbox_duration(
+                        f,
+                        "idle_session_timeout",
+                    )?,
+                    min_idle_session: f.optional("min_idle_session")?,
+                },
+                Some(parse_anytls_singbox_tls(f)?),
+            )
         }
         "vmess" => {
             let uuid = f.text("uuid")?;
@@ -900,6 +1029,7 @@ fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, Expor
         OutboundSettings::Trojan { .. }
             | OutboundSettings::Hysteria2 { .. }
             | OutboundSettings::Tuic { .. }
+            | OutboundSettings::AnyTls { .. }
     );
     let mut m = Map::new();
     let (kind, tls_allowed) = match &node.settings {
@@ -1005,6 +1135,38 @@ fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, Expor
                 m.insert("transport".into(), tr);
             }
             ("trojan", true)
+        }
+        OutboundSettings::AnyTls {
+            password,
+            padding_scheme,
+            idle_session_check_interval_secs,
+            idle_session_timeout_secs,
+            min_idle_session,
+        } => {
+            validate_anytls_export(node, password, padding_scheme, &prefix, "padding_scheme")?;
+            if !node.udp {
+                return Err(ExportError::new(
+                    format!("{prefix}.network"),
+                    "Sing-box AnyTLS cannot disable UDP relay",
+                ));
+            }
+            m.insert("password".into(), Value::String(password.clone()));
+            if let Some(interval) = idle_session_check_interval_secs {
+                m.insert(
+                    "idle_session_check_interval".into(),
+                    Value::String(format!("{interval}s")),
+                );
+            }
+            if let Some(timeout) = idle_session_timeout_secs {
+                m.insert(
+                    "idle_session_timeout".into(),
+                    Value::String(format!("{timeout}s")),
+                );
+            }
+            if let Some(min) = min_idle_session {
+                m.insert("min_idle_session".into(), Value::from(*min));
+            }
+            ("anytls", true)
         }
         OutboundSettings::Vmess {
             uuid,
@@ -1391,6 +1553,200 @@ fn export_singbox_rule(rule: &RuleSpec, index: usize) -> Result<Value, ExportErr
 mod tests {
     use super::*;
     use crate::{clash::import_clash_yaml, export::export_clash_yaml};
+
+    const ANYTLS_CLASH: &str = "\
+proxies:
+  - name: edge
+    type: anytls
+    server: 192.0.2.1
+    port: 443
+    password: fixture-password
+";
+
+    fn anytls_singbox_outbound() -> Value {
+        json!({
+            "type": "anytls", "tag": "edge", "server": "192.0.2.1", "server_port": 443,
+            "password": "fixture-password", "tls": {"enabled": true}
+        })
+    }
+
+    #[test]
+    fn anytls_round_trips_verified_tls_udp_idle_settings_and_detour() {
+        let clash = format!(
+            "{ANYTLS_CLASH}    udp: true
+    sni: edge.example
+    alpn: [h2]
+    dialer-proxy: DIRECT
+    idle-session-check-interval: 30
+    idle-session-timeout: 90
+    min-idle-session: 2
+"
+        );
+        let profile = import_clash_yaml(&clash).unwrap();
+        let node = profile.find_node("edge").unwrap();
+        assert_eq!(node.kind(), ProtocolKind::AnyTls);
+        assert_eq!(node.engine_tier(), EngineTier::RustNative);
+        assert!(node.udp);
+        assert_eq!(node.dialer_proxy.as_deref(), Some("DIRECT"));
+        assert_eq!(
+            node.tls,
+            Some(TlsOpts {
+                enabled: true,
+                sni: Some("edge.example".into()),
+                alpn: vec!["h2".into()],
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            node.settings,
+            OutboundSettings::AnyTls {
+                password: "fixture-password".into(),
+                padding_scheme: Vec::new(),
+                idle_session_check_interval_secs: Some(30),
+                idle_session_timeout_secs: Some(90),
+                min_idle_session: Some(2),
+            }
+        );
+
+        let encoded = export_singbox_json(&profile).unwrap();
+        let mut doc: Value = serde_json::from_str(&encoded).unwrap();
+        let outbound = &mut doc["outbounds"][2];
+        assert_eq!(outbound["type"], "anytls");
+        assert_eq!(outbound["detour"], "DIRECT");
+        assert!(outbound.get("network").is_none());
+        assert_eq!(outbound["idle_session_check_interval"], "30s");
+        assert_eq!(outbound["idle_session_timeout"], "90s");
+        outbound["idle_session_check_interval"] = json!("30000ms");
+        outbound["idle_session_timeout"] = json!("1m30s");
+
+        let converted = import_singbox_json(&doc.to_string()).unwrap();
+        assert_eq!(converted.find_node("edge"), Some(node));
+        let exported = export_clash_yaml(&converted).unwrap();
+        assert_eq!(
+            import_clash_yaml(&exported).unwrap().find_node("edge"),
+            Some(node)
+        );
+    }
+
+    #[test]
+    fn anytls_defaults_and_legacy_ir_stay_compatible() {
+        let clash = import_clash_yaml(ANYTLS_CLASH).unwrap();
+        let singbox =
+            import_singbox_json(&json!({"outbounds": [anytls_singbox_outbound()]}).to_string())
+                .unwrap();
+        let node = clash.find_node("edge").unwrap();
+        assert!(!node.udp);
+        assert!(singbox.find_node("edge").unwrap().udp);
+        let legacy = json!({
+            "protocol": "any-tls", "password": "fixture-password", "padding_scheme": []
+        });
+        assert_eq!(
+            serde_json::from_value::<OutboundSettings>(legacy.clone()).unwrap(),
+            node.settings
+        );
+        assert_eq!(serde_json::to_value(&node.settings).unwrap(), legacy);
+        assert_eq!(
+            export_singbox_json(&clash).unwrap_err().path,
+            "nodes[2].network"
+        );
+        let exported = export_clash_yaml(&clash).unwrap();
+        assert_eq!(
+            import_clash_yaml(&exported).unwrap().find_node("edge"),
+            Some(node)
+        );
+    }
+
+    #[test]
+    fn anytls_import_rejects_unrepresentable_options() {
+        for (option, path) in [
+            ("tls: false", "proxies[0]"),
+            ("skip-cert-verify: true", "proxies[0].skip-cert-verify"),
+            ("client-fingerprint: chrome", "proxies[0]"),
+            ("network: ws", "proxies[0].network"),
+            ("padding-scheme: [stop=4]", "proxies[0].padding-scheme"),
+            (
+                "idle-session-timeout: -1",
+                "proxies[0].idle-session-timeout",
+            ),
+            ("min-idle-session: 256", "proxies[0].min-idle-session"),
+        ] {
+            let err = import_clash_yaml(&format!("{ANYTLS_CLASH}    {option}\n")).unwrap_err();
+            assert_eq!(err.path, path, "{option}");
+            assert!(!err.to_string().contains("fixture-password"));
+        }
+        for (field, value, suffix) in [
+            ("password", json!(""), ".password"),
+            ("tls", json!({}), ".tls"),
+            ("tls", json!({"enabled": false}), ".tls"),
+            (
+                "tls",
+                json!({"enabled": true, "insecure": true}),
+                ".tls.insecure",
+            ),
+            (
+                "tls",
+                json!({"enabled": true, "utls": {"enabled": true}}),
+                ".tls",
+            ),
+            ("network", json!("tcp"), ".network"),
+            ("transport", json!({"type": "ws"}), ""),
+            ("padding_scheme", json!(["stop=4"]), ".padding_scheme"),
+            (
+                "idle_session_timeout",
+                json!("1.5s"),
+                ".idle_session_timeout",
+            ),
+            (
+                "idle_session_timeout",
+                json!("4294967296s"),
+                ".idle_session_timeout",
+            ),
+            ("min_idle_session", json!(256), ".min_idle_session"),
+        ] {
+            let mut outbound = anytls_singbox_outbound();
+            outbound[field] = value;
+            let err =
+                import_singbox_json(&json!({"outbounds": [outbound]}).to_string()).unwrap_err();
+            assert_eq!(err.path, format!("outbounds[0]{suffix}"), "{field}");
+            assert!(!err.to_string().contains("fixture-password"));
+        }
+    }
+
+    #[test]
+    fn anytls_export_rejects_missing_tls_insecure_tls_and_custom_padding() {
+        let profile = import_clash_yaml(&format!("{ANYTLS_CLASH}    udp: true\n")).unwrap();
+        for (clash_field, singbox_field) in [
+            ("tls", "tls"),
+            ("insecure", "tls"),
+            ("padding-scheme", "padding_scheme"),
+        ] {
+            let mut invalid = profile.clone();
+            let node = invalid.nodes.last_mut().unwrap();
+            match clash_field {
+                "tls" => node.tls = None,
+                "insecure" => node.tls.as_mut().unwrap().skip_cert_verify = true,
+                _ => {
+                    let OutboundSettings::AnyTls { padding_scheme, .. } = &mut node.settings else {
+                        unreachable!();
+                    };
+                    padding_scheme.push("stop=4".into());
+                }
+            }
+            let clash_path = if clash_field == "insecure" {
+                "tls"
+            } else {
+                clash_field
+            };
+            assert_eq!(
+                export_clash_yaml(&invalid).unwrap_err().path,
+                format!("proxies[0].{clash_path}")
+            );
+            assert_eq!(
+                export_singbox_json(&invalid).unwrap_err().path,
+                format!("nodes[2].{singbox_field}")
+            );
+        }
+    }
 
     const TUIC_CLASH: &str = "\
 proxies:

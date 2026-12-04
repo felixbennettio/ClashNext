@@ -70,7 +70,7 @@ impl CliProxy {
         proxy
     }
 
-    async fn request(&self, command: u8, address: &[u8]) -> (TcpStream, SocketAddr) {
+    pub(super) async fn request(&self, command: u8, address: &[u8]) -> (TcpStream, SocketAddr) {
         let mut stream = TcpStream::connect(self.address).await.unwrap();
         stream.write_all(&[5, 1, 0]).await.unwrap();
         let mut greeting = [0; 2];

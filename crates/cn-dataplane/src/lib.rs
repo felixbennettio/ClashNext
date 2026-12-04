@@ -10,6 +10,7 @@
 //! verbatim and never fall back to `DIRECT` unless `DIRECT` is explicitly
 //! configured as a group member.
 
+mod anytls;
 #[cfg(test)]
 mod cli_test_support;
 pub mod controller;

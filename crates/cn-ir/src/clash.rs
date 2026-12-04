@@ -247,6 +247,27 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
             password: f.text("password")?,
             transport: transport(&mut f)?,
         },
+        "anytls" => {
+            if f.optional::<String>("network")?.is_some_and(|v| v != "tcp") {
+                return Err(error(
+                    format!("{}.network", f.path),
+                    "AnyTLS requires TCP transport",
+                ));
+            }
+            if f.optional::<Value>("padding-scheme")?.is_some() {
+                return Err(error(
+                    format!("{}.padding-scheme", f.path),
+                    "custom client padding is not a Mihomo AnyTLS option",
+                ));
+            }
+            OutboundSettings::AnyTls {
+                password: f.text("password")?,
+                padding_scheme: Vec::new(),
+                idle_session_check_interval_secs: f.optional("idle-session-check-interval")?,
+                idle_session_timeout_secs: f.optional("idle-session-timeout")?,
+                min_idle_session: f.optional("min-idle-session")?,
+            }
+        }
         "hysteria2" => {
             let obfs = f.optional::<String>("obfs")?;
             let obfs_password = f.optional::<String>("obfs-password")?;
@@ -300,6 +321,21 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
         }
     };
     let tls = match kind.as_str() {
+        "anytls" => {
+            let t = tls(&mut f, true)?;
+            if let Some(opts) = &t {
+                if opts.skip_cert_verify {
+                    return Err(error(
+                        format!("{}.skip-cert-verify", f.path),
+                        "AnyTLS requires TLS certificate verification",
+                    ));
+                }
+                if opts.utls_fingerprint.is_some() || opts.reality.is_some() {
+                    return Err(error(&f.path, "AnyTLS does not support uTLS or REALITY"));
+                }
+            }
+            t
+        }
         "trojan" | "hysteria2" | "tuic" => tls(&mut f, true)?,
         "http" | "socks5" | "vmess" | "vless" => tls(&mut f, false)?,
         _ => None,

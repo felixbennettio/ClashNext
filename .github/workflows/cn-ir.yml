@@ -20,6 +20,8 @@ jobs:
         run: |
           rustup toolchain install 1.82.0 --profile minimal
           cargo +stable generate-lockfile
+          # ICU 2.0 allows transitive releases that require Rust 1.83.
+          cargo +stable update -p idna_adapter --precise 1.2.0
           cargo +1.82.0 check --workspace --locked
   apple-core:
     name: Apple / ${{ matrix.target }}

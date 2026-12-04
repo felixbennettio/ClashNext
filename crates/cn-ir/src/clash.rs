@@ -334,10 +334,21 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
                 transport,
             }
         }
-        "vless" => OutboundSettings::Vless {
-            uuid: f.text("uuid")?,
-            flow: f.optional("flow")?,
-            transport: transport(&mut f)?,
+        "vless" => {
+            let legacy_packet_addr = f.optional::<bool>("packet-addr")?.unwrap_or(false);
+            let legacy_xudp = f.optional::<bool>("xudp")?.unwrap_or(false);
+            let packet_encoding = match f.optional::<String>("packet-encoding")?.as_deref() {
+                Some("packetaddr" | "packet") => VlessPacketEncoding::PacketAddr,
+                None | Some("" | "xudp") if legacy_packet_addr && !legacy_xudp => VlessPacketEncoding::PacketAddr,
+                None | Some("" | "xudp") => VlessPacketEncoding::Xudp,
+                Some(_) => return Err(error(format!("{}.packet-encoding", f.path), "unsupported VLESS packet encoding")),
+            };
+            OutboundSettings::Vless {
+                uuid: f.text("uuid")?,
+                flow: f.optional("flow")?,
+                packet_encoding,
+                transport: transport(&mut f)?,
+            }
         },
         "wireguard" => OutboundSettings::WireGuard {
             private_key: f.text("private-key")?,

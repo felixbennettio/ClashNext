@@ -488,10 +488,20 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
         OutboundSettings::Vless {
             uuid,
             flow,
+            packet_encoding,
             transport,
         } => {
             put(&mut m, "type", "vless");
             put(&mut m, "uuid", uuid.clone());
+            match packet_encoding {
+                VlessPacketEncoding::Xudp => put(&mut m, "packet-encoding", "xudp"),
+                VlessPacketEncoding::PacketAddr => put(&mut m, "packet-encoding", "packetaddr"),
+                VlessPacketEncoding::Fixed if node.udp => return Err(ExportError::new(
+                    format!("{prefix}.packet-encoding"),
+                    "Mihomo VLESS cannot encode fixed-destination UDP without XUDP",
+                )),
+                VlessPacketEncoding::Fixed => (),
+            }
             if let Some(fl) = flow {
                 put(&mut m, "flow", fl.clone());
             }

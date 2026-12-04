@@ -32,6 +32,7 @@ mod tuic;
 pub mod tun;
 mod tun_udp;
 pub mod udp;
+mod vless_udp;
 mod vmess;
 mod wg_outbound;
 pub mod ws;

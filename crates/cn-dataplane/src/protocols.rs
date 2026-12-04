@@ -5,12 +5,13 @@ use crate::{
     map_connect_error,
     outbound::{ConfigError, DialFailure, TargetAddr, TargetHost},
     shadowtls::ShadowTls,
+    vless_udp::VlessUdp,
     telemetry::FailureKind,
     ws::CompiledStreamTransport,
     Reply,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use cn_ir::model::{OutboundNode, OutboundSettings, TlsOpts};
+use cn_ir::model::{OutboundNode, OutboundSettings, TlsOpts, VlessPacketEncoding};
 use md5::{Digest as _, Md5};
 use ring::{
     aead::{
@@ -51,6 +52,8 @@ pub(crate) const UDP_BUFFER_LEN: usize = 65_535;
 
 const VLESS_VERSION: u8 = 0x00;
 const VLESS_CMD_TCP: u8 = 0x01;
+const VLESS_CMD_UDP: u8 = 0x02;
+const VLESS_CMD_MUX: u8 = 0x03;
 const VLESS_ATYP_IPV4: u8 = 0x01;
 const VLESS_ATYP_DOMAIN: u8 = 0x02;
 const VLESS_ATYP_IPV6: u8 = 0x03;
@@ -1172,6 +1175,8 @@ pub struct VlessUpstream {
     uuid_bytes: [u8; 16],
     tls: Option<CompiledTls>,
     transport: CompiledStreamTransport,
+    udp_enabled: bool,
+    packet_encoding: VlessPacketEncoding,
 }
 
 impl VlessUpstream {
@@ -1192,6 +1197,7 @@ impl VlessUpstream {
         let OutboundSettings::Vless {
             uuid,
             flow,
+            packet_encoding,
             transport,
         } = &node.settings
         else {
@@ -1228,6 +1234,8 @@ impl VlessUpstream {
             uuid_bytes: parsed_uuid.into_bytes(),
             tls,
             transport: compiled_transport,
+            udp_enabled: node.udp,
+            packet_encoding: *packet_encoding,
         })
     }
 
@@ -1237,7 +1245,37 @@ impl VlessUpstream {
         target: TargetAddr<'_>,
     ) -> Result<BoxStream, DialFailure> {
         let target_wire = encode_vless_target(target)?;
-        let stream: BoxStream = match &self.tls {
+        self.open_request(stream, VLESS_CMD_TCP, &target_wire).await
+    }
+
+    pub(crate) fn supports_udp(&self) -> bool {
+        self.udp_enabled && self.packet_encoding != VlessPacketEncoding::PacketAddr
+    }
+
+    pub(crate) async fn open_udp_over_stream(
+        &self,
+        stream: BoxStream,
+        target: TargetAddr<'_>,
+    ) -> Result<VlessUdp, DialFailure> {
+        if !self.supports_udp() {
+            return Err(DialFailure::protocol());
+        }
+        let target_wire = encode_vless_target(target)?;
+        let (stream, xudp_target) = match self.packet_encoding {
+            VlessPacketEncoding::Fixed => (self.open_request(stream, VLESS_CMD_UDP, &target_wire).await?, None),
+            VlessPacketEncoding::Xudp => (self.open_request(stream, VLESS_CMD_MUX, &[]).await?, Some(target_wire)),
+            VlessPacketEncoding::PacketAddr => return Err(DialFailure::protocol()),
+        };
+        Ok(VlessUdp::new(stream, xudp_target))
+    }
+
+    async fn open_request(
+        &self,
+        stream: BoxStream,
+        command: u8,
+        target_wire: &[u8],
+    ) -> Result<BoxStream, DialFailure> {
+        let stream = match &self.tls {
             Some(tls) => tls.wrap_stream(stream).await?,
             None => stream,
         };
@@ -1247,9 +1285,8 @@ impl VlessUpstream {
         header.push(VLESS_VERSION);
         header.extend_from_slice(&self.uuid_bytes);
         header.push(0x00); // Addons protobuf length = 0
-        header.push(VLESS_CMD_TCP);
-        header.extend_from_slice(&target_wire);
-
+        header.push(command);
+        header.extend_from_slice(target_wire);
         stream.write_all(&header).await.map_err(|_| DialFailure {
             reply: Reply::GeneralFailure,
             kind: FailureKind::GeneralFailure,

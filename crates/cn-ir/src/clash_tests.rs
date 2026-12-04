@@ -310,7 +310,7 @@ fn xhttp_clash_keeps_host_path_and_mode() {
      uuid: 19d7b1e7-9441-44fa-a2bb-c917027b8d9b, tls: true, network: xhttp,
      xhttp-opts: {host: cdn.test, path: '/route?source=ci', mode: stream-one}}
 rules: ['MATCH,edge']";
-    for mode in ["stream-one", "stream-up"] {
+    for mode in ["stream-one", "stream-up", "packet-up", "auto"] {
         let profile = import_clash_yaml(&yaml.replace("stream-one", mode)).unwrap();
         let exported = crate::export::export_clash_yaml(&profile).unwrap();
         let restored = import_clash_yaml(&exported).unwrap();

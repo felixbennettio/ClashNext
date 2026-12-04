@@ -184,3 +184,39 @@ async fn cli_proxy_forwards_grpc_trojan_udp() {
    .await
    .expect("Trojan over gRPC UDP CLI peer deadline");
 }
+
+#[tokio::test]
+#[ignore = "requires the built cn binary (desktop CLI workflow)"]
+async fn cli_proxy_forwards_grpc_vless_with_default_singbox_service() {
+    timeout(Duration::from_secs(20), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let chain = issue_localhost_chain(NAME, [83; 32], [84; 32]);
+        let mut tls = chain.server_config().as_ref().clone();
+        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(tls));
+        let profile = serde_json::json!({
+            "outbounds": [{"type": "vless", "tag": "edge", "server": "127.0.0.1",
+                "server_port": port, "uuid": UUID, "tls": {"enabled": true, "server_name": NAME},
+                "transport": {"type": "grpc"}}],
+            "route": {"final": "edge"}
+        });
+        let cli =
+            CliProxy::start_with_format(&profile.to_string(), "singbox", Some(&chain.ca_der)).await;
+        let peer = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(socket).await.unwrap();
+            let mut tunnel = accept_test_tunnel(tls, NAME, "").await;
+            let mut expected = vec![0];
+            expected.extend_from_slice(Uuid::parse_str(UUID).unwrap().as_bytes());
+            expected.extend_from_slice(b"\0\x01\0\x35\x02\x09echo.testtcp ping");
+            let mut request = vec![0; expected.len()];
+            tunnel.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, expected);
+            tunnel.write_all(b"\0\0tcp pong").await.unwrap();
+        };
+        tokio::join!(peer, cli.check_tcp("echo.test", 53));
+    })
+    .await
+    .expect("Sing-box gRPC default service CLI deadline");
+}

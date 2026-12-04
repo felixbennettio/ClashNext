@@ -588,7 +588,7 @@ fn parse_singbox_transport(
             }
         }
         "grpc" => TransportOpts::Grpc {
-            service_name: tr.text("service_name")?,
+            service_name: tr.optional("service_name")?.unwrap_or_default(),
         },
         "httpupgrade" => TransportOpts::HttpUpgrade {
             path: tr.optional::<String>("path")?.unwrap_or_else(|| "/".into()),

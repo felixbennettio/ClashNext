@@ -1744,8 +1744,8 @@ rules: ['MATCH,h9']
                 "numeric IP address",
             ),
             (
-                "proxies:\n  - {name: edge, type: socks4, server: 127.0.0.1, port: 1080}\nrules: ['MATCH,edge']",
-                "only SOCKS5",
+                "proxies:\n  - {name: edge, type: socks4, server: 127.0.0.1, port: 1080, udp: true}\nrules: ['MATCH,edge']",
+                "require plain TCP",
             ),
             (
                 "proxies:\n  - {name: edge, type: socks5, server: 127.0.0.1, port: 1080, tls: true}\nrules: ['MATCH,edge']",

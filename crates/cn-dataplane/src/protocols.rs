@@ -1815,6 +1815,7 @@ mod shadowsocks_udp_tests {
                 cipher,
                 master_key: Arc::from(evp_bytes_to_key(b"test-password", cipher.key_len())),
                 udp_enabled: true,
+                shadowtls: None,
             };
             let target = "192.0.2.1:51820".parse().unwrap();
             let session = upstream.open_udp_session(target).await.unwrap();

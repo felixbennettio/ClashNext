@@ -48,3 +48,5 @@ uuid.workspace = true
 
 [dev-dependencies]
 boringtun.workspace = true
+# Enable the upstream classic AEAD server for the ShadowTLS test peer.
+shadowsocks = { version = "=1.22.0", default-features = false, features = ["aead-cipher"] }

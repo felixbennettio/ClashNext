@@ -20,3 +20,12 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo +stable test -p cn --tests
+      - name: Run protocol peers against cn proxy
+        shell: bash
+        run: |
+          cargo +stable build -p cn --bin cn
+          export CLASHNEXT_TEST_CN=target/debug/cn
+          if [ "$RUNNER_OS" = Windows ]; then
+            export CLASHNEXT_TEST_CN=target/debug/cn.exe
+          fi
+          cargo +stable test -p cn-dataplane --lib cli_proxy_forwards -- --ignored

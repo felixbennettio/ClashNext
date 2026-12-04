@@ -39,7 +39,10 @@ fn node(peer: SocketAddr, obfs: Option<&str>) -> OutboundNode {
 
 fn peer(datagrams: bool) -> (Endpoint, RootCertStore) {
     let chain = cn_dns::test_pki::issue_localhost_chain(TEST_NAME, [1; 32], [2; 32]);
-    let roots = chain.root_store();
+    (peer_with_chain(datagrams, &chain), chain.root_store())
+}
+
+fn peer_with_chain(datagrams: bool, chain: &cn_dns::test_pki::TestCertChain) -> Endpoint {
     let mut tls = (*chain.server_config()).clone();
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let mut server =
@@ -47,10 +50,7 @@ fn peer(datagrams: bool) -> (Endpoint, RootCertStore) {
     let mut transport = quinn::TransportConfig::default();
     transport.datagram_receive_buffer_size(datagrams.then_some(256 * 1024));
     server.transport_config(Arc::new(transport));
-    (
-        Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap(),
-        roots,
-    )
+    Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap()
 }
 
 async fn authenticate(
@@ -426,4 +426,46 @@ fn rejects_unsupported_configuration() {
         *port_hopping = Some("1234-1235".to_string());
     }
     check(&config, ".ports");
+}
+
+#[tokio::test]
+#[ignore = "requires the built cn binary (desktop CLI workflow)"]
+async fn cli_proxy_forwards_hysteria2_tcp_and_udp() {
+    use crate::cli_test_support::CliProxy;
+
+    timeout(Duration::from_secs(20), async {
+        let chain = cn_dns::test_pki::issue_localhost_chain(TEST_NAME, [1; 32], [2; 32]);
+        let peer = peer_with_chain(true, &chain);
+        let obfs_socket = TokioUdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = obfs_socket.local_addr().unwrap().port();
+        let _relay = Task(tokio::spawn(salamander_relay(obfs_socket, peer.local_addr().unwrap())));
+        let yaml = format!(
+            "proxies:\n  - {{name: edge, type: hysteria2, server: 127.0.0.1, port: {port}, sni: {TEST_NAME}, password: {AUTH}, obfs: salamander, obfs-password: {OBFS}}}\nrules: ['MATCH,edge']\n"
+        );
+        let server = async {
+            let (connection, _http3) = authenticate(&peer, 233, Some("true"), Some("auto")).await;
+            let (mut send, mut recv) = accept_tcp(&connection, DOMAIN_ADDR).await;
+            send.write_all(b"\x00\x00\x00").await.unwrap();
+            let mut ping = [0; 8];
+            recv.read_exact(&mut ping).await.unwrap();
+            assert_eq!(&ping, b"tcp ping");
+            send.write_all(b"tcp pong").await.unwrap();
+            send.finish().unwrap();
+
+            let incoming = connection.read_datagram().await.unwrap();
+            let request = UdpFragment::decode(incoming.clone()).unwrap();
+            assert_eq!(request.address(), DOMAIN_ADDR);
+            assert_eq!(request.count, 1);
+            assert_eq!(request.payload.as_ref(), b"udp ping");
+            let reply = make_datagram(incoming[..4].try_into().unwrap(), 0, 0, 1, DOMAIN_ADDR, b"udp pong");
+            connection.send_datagram(reply).unwrap();
+            connection.closed().await;
+        };
+        let client = async {
+            let proxy = CliProxy::start(&yaml, Some(&chain.ca_der)).await;
+            proxy.check_tcp("echo.example.test", 53).await;
+            proxy.check_udp("echo.example.test", 53).await;
+        };
+        tokio::join!(server, client);
+    }).await.unwrap();
 }

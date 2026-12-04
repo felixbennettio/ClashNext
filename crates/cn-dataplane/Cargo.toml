@@ -32,6 +32,10 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sha3 = "0.10"
+# Keep the Shadowsocks dependency graph within the Rust 1.82 MSRV.
+blake3 = "=1.8.2"
+shadowsocks = { version = "=1.22.0", default-features = false, features = ["aead-cipher-2022"] }
+shadowsocks-crypto = { version = "=0.5.8", default-features = false }
 smoltcp.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

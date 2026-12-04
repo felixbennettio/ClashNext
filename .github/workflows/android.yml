@@ -36,6 +36,8 @@ jobs:
           export CC_x86_64_linux_android="$CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER"
           export AR_aarch64_linux_android="$tools/llvm-ar"
           export AR_x86_64_linux_android="$tools/llvm-ar"
+          export RANLIB_aarch64_linux_android="$tools/llvm-ranlib"
+          export RANLIB_x86_64_linux_android="$tools/llvm-ranlib"
           rustup target add aarch64-linux-android x86_64-linux-android
           for target in aarch64-linux-android x86_64-linux-android; do
             cargo build --release --target "$target" -p cn-ffi

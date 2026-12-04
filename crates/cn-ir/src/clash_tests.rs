@@ -310,12 +310,14 @@ fn xhttp_clash_keeps_host_path_and_mode() {
      uuid: 19d7b1e7-9441-44fa-a2bb-c917027b8d9b, tls: true, network: xhttp,
      xhttp-opts: {host: cdn.test, path: '/route?source=ci', mode: stream-one}}
 rules: ['MATCH,edge']";
-    let profile = import_clash_yaml(yaml).unwrap();
-    let exported = crate::export::export_clash_yaml(&profile).unwrap();
-    let restored = import_clash_yaml(&exported).unwrap();
-    assert_eq!(
-        profile.find_node("edge").unwrap().settings,
-        restored.find_node("edge").unwrap().settings
-    );
-    assert!(crate::singbox::export_singbox_json(&profile).is_err());
+    for mode in ["stream-one", "stream-up"] {
+        let profile = import_clash_yaml(&yaml.replace("stream-one", mode)).unwrap();
+        let exported = crate::export::export_clash_yaml(&profile).unwrap();
+        let restored = import_clash_yaml(&exported).unwrap();
+        assert_eq!(
+            profile.find_node("edge").unwrap().settings,
+            restored.find_node("edge").unwrap().settings
+        );
+        assert!(crate::singbox::export_singbox_json(&profile).is_err());
+    }
 }

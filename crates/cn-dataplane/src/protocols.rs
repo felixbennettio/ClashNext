@@ -44,6 +44,7 @@ const ATYP_DOMAIN: u8 = 3;
 const ATYP_IPV6: u8 = 4;
 const SS_TAG_LEN: usize = 16;
 const SS_MAX_PAYLOAD: usize = 0x3fff;
+// Keep separate FIFO windows for reflected uploads and replayed replies.
 const SS_UDP_SALT_WINDOW: usize = 4096;
 pub(crate) const UDP_BUFFER_LEN: usize = 65_535;
 
@@ -1790,4 +1791,90 @@ pub async fn accept_shadowsocks_udp_echo_once(
     wire.extend_from_slice(&reply_body);
     sock.send_to(&wire, peer).await?;
     Ok((host, port))
+}
+
+#[cfg(test)]
+mod shadowsocks_udp_tests {
+    use super::*;
+    use tokio::time::{timeout, Duration};
+
+    #[tokio::test]
+    async fn persistent_session_pins_target_and_rejects_invalid_replies() {
+        timeout(Duration::from_secs(3), async {
+            let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let cipher = ShadowsocksCipher::Aes128Gcm;
+            let upstream = ShadowsocksUpstream {
+                endpoint: UpstreamEndpoint::Direct(relay.local_addr().unwrap()),
+                cipher,
+                master_key: Arc::from(evp_bytes_to_key(b"test-password", cipher.key_len())),
+                udp_enabled: true,
+            };
+            let target = "192.0.2.1:51820".parse().unwrap();
+            let session = upstream.open_udp_session(target).await.unwrap();
+            let mut buf = vec![0; UDP_BUFFER_LEN];
+            let mut source = None;
+            let mut previous_salt = None;
+
+            for payload in [b"first".as_slice(), b"second".as_slice()] {
+                session.send(payload).await.unwrap();
+                let (n, peer) = relay.recv_from(&mut buf).await.unwrap();
+                assert_eq!(*source.get_or_insert(peer), peer);
+                let salt = session.packet_salt(&buf[..n]).unwrap();
+                assert_ne!(previous_salt.replace(salt), Some(salt));
+                let mut decoded = buf[..n].to_vec();
+                assert_eq!(
+                    upstream
+                        .decode_udp_packet(&mut decoded, Some(&session.target_wire))
+                        .unwrap(),
+                    payload,
+                );
+
+                // Returning a valid client packet still fails the reflection check.
+                relay.send_to(&buf[..n], peer).await.unwrap();
+                assert!(session.recv(&mut buf).await.unwrap().is_none());
+            }
+            let peer = source.unwrap();
+            let mut wrong_target = session.target_wire.clone();
+            *wrong_target.last_mut().unwrap() ^= 1;
+            let wrong = upstream.encode_udp_packet(&wrong_target, b"wrong port").unwrap();
+            relay.send_to(&wrong, peer).await.unwrap();
+            assert!(session.recv(&mut buf).await.unwrap().is_none());
+
+            let reply = upstream.encode_udp_packet(&session.target_wire, b"reply").unwrap();
+            let mut tampered = reply.clone();
+            *tampered.last_mut().unwrap() ^= 1;
+            relay.send_to(&tampered, peer).await.unwrap();
+            assert!(session.recv(&mut buf).await.unwrap().is_none());
+
+            // The rejected ciphertext did not reserve the valid reply's salt.
+            relay.send_to(&reply, peer).await.unwrap();
+            assert_eq!(
+                session.recv(&mut buf).await.unwrap(),
+                Some(b"reply".as_slice()),
+            );
+            relay.send_to(&reply, peer).await.unwrap();
+            assert!(session.recv(&mut buf).await.unwrap().is_none());
+        })
+        .await
+        .expect("local UDP exchange timed out");
+    }
+
+    #[test]
+    fn recent_salts_evict_oldest_and_keep_the_window_bounded() {
+        let mut window = RecentSalts::default();
+        let salt = |n: usize| {
+            let mut salt = [0; 32];
+            let bytes = n.to_le_bytes();
+            salt[..bytes.len()].copy_from_slice(&bytes);
+            salt
+        };
+        for n in 0..=SS_UDP_SALT_WINDOW {
+            assert!(window.insert(salt(n)));
+        }
+        assert_eq!(window.order.len(), SS_UDP_SALT_WINDOW);
+        assert_eq!(window.seen.len(), SS_UDP_SALT_WINDOW);
+        assert!(!window.contains(&salt(0)));
+        assert!(!window.insert(salt(1)));
+        assert!(!window.insert(salt(SS_UDP_SALT_WINDOW)));
+    }
 }

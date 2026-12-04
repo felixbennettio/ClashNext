@@ -1,6 +1,6 @@
 //! WireGuard envelopes for fixed AmneziaWG 1.5 headers and WARP reserved bytes.
 use crate::Error;
-use blake2::{digest::consts::U16, Blake2s256, Blake2sMac, Digest, Mac};
+use blake2::{digest::{consts::U16, Mac}, Blake2s256, Blake2sMac, Digest};
 use chacha20poly1305::{
     aead::{AeadInPlace, KeyInit},
     XChaCha20Poly1305,

@@ -8,7 +8,8 @@ use crate::{
     },
     prober::ProbeError,
     protocols::{
-        bind_udp_matching, BoxStream, ShadowsocksUpstream, TrojanUdpSession, UpstreamEndpoint,
+        bind_udp_matching, BoxStream, ShadowsocksUdpSession, ShadowsocksUpstream, TrojanUdpSession,
+        UpstreamEndpoint, UDP_BUFFER_LEN,
     },
     telemetry::{
         ConnectionSnapshot, FailureKind, NodeLease, SessionGuard, Telemetry, TelemetrySnapshot,
@@ -74,6 +75,11 @@ pub(crate) enum UdpFlowTransport {
     },
     Trojan(TrojanUdpSession),
     WireGuard(WireGuardUdp),
+}
+
+enum WireGuardOuterTransport {
+    Proxy(UdpFlowTransport),
+    Shadowsocks(ShadowsocksUdpSession),
 }
 
 pub(crate) struct UdpFlow {
@@ -263,9 +269,9 @@ impl ProxyRuntime {
                 }
             }
             *selections = next;
+            self.policy
+                .store(Arc::new(CompiledPolicy { rules, outbounds }));
         }
-        self.policy
-            .store(Arc::new(CompiledPolicy { rules, outbounds }));
         Ok(())
     }
 
@@ -411,11 +417,23 @@ impl ProxyRuntime {
     }
 
     pub fn select_group(&self, group: &str, member: &str) -> Result<(), SelectionError> {
-        let policy = self.policy.load();
+        let mut selections = self.selections.write();
+        let policy = self.policy.load_full();
         policy.outbounds.validate_selection(group, member)?;
-        self.selections
-            .write()
-            .insert(group.to_owned(), member.to_owned());
+        if selections
+            .get(group)
+            .is_some_and(|current| current.as_str() == member)
+        {
+            return Ok(());
+        }
+        let outbounds = policy.outbounds.refresh_wireguard_detours(group);
+        selections.insert(group.to_owned(), member.to_owned());
+        if let Some(outbounds) = outbounds {
+            self.policy.store(Arc::new(CompiledPolicy {
+                rules: Arc::clone(&policy.rules),
+                outbounds: Arc::new(outbounds),
+            }));
+        }
         Ok(())
     }
 
@@ -674,7 +692,7 @@ impl ProxyRuntime {
 
             let started = Instant::now();
             let opened = async {
-                if let RouteAction::WireGuard(upstream) = action {
+                if let RouteAction::WireGuard(upstream, _) = action {
                     let remote = self.resolve_wireguard_target(target, destination).await?;
                     let outer = self.open_wireguard_outer(policy, endpoint, hop_num);
                     let stream = upstream.connect_tcp(remote, outer).await?;
@@ -684,7 +702,7 @@ impl ProxyRuntime {
                     .open_endpoint_transport(policy, endpoint, hop_num)
                     .await?;
                 let stream = match action {
-                    RouteAction::Direct | RouteAction::Reject | RouteAction::WireGuard(_) => {
+                    RouteAction::Direct | RouteAction::Reject | RouteAction::WireGuard(..) => {
                         unreachable!()
                     }
                     RouteAction::Socks5(u) => u.connect_over_stream(transport, target).await,
@@ -816,9 +834,10 @@ impl ProxyRuntime {
         let Some((via, target)) = endpoint.detour_target() else {
             return Err(DialFailure::protocol());
         };
-        if !matches!(target.host, TargetHost::Ip(_)) {
+        let TargetHost::Ip(ip) = target.host else {
             return Err(DialFailure::protocol());
-        }
+        };
+        let remote = SocketAddr::new(ip, target.port);
         let candidates = {
             let selections = self.selections.read();
             policy.outbounds.resolve_candidates_hashed(
@@ -837,7 +856,16 @@ impl ProxyRuntime {
                 continue;
             }
             let started = Instant::now();
-            let open = self.open_udp_proxy_transport(policy, action, target, None, hop_num + 1);
+            let open = async {
+                if let RouteAction::Shadowsocks(upstream) = action {
+                    let session = upstream.open_udp_session(remote).await?;
+                    return Ok((WireGuardOuterTransport::Shadowsocks(session), Vec::new()));
+                }
+                let (transport, leases) = self
+                    .open_udp_proxy_transport(policy, action, target, None, hop_num + 1)
+                    .await?;
+                Ok((WireGuardOuterTransport::Proxy(transport), leases))
+            };
             let failure = match timeout(WG_OUTER_IO_TIMEOUT, open).await {
                 Ok(Ok((transport, mut leases))) => {
                     leases.push(self.telemetry.record_node_success(node, started.elapsed()));
@@ -883,7 +911,7 @@ impl ProxyRuntime {
                     let session = upstream.open_udp_over_stream(stream, target).await?;
                     Ok((UdpFlowTransport::Trojan(session), leases))
                 }
-                RouteAction::WireGuard(upstream) if upstream.udp_enabled() => {
+                RouteAction::WireGuard(upstream, _) if upstream.udp_enabled() => {
                     let remote = self.resolve_wireguard_target(target, destination).await?;
                     let outer =
                         self.open_wireguard_outer(policy, upstream.upstream_endpoint(), hop_num);
@@ -1242,7 +1270,7 @@ impl ProxyRuntime {
                         }
                     }
                 }
-                RouteAction::WireGuard(_) => {
+                RouteAction::WireGuard(..) => {
                     let started = Instant::now();
                     let exchange = async {
                         let (transport, _leases) = self
@@ -1318,7 +1346,7 @@ pub(crate) async fn send_wireguard_datagram(
 }
 
 fn relay_wireguard_outer(
-    transport: UdpFlowTransport,
+    transport: WireGuardOuterTransport,
     node: String,
     telemetry: Arc<Telemetry>,
     leases: Vec<NodeLease>,
@@ -1341,16 +1369,16 @@ fn relay_wireguard_outer(
 }
 
 async fn pump_wireguard_outer(
-    transport: UdpFlowTransport,
+    transport: WireGuardOuterTransport,
     mut input: mpsc::Receiver<Vec<u8>>,
     output: &mpsc::Sender<Vec<u8>>,
 ) -> Result<(), DialFailure> {
     match transport {
-        UdpFlowTransport::Socks5(Socks5UdpSession {
+        WireGuardOuterTransport::Proxy(UdpFlowTransport::Socks5(Socks5UdpSession {
             socket,
             mut control,
             target_wire,
-        }) => {
+        })) => {
             let upload = async {
                 while let Some(payload) = input.recv().await {
                     let send = Socks5UdpSession::send(&socket, &target_wire, &payload);
@@ -1377,7 +1405,10 @@ async fn pump_wireguard_outer(
                 result = download => result,
             }
         }
-        UdpFlowTransport::Trojan(TrojanUdpSession { stream, target_wire }) => {
+        WireGuardOuterTransport::Proxy(UdpFlowTransport::Trojan(TrojanUdpSession {
+            stream,
+            target_wire,
+        })) => {
             let (mut reader, mut writer) = tokio_io::split(stream);
             let upload = async {
                 while let Some(payload) = input.recv().await {
@@ -1404,7 +1435,7 @@ async fn pump_wireguard_outer(
                 result = download => result,
             }
         }
-        UdpFlowTransport::WireGuard(session) => {
+        WireGuardOuterTransport::Proxy(UdpFlowTransport::WireGuard(session)) => {
             let upload = async {
                 while let Some(payload) = input.recv().await {
                     timeout(WG_OUTER_IO_TIMEOUT, send_wireguard_datagram(&session, &payload))
@@ -1425,9 +1456,31 @@ async fn pump_wireguard_outer(
                 result = download => result,
             }
         }
-        UdpFlowTransport::Direct(_) | UdpFlowTransport::Shadowsocks { .. } => {
-            Err(DialFailure::protocol())
+        WireGuardOuterTransport::Shadowsocks(session) => {
+            let upload = async {
+                while let Some(payload) = input.recv().await {
+                    timeout(WG_OUTER_IO_TIMEOUT, session.send(&payload))
+                        .await
+                        .map_err(|_| outer_timed_out())??;
+                }
+                Ok(())
+            };
+            let download = async {
+                let mut buf = vec![0; UDP_BUFFER_LEN];
+                loop {
+                    if let Some(payload) = session.recv(&mut buf).await? {
+                        let _ = output.try_send(payload.to_vec());
+                    }
+                }
+            };
+            tokio::select! {
+                result = upload => result,
+                result = download => result,
+            }
         }
+        WireGuardOuterTransport::Proxy(
+            UdpFlowTransport::Direct(_) | UdpFlowTransport::Shadowsocks { .. },
+        ) => Err(DialFailure::protocol()),
     }
 }
 
@@ -1435,4 +1488,84 @@ async fn connect_udp(remote: SocketAddr) -> io::Result<UdpSocket> {
     let socket = UdpSocket::bind(bind_udp_matching(remote)).await?;
     socket.connect(remote).await?;
     Ok(socket)
+}
+
+#[cfg(test)]
+mod wireguard_outer_tests {
+    use super::*;
+    use crate::protocols::{accept_shadowsocks_udp_echo_once, ShadowsocksCipher};
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use boringtun::x25519::{PublicKey, StaticSecret};
+    use cn_ir::clash::import_clash_yaml;
+
+    #[tokio::test]
+    async fn new_wireguard_flow_uses_updated_shadowsocks_detour() {
+        let wait = Duration::from_secs(6);
+        timeout(wait, async {
+            let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let direct = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = direct.local_addr().unwrap().port();
+            let key = StaticSecret::from([27; 32]);
+            let public = PublicKey::from(&StaticSecret::from([42; 32]));
+            let profile = import_clash_yaml(&format!(
+                "proxies:
+  - name: mesh
+    type: wireguard
+    server: 127.0.0.1
+    port: {endpoint}
+    private-key: {}
+    public-key: {}
+    ip: 10.77.0.2/32
+    allowed-ips: ['10.77.0.1/32']
+    udp: true
+    dialer-proxy: outer
+  - {{ name: first, type: ss, server: 127.0.0.1, port: {}, cipher: aes-128-gcm, password: test, udp: true }}
+  - {{ name: second, type: ss, server: 127.0.0.1, port: {}, cipher: aes-128-gcm, password: test, udp: true }}
+proxy-groups:
+  - {{ name: outer, type: select, proxies: [relays] }}
+  - {{ name: relays, type: select, proxies: [first, second] }}
+rules: ['MATCH,mesh']
+",
+                STANDARD.encode(key.to_bytes()),
+                STANDARD.encode(public.as_bytes()),
+                first.local_addr().unwrap().port(),
+                second.local_addr().unwrap().port(),
+            ))
+            .unwrap();
+            let runtime = ProxyRuntime::from_profile(&profile).unwrap();
+            let request = || Request {
+                host: Host::Ip(Ipv4Addr::new(10, 77, 0, 1).into()),
+                port: 8000,
+            };
+            let cipher = ShadowsocksCipher::Aes128Gcm;
+            let first_flow = runtime.open_udp_flow(request(), 30001, wait).await.unwrap();
+            let UdpFlowTransport::WireGuard(first_session) = first_flow.transport else {
+                panic!("expected a WireGuard flow");
+            };
+            send_wireguard_datagram(&first_session, b"first").await.unwrap();
+            let first_target = accept_shadowsocks_udp_echo_once(&first, cipher, "test", b"")
+                .await
+                .unwrap();
+            assert_eq!(first_target, ("127.0.0.1".to_owned(), endpoint));
+
+            runtime.select_group("relays", "second").unwrap();
+            let second_flow = runtime.open_udp_flow(request(), 30002, wait).await.unwrap();
+            let UdpFlowTransport::WireGuard(second_session) = second_flow.transport else {
+                panic!("expected a WireGuard flow");
+            };
+            send_wireguard_datagram(&second_session, b"second").await.unwrap();
+            let second_target = accept_shadowsocks_udp_echo_once(&second, cipher, "test", b"")
+                .await
+                .unwrap();
+            assert_eq!(second_target, first_target);
+            assert_eq!(
+                direct.try_recv_from(&mut [0; 1]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock,
+            );
+            drop(first_session);
+        })
+        .await
+        .expect("WireGuard did not send to both configured detours");
+    }
 }

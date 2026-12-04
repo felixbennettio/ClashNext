@@ -152,3 +152,35 @@ async fn cli_proxy_forwards_grpc_vless_and_trojan_tcp() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires the built cn binary (desktop CLI workflow)"]
+async fn cli_proxy_forwards_grpc_trojan_udp() {
+    timeout(Duration::from_secs(20), async {
+       let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+       let port = listener.local_addr().unwrap().port();
+       let chain = issue_localhost_chain(NAME, [83; 32], [84; 32]);
+       let mut tls = chain.server_config().as_ref().clone();
+       tls.alpn_protocols = vec![b"h2".to_vec()];
+       let acceptor = TlsAcceptor::from(Arc::new(tls));
+       let yaml = format!("proxies:\n  - {{name: edge, type: trojan, server: 127.0.0.1, port: {port}, password: grpc-password, tls: true, sni: {NAME}, udp: true, network: grpc, grpc-opts: {{grpc-service-name: ClashTunnel}}}}\nrules: ['MATCH,edge']\n");
+       let proxy = CliProxy::start(&yaml, Some(&chain.ca_der)).await;
+       let peer = async {
+           let (socket, _) = listener.accept().await.unwrap();
+           let tls = acceptor.accept(socket).await.unwrap();
+           assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+           let mut tunnel = accept_test_tunnel(tls, NAME, "ClashTunnel").await;
+           let mut expected = hex::encode(Sha224::digest(b"grpc-password")).into_bytes();
+           expected.extend_from_slice(b"\r\n\x03\x03\x09echo.test\0\x35\r\n");
+           expected.extend_from_slice(b"\x03\x09echo.test\0\x35\0\x08\r\nudp ping");
+           let mut actual = vec![0; expected.len()];
+           tunnel.read_exact(&mut actual).await.unwrap();
+           assert_eq!(actual, expected);
+           tunnel.write_all(b"\x03\x09echo.test\0\x35\0\x08\r\nudp pong").await.unwrap();
+           tunnel.shutdown().await.unwrap();
+       };
+       tokio::join!(peer, proxy.check_udp("echo.test", 53));
+   })
+   .await
+   .expect("Trojan over gRPC UDP CLI peer deadline");
+}

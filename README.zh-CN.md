@@ -6,6 +6,10 @@
 
 ClashNext 使用 Rust 共享路由核心，并为 Apple 和 Android 提供原生客户端。目前可以检查与互转静态 Clash/Surge/Sing-box 配置、编译并内存映射 `CNRB` v1 二进制规则索引、解释规则命中原因、运行分流 DNS 解析器（支持 `tls://` DoT 加密上游）、通过 `CNS1` 零知识加密容器同步配置，以及在回环 Mixed（`SOCKS5` + `SOCKS5 UDP ASSOCIATE` + `HTTP CONNECT` + 明文 HTTP）同端口监听器上通过 `SOCKS5`（TCP/UDP）、`HTTP(S) CONNECT`、`Trojan`（TLS/WSS TCP 与 UDP）、`Shadowsocks AEAD`（TCP/UDP，`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`）、`VLESS`（TCP/TLS/WS/HTTPUpgrade）出站、`dialer-proxy`（`detour`）多跳代理链及 `Select` / `Fallback` / `UrlTest` 策略组转发会话，具备 Fake-IP 域名还原、逐跳实时遥测、不断流原子热重载与回环 Clash 兼容 HTTP REST 控制面。Apple 宿主已嵌入单对端 WireGuard 扩展，仅为一个私有 IPv4 主机（`/32`）设置路由。**尚未在已签名的 Mac 或 iPhone 上验证系统 VPN 转发。** 能导入某种未实现协议或传输层的节点，不等于已经能用该节点转发流量。
 
+## macOS 桌面 GUI 概念预览
+
+[![macOS 桌面 GUI 概念图，展示实时信号流、流量曲线、命中解释和连接表](docs/screenshots/desktop-preview.png)](docs/screenshots/desktop-preview.png)
+
 ## 使用命令行
 
 有 `cn` 可执行文件后，可用本地配置运行以下命令：
@@ -42,11 +46,28 @@ cn sync pull --output profile.yaml --target https://sync.example.org/vault --pas
 ```
 
 `proxy` 仅监听回环地址，同端口自动识别 `SOCKS5`（TCP/UDP）、`HTTP CONNECT` 与明文 HTTP 代理请求，并使用配置规则或 `--cnrb` 内存映射规则路由流量。当前支持 `socks5`（TCP/UDP）、`http`（明文或 TLS）、`trojan`（TLS 或 `ws` 下的 TCP/UDP）、`ss`（TCP/UDP `aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`）、`vless`（TCP、TLS、`ws` 或 `httpupgrade`）节点、`dialer-proxy`（`detour`）无环多跳代理链、`select` / `fallback` / `url-test` 策略组、回环 `DIRECT` 与 `REJECT`。`--http-controller` 在回环地址提供常量时间 Bearer `secret` 鉴权的 Clash 兼容 REST 接口（`/version`、`/proxies`、`/rules`、`/traffic`、`/configs`、`/memory-warning`）；`sync` 在本地完成 `XChaCha20-Poly1305` + `Argon2id` 零知识加解密并通过原子本地存储或 `https://`（支持 `If-Match` 并发校验）同步。
-## 各平台运行截图
+## 各平台概念预览
+
+### iOS 与 Android 预览
+
+[![移动客户端概念图，展示 iOS 连接概览和 Android 节点切换](docs/screenshots/mobile-preview.png)](docs/screenshots/mobile-preview.png)
+
+### TUI 预览
+
+[![TUI 概念图，展示流量、路由检查、连接表和键盘快捷键](docs/screenshots/tui-preview.png)](docs/screenshots/tui-preview.png)
+
+### CUI 预览
+
+[![CUI 概念图，展示交互式节点选择器的模糊搜索和延迟](docs/screenshots/cui-preview.png)](docs/screenshots/cui-preview.png)
+
+### CLI 预览
+
+[![CLI 概念图，展示 cn why 从 YAML 配置和 CNRB 索引读取规则并输出 JSON](docs/screenshots/cli-preview.png)](docs/screenshots/cli-preview.png)
+
+### 现有客户端验证
 
 | iPhone 模拟器 | macOS 窗口 | Android 模拟器 |
 |---|---|---|
-| <img src="docs/screenshots/ios-inspector.png" width="200" alt="iPhone 配置检查器等待选择 YAML"> | <img src="docs/screenshots/macos-inspector.png" width="340" alt="macOS 配置检查器窗口"> | <img src="docs/screenshots/android-inspector.png" width="200" alt="Android 导入后显示一个节点、两个分组、三条规则"> |
 | [打开并取消文件选择器](https://github.com/felixbennettio/ClashNext/actions/runs/46677643632) | [启动原生应用](https://github.com/felixbennettio/ClashNext/actions/runs/46778482216) | [通过系统选择器导入](https://github.com/felixbennettio/ClashNext/actions/runs/46781269543) |
 
 截图展示配置检查器。Android 尚无 VPN 服务；Windows/Linux 已有命令行，没有原生桌面界面；HarmonyOS NEXT 尚在规划中。

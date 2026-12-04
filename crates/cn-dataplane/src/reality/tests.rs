@@ -13,6 +13,7 @@ use ring::{
 };
 use std::{
     io::{self, ErrorKind},
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -276,6 +277,108 @@ async fn cli_proxy_forwards_vless_vision_reality_xudp() {
     let id = *uuid::Uuid::parse_str(UUID).unwrap().as_bytes();
     let transport = accept_reality_vision(&listener, &private);
     crate::vision::tests::cli_vision_xudp(&cli, &listener, id, transport).await;
+}
+
+fn xhttp_profile(port: u16, private: &StaticSecret, alpn: &str) -> String {
+    profile(port, private).replace(
+        "rules:",
+        &format!(
+            "{alpn}    network: xhttp\n    xhttp-opts: {{host: cdn.peer.test, path: /route, mode: auto}}\nrules:"
+        ),
+    )
+}
+
+async fn accept_reality_xhttp(
+    listener: &TcpListener,
+    private: &StaticSecret,
+    alpn: &[&[u8]],
+) -> tokio_rustls::server::TlsStream<PrefixedStream<TcpStream>> {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (records, hello) = capture_client_hello(&mut socket).await.unwrap();
+    let auth_key = authenticate_hello(hello, private);
+    let mut chain = issue_localhost_chain(SERVER_NAME, [93; 32], [94; 32]);
+    authenticate_certificate(&mut chain, &auth_key);
+    let mut config = chain.server_config().as_ref().clone();
+    config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    let tls = TlsAcceptor::from(Arc::new(config))
+        .accept(PrefixedStream::new(records, socket))
+        .await
+        .expect("Reality XHTTP TLS handshake");
+    assert_eq!(tls.get_ref().1.server_name(), Some(SERVER_NAME));
+    tls
+}
+
+#[tokio::test]
+#[ignore = "run with CLASHNEXT_TEST_CN pointing to the built CLI"]
+async fn cli_proxy_forwards_xhttp_auto_vless_reality() {
+    timeout(Duration::from_secs(20), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let private = StaticSecret::from(SERVER_KEY);
+        let yaml = xhttp_profile(listener.local_addr().unwrap().port(), &private, "");
+        let proxy = CliProxy::start(&yaml, None).await;
+        let peer = async {
+            let tls = accept_reality_xhttp(&listener, &private, &[b"h2"]).await;
+            assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+            let mut raw = crate::http2::tests::accept_raw_test_tunnel(
+                tls,
+                "cdn.peer.test",
+                "/route/",
+                http::Method::POST,
+            )
+            .await;
+            let mut expected = vec![0];
+            expected.extend_from_slice(uuid::Uuid::parse_str(UUID).unwrap().as_bytes());
+            expected.extend_from_slice(b"\0\x01\0\x35\x02\x09echo.testtcp ping");
+            let mut received = vec![0; expected.len()];
+            raw.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, expected);
+            raw.write_all(b"\0\0tcp pong").await.unwrap();
+        };
+        tokio::join!(peer, proxy.check_tcp("echo.test", 53));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn xhttp_reality_requires_h2_before_application_data() {
+    timeout(SERVER_TIMEOUT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let private = StaticSecret::from(SERVER_KEY);
+        let chain = issue_localhost_chain(SERVER_NAME, [95; 32], [96; 32]);
+        let roots = chain.root_store();
+        let incompatible = xhttp_profile(address.port(), &private, "    alpn: ['http/1.1']\n");
+        let options = import_clash_yaml(&incompatible).unwrap();
+        let error = VlessUpstream::from_node(options.find_node("edge").unwrap(), &roots)
+            .err()
+            .expect("incompatible explicit ALPN must be rejected");
+        assert!(error.to_string().contains(".tls.alpn"));
+
+        let yaml = xhttp_profile(address.port(), &private, "    alpn: [h2, 'http/1.1']\n");
+        let options = import_clash_yaml(&yaml).unwrap();
+        let upstream = VlessUpstream::from_node(options.find_node("edge").unwrap(), &roots).unwrap();
+        let peer = async {
+            let mut tls = accept_reality_xhttp(&listener, &private, &[b"http/1.1"]).await;
+            assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
+            match tls.read(&mut [0; 1]).await {
+                Ok(0) => {}
+                Err(err) if peer_closed(&err) => {}
+                result => panic!("peer received application data or unexpected error: {result:?}"),
+            }
+        };
+        let client = async {
+            let socket = TcpStream::connect(address).await.unwrap();
+            let target = TargetAddr {
+                host: TargetHost::Domain("echo.test"),
+                port: 53,
+            };
+            assert!(upstream.connect_over_stream(Box::new(socket), target).await.is_err());
+        };
+        tokio::join!(peer, client);
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

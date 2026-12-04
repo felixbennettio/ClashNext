@@ -1267,11 +1267,12 @@ impl VlessUpstream {
             ));
         }
         if node.tls.as_ref().is_some_and(|opts| opts.reality.is_some())
-            && (tls_opts.is_none() || !matches!(transport, TransportOpts::Tcp))
+            && (tls_opts.is_none()
+                || !matches!(transport, TransportOpts::Tcp | TransportOpts::Xhttp { .. }))
         {
             return Err(ConfigError::new(
                 format!("{prefix}.tls.reality"),
-                "VLESS REALITY requires TLS enabled and TCP transport",
+                "VLESS REALITY requires TLS enabled and TCP or XHTTP transport",
             ));
         }
         let compiled_transport =
@@ -1279,7 +1280,8 @@ impl VlessUpstream {
         let tls = tls_opts
             .map(|opts| {
                 if opts.reality.is_some() {
-                    return RealityTls::from_opts(&node.name, opts).map(VlessTls::Reality);
+                    return RealityTls::from_opts(&node.name, opts, compiled_transport.required_alpn())
+                        .map(VlessTls::Reality);
                 }
                 CompiledTls::compile(
                     &node.name,

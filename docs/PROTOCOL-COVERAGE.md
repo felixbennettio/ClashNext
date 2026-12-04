@@ -20,6 +20,8 @@ P4.4 补齐 ClashNext 的代理出站。覆盖清单以协议与传输 IR 和目
 | P4.4g | Tailscale 控制面、节点和出口路由、MagicDNS 及 WireGuard 家族的剩余互操作。 | 在授权测试网验证登录、节点更新、路由发布和回收。补齐独立 AmneziaWG 对端与真实 WARP 服务验收。 |
 | P4.4h | 全协议回归。覆盖 DIRECT、REJECT、REJECT-DROP，以及上表各协议、版本和传输组合。 | 发布覆盖矩阵，为每个受支持条目附配置、转发和失败路径证据，并标记待取得的对端或设备授权。 |
 
+P4.4d 的 Clash/Mihomo 和 Sing-box gRPC 适配器使用单 Hunk 消息格式，保留支持的服务名与 Clash 自定义请求路径。Xray 的 `TunMulti` 使用多 Hunk 消息格式，属于当前适配器覆盖范围之外的 Xray 扩展。
+
 在各子阶段内按协议或依赖拆分 PR，合并后核对 `main` 的四条 GitHub Actions 工作流。验收从 `cn proxy` 或统一 TUN 走实际路由，按协议能力检查 TCP、UDP、IPv4/IPv6、认证失败以及配置转换。CI 记录区分字节向量、仓库内对端与独立实现。运行时遵守回环 DIRECT 限制、证书验证和失败后无直连降级的约束。
 
 外部引擎桥随 P4.4f 交付。P4.5 交付签名规则更新、回滚和 `cn doctor`，并在 `cn doctor` 中加入桥接诊断。签名 Apple 系统转发按 Mac、iPhone 的顺序验收。

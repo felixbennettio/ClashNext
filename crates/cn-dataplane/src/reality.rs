@@ -37,10 +37,15 @@ pub(crate) struct RealityTls {
     public_key: [u8; 32],
     short_id: [u8; 8],
     alpn: Vec<Vec<u8>>,
+    required_alpn: Option<&'static [u8]>,
 }
 
 impl RealityTls {
-    pub(crate) fn from_opts(node_name: &str, tls: &TlsOpts) -> Result<Self, ConfigError> {
+    pub(crate) fn from_opts(
+        node_name: &str,
+        tls: &TlsOpts,
+        required_alpn: Option<&'static [u8]>,
+    ) -> Result<Self, ConfigError> {
         let prefix = format!("proxies[{node_name}].tls");
         let error = |field: &str, message: &'static str| {
             ConfigError::new(format!("{prefix}.{field}"), message)
@@ -89,12 +94,20 @@ impl RealityTls {
         {
             return Err(error("alpn", "invalid REALITY ALPN"));
         }
-        let alpn = tls.alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
+        let mut alpn: Vec<_> = tls.alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
+        if let Some(required) = required_alpn {
+            if alpn.is_empty() {
+                alpn.push(required.to_vec());
+            } else if !alpn.iter().any(|offered| offered.as_slice() == required) {
+                return Err(error("alpn", "REALITY ALPN must include the transport protocol"));
+            }
+        }
         Ok(Self {
             server_name,
             public_key,
             short_id,
             alpn,
+            required_alpn,
         })
     }
 
@@ -141,6 +154,9 @@ impl RealityTls {
         .await
         .map_err(|_| DialFailure::general())?
         .map_err(|_| DialFailure::protocol())?;
+        if self.required_alpn.is_some() && stream.get_ref().1.alpn_protocol() != self.required_alpn {
+            return Err(DialFailure::protocol());
+        }
         Ok(stream)
     }
 }

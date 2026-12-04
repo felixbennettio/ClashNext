@@ -156,6 +156,11 @@ impl CompiledStreamTransport {
                         "XHTTP transport requires TLS",
                     ));
                 }
+                let mode = if mode == "auto" && tls.is_some_and(|opts| opts.reality.is_some()) {
+                    "stream-one"
+                } else {
+                    mode.as_str()
+                };
                 Ok(Self::Xhttp(XhttpConfig::new(
                     node_name,
                     host.as_deref()

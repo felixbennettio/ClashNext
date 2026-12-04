@@ -15,6 +15,7 @@ mod anytls;
 mod cli_test_support;
 pub mod controller;
 mod grpc;
+mod http2;
 mod hysteria2;
 pub mod outbound;
 pub mod packet;

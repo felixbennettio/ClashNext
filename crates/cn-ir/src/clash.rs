@@ -73,6 +73,13 @@ struct Grpc {
     grpc_service_name: String,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct H2 {
+    host: Vec<String>,
+    path: Option<String>,
+}
+
 fn transport(f: &mut Fields) -> Result<TransportOpts> {
     match f.optional::<String>("network")?.as_deref().unwrap_or("tcp") {
         "tcp" => Ok(TransportOpts::Tcp),
@@ -82,6 +89,22 @@ fn transport(f: &mut Fields) -> Result<TransportOpts> {
                 path: ws.path.unwrap_or_else(|| "/".into()),
                 headers: ws.headers,
                 max_early_data: ws.max_early_data,
+            })
+        }
+        "h2" => {
+            let h2: H2 = f.optional("h2-opts")?.unwrap_or_default();
+            Ok(TransportOpts::H2 {
+                path: h2
+                    .path
+                    .filter(|path| !path.is_empty())
+                    .unwrap_or_else(|| "/".into()),
+                hosts: if h2.host.is_empty() {
+                    vec!["www.example.com".into()]
+                } else {
+                    h2.host
+                },
+                method: None,
+                headers: Default::default(),
             })
         }
         "grpc" => {
@@ -287,10 +310,20 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
             reserved: f.optional("reserved")?,
             amnezia: amnezia_wg(&mut f)?,
         },
-        "trojan" => OutboundSettings::Trojan {
-            password: f.text("password")?,
-            transport: transport(&mut f)?,
-        },
+        "trojan" => {
+            let password = f.text("password")?;
+            let transport = transport(&mut f)?;
+            if matches!(transport, TransportOpts::H2 { .. }) {
+                return Err(error(
+                    format!("{}.network", f.path),
+                    "Mihomo Trojan does not support network h2",
+                ));
+            }
+            OutboundSettings::Trojan {
+                password,
+                transport,
+            }
+        }
         "anytls" => {
             if f.optional::<String>("network")?.is_some_and(|v| v != "tcp") {
                 return Err(error(

@@ -1,4 +1,4 @@
-//! GunService single-Hunk gRPC transport over one HTTP/2 stream.
+//! Byte streams over HTTP/2 DATA, with optional GunService Hunk framing.
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -66,35 +66,50 @@ impl GrpcConfig {
     }
 
     pub(crate) async fn wrap(&self, stream: BoxStream) -> Result<BoxStream, DialFailure> {
-        let (sender, connection) = h2::client::Builder::new()
-            .max_header_list_size(8192)
-            .max_send_buffer_size(WRITE_CHUNK + MAX_FRAME_OVERHEAD)
-            .handshake::<_, Bytes>(stream)
-            .await
-            .map_err(|_| DialFailure::protocol())?;
-        let driver = ConnectionDriver(tokio::spawn(connection));
-        let mut sender = sender.ready().await.map_err(|_| DialFailure::protocol())?;
         let request = Request::post(self.uri.clone())
             .header(header::CONTENT_TYPE, "application/grpc")
             .version(http::Version::HTTP_2)
             .header(header::TE, "trailers")
             .body(())
             .map_err(|_| DialFailure::protocol())?;
-        let (response, send) = sender
-            .send_request(request, false)
-            .map_err(|_| DialFailure::protocol())?;
-        // The peer may send response headers only after the outbound protocol writes its request.
-        Ok(Box::new(GrpcStream {
-            _driver: driver,
-            response: Some(response),
-            send,
-            recv: None,
-            decode: Decoder::default(),
-            read_closed: false,
-            read_failed: false,
-            write_closed: false,
-        }))
+        open_http2(stream, request, Http2Mode::Grpc).await
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Http2Mode {
+    Raw,
+    Grpc,
+}
+
+pub(crate) async fn open_http2(
+    stream: BoxStream,
+    request: Request<()>,
+    mode: Http2Mode,
+) -> Result<BoxStream, DialFailure> {
+    let (sender, connection) = h2::client::Builder::new()
+        .max_header_list_size(8192)
+        .max_send_buffer_size(WRITE_CHUNK + MAX_FRAME_OVERHEAD)
+        .handshake::<_, Bytes>(stream)
+        .await
+        .map_err(|_| DialFailure::protocol())?;
+    let driver = ConnectionDriver(tokio::spawn(connection));
+    let mut sender = sender.ready().await.map_err(|_| DialFailure::protocol())?;
+    let (response, send) = sender
+        .send_request(request, false)
+        .map_err(|_| DialFailure::protocol())?;
+    // The peer may send response headers after the outbound protocol writes its request.
+    Ok(Box::new(Http2Stream {
+        mode,
+        _driver: driver,
+        response: Some(response),
+        send,
+        recv: None,
+        decode: Decoder::default(),
+        read_closed: false,
+        read_failed: false,
+        write_closed: false,
+    }))
 }
 
 struct ConnectionDriver(JoinHandle<Result<(), h2::Error>>);
@@ -152,10 +167,7 @@ fn invalid(message: &'static str) -> io::Error {
 }
 
 fn transport_error(_: h2::Error) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::ConnectionAborted,
-        "gRPC HTTP/2 stream failed",
-    )
+    io::Error::new(io::ErrorKind::ConnectionAborted, "HTTP/2 stream failed")
 }
 
 fn check_status(headers: &HeaderMap) -> io::Result<()> {
@@ -166,7 +178,8 @@ fn check_status(headers: &HeaderMap) -> io::Result<()> {
     }
 }
 
-struct GrpcStream {
+struct Http2Stream {
+    mode: Http2Mode,
     _driver: ConnectionDriver,
     response: Option<h2::client::ResponseFuture>,
     send: h2::SendStream<Bytes>,
@@ -177,12 +190,13 @@ struct GrpcStream {
     write_closed: bool,
 }
 
-impl GrpcStream {
+impl Http2Stream {
     fn poll_receive(
         &mut self,
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        let grpc = matches!(self.mode, Http2Mode::Grpc);
         if let Some(response) = &mut self.response {
             let response = ready!(Pin::new(response).poll(cx)).map_err(transport_error)?;
             self.response = None;
@@ -192,15 +206,26 @@ impl GrpcStream {
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.split(';').next())
                 .map(str::trim);
-            if response.status() != StatusCode::OK
-                || !matches!(
+            if response.status() != StatusCode::OK {
+                return Poll::Ready(Err(invalid("HTTP/2 stream rejected by peer")));
+            }
+            if grpc
+                && !matches!(
                     content_type,
                     Some("application/grpc" | "application/grpc+proto")
                 )
             {
                 return Poll::Ready(Err(invalid("invalid gRPC response headers")));
             }
-            if response.headers().contains_key("grpc-status") {
+            if !grpc
+                && response
+                    .headers()
+                    .get(header::CONTENT_ENCODING)
+                    .is_some_and(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+            {
+                return Poll::Ready(Err(invalid("unsupported HTTP/2 response content encoding")));
+            }
+            if grpc && response.headers().contains_key("grpc-status") {
                 check_status(response.headers())?;
                 if !response.body().is_end_stream() {
                     return Poll::Ready(Err(invalid("data after final gRPC status")));
@@ -210,7 +235,7 @@ impl GrpcStream {
             }
             self.recv = Some(response.into_body());
         }
-        let recv = self.recv.as_mut().expect("gRPC response already opened");
+        let recv = self.recv.as_mut().expect("HTTP/2 response already opened");
         for _ in 0..32 {
             if !self.decode.pending.is_empty() {
                 let count = out.remaining().min(self.decode.pending.len());
@@ -223,13 +248,21 @@ impl GrpcStream {
             }
             match ready!(recv.poll_data(cx)) {
                 Some(Ok(data)) => {
-                    self.decode.frame.extend_from_slice(&data);
                     recv.flow_control()
                         .release_capacity(data.len())
                         .map_err(transport_error)?;
+                    if grpc {
+                        self.decode.frame.extend_from_slice(&data);
+                    } else {
+                        self.decode.pending = data;
+                    }
                 }
                 Some(Err(err)) => return Poll::Ready(Err(transport_error(err))),
                 None => {
+                    if !grpc {
+                        self.read_closed = true;
+                        return Poll::Ready(Ok(()));
+                    }
                     if !self.decode.frame.is_empty() {
                         return Poll::Ready(Err(invalid("truncated gRPC message")));
                     }
@@ -247,14 +280,14 @@ impl GrpcStream {
     }
 }
 
-impl AsyncRead for GrpcStream {
+impl AsyncRead for Http2Stream {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         if self.read_failed {
-            return Poll::Ready(Err(invalid("gRPC response stream failed")));
+            return Poll::Ready(Err(invalid("HTTP/2 response stream failed")));
         }
         if self.read_closed || out.remaining() == 0 {
             return Poll::Ready(Ok(()));
@@ -268,7 +301,7 @@ impl AsyncRead for GrpcStream {
     }
 }
 
-impl AsyncWrite for GrpcStream {
+impl AsyncWrite for Http2Stream {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -293,9 +326,11 @@ impl AsyncWrite for GrpcStream {
                 return Poll::Pending;
             }
         }
-        self.send
-            .send_data(encode(&data[..count]), false)
-            .map_err(transport_error)?;
+        let bytes = match self.mode {
+            Http2Mode::Raw => Bytes::copy_from_slice(&data[..count]),
+            Http2Mode::Grpc => encode(&data[..count]),
+        };
+        self.send.send_data(bytes, false).map_err(transport_error)?;
         Poll::Ready(Ok(count))
     }
 

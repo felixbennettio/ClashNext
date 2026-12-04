@@ -440,25 +440,36 @@ async fn cli_proxy_forwards_vmess_tcp_and_udp() {
         let yaml = format!(
             "proxies:\n  - {{name: edge, type: vmess, server: 127.0.0.1, port: {port}, uuid: {UUID}, udp: true}}\nrules: ['MATCH,edge']\n"
         );
+        let h2_name = crate::http2::tests::SERVER_NAME;
+        let chain = cn_dns::test_pki::issue_localhost_chain(h2_name, [87; 32], [88; 32]);
+        let mut server_tls = chain.server_config().as_ref().clone();
+        server_tls.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_tls));
         let server = async {
             let security = Security::AesGcm;
-            for grpc in [false, true] {
+            for protocol in ["tcp", "grpc", "h2"] {
                 for (command, ping, pong) in [
                     (TCP, b"tcp ping", b"tcp pong"),
                     (UDP, b"udp ping", b"udp pong"),
                 ] {
                     let (socket, _) = listener.accept().await.unwrap();
-                    let mut stream: BoxStream = if grpc {
-                        Box::new(
+                    let mut stream: BoxStream = match protocol {
+                        "grpc" => Box::new(
                             crate::grpc::tests::accept_test_tunnel(
                                 socket,
                                 &format!("127.0.0.1:{port}"),
                                 "vmess-proxy",
                             )
                             .await,
-                        )
-                    } else {
-                        Box::new(socket)
+                        ),
+                        "h2" => {
+                            let tls = acceptor.accept(socket).await.unwrap();
+                            assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+                            Box::new(crate::http2::tests::accept_raw_test_tunnel(
+                                tls, "www.example.com", "/vmess", http::Method::POST,
+                            ).await)
+                        }
+                        _ => Box::new(socket),
                     };
                     let (request, marker) = peer_request(&mut stream, command, security).await;
                     let (response, header) = peer_response(request, marker);
@@ -484,6 +495,16 @@ async fn cli_proxy_forwards_vmess_tcp_and_udp() {
                 "route": {"final":"edge"}
             }).to_string();
             let proxy = CliProxy::start_with_format(&json, "singbox", None).await;
+            proxy.check_tcp("echo.test", 53).await;
+            proxy.check_udp("echo.test", 53).await;
+            let json = serde_json::json!({
+                "outbounds": [{"type": "vmess", "tag": "edge", "server": "127.0.0.1",
+                    "server_port": port, "uuid": UUID, "security": "aes-128-gcm",
+                    "tls": {"enabled": true, "server_name": h2_name},
+                    "transport": {"type": "http", "method": "POST", "path": "/vmess"}}],
+                "route": {"final": "edge"}
+            }).to_string();
+            let proxy = CliProxy::start_with_format(&json, "singbox", Some(&chain.ca_der)).await;
             proxy.check_tcp("echo.test", 53).await;
             proxy.check_udp("echo.test", 53).await;
         };

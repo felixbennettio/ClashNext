@@ -98,12 +98,23 @@ pub(crate) async fn open_http2_split(
     open_http2_stream(stream, upload, Http2Mode::Raw, Some(download)).await
 }
 
-async fn open_http2_stream(
+pub(crate) async fn open_http2_download(
     stream: BoxStream,
     request: Request<()>,
-    mode: Http2Mode,
-    download: Option<Request<()>>,
-) -> Result<BoxStream, DialFailure> {
+) -> Result<(BoxStream, h2::client::SendRequest<Bytes>), DialFailure> {
+    let (mut sender, driver) = connect_http2(stream).await?;
+    let (response, send) = sender
+        .send_request(request, true)
+        .map_err(|_| DialFailure::protocol())?;
+    let mut download =
+        Http2Stream::new(Http2Mode::Raw, driver, response, send, UploadResponse::Done);
+    download.write_closed = true;
+    Ok((Box::new(download), sender))
+}
+
+async fn connect_http2(
+    stream: BoxStream,
+) -> Result<(h2::client::SendRequest<Bytes>, ConnectionDriver), DialFailure> {
     let (sender, connection) = h2::client::Builder::new()
         .max_header_list_size(8192)
         .max_send_buffer_size(WRITE_CHUNK + MAX_FRAME_OVERHEAD)
@@ -111,7 +122,17 @@ async fn open_http2_stream(
         .await
         .map_err(|_| DialFailure::protocol())?;
     let driver = ConnectionDriver(tokio::spawn(connection));
-    let mut sender = sender.ready().await.map_err(|_| DialFailure::protocol())?;
+    let sender = sender.ready().await.map_err(|_| DialFailure::protocol())?;
+    Ok((sender, driver))
+}
+
+async fn open_http2_stream(
+    stream: BoxStream,
+    request: Request<()>,
+    mode: Http2Mode,
+    download: Option<Request<()>>,
+) -> Result<BoxStream, DialFailure> {
+    let (mut sender, driver) = connect_http2(stream).await?;
     let download_response = if let Some(download) = download {
         let (response, _) = sender
             .send_request(download, true)
@@ -129,18 +150,13 @@ async fn open_http2_stream(
         None => (response, UploadResponse::Done),
     };
     // The peer may send response headers after the outbound protocol writes its request.
-    Ok(Box::new(Http2Stream {
+    Ok(Box::new(Http2Stream::new(
         mode,
-        _driver: driver,
-        response: Some(response),
-        upload_response,
+        driver,
+        response,
         send,
-        recv: None,
-        decode: Decoder::default(),
-        read_closed: false,
-        read_failed: false,
-        write_closed: false,
-    }))
+        upload_response,
+    )))
 }
 
 struct ConnectionDriver(JoinHandle<Result<(), h2::Error>>);
@@ -263,6 +279,27 @@ struct Http2Stream {
 }
 
 impl Http2Stream {
+    fn new(
+        mode: Http2Mode,
+        driver: ConnectionDriver,
+        response: h2::client::ResponseFuture,
+        send: h2::SendStream<Bytes>,
+        upload_response: UploadResponse,
+    ) -> Self {
+        Self {
+            mode,
+            _driver: driver,
+            response: Some(response),
+            upload_response,
+            send,
+            recv: None,
+            decode: Decoder::default(),
+            read_closed: false,
+            read_failed: false,
+            write_closed: false,
+        }
+    }
+
     fn poll_receive(
         &mut self,
         cx: &mut Context<'_>,

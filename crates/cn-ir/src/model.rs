@@ -570,7 +570,7 @@ impl OutboundNode {
             OutboundSettings::Vless { transport, .. }
             | OutboundSettings::Vmess { transport, .. } => match transport {
                 TransportOpts::Xhttp { mode, .. }
-                    if !matches!(mode.as_str(), "stream-one" | "stream-up") =>
+                    if !matches!(mode.as_str(), "auto" | "stream-one" | "stream-up" | "packet-up") =>
                 {
                     EngineTier::BridgeProvider
                 }

@@ -260,7 +260,7 @@ impl ShadowTls {
     }
 }
 
-fn error(node: &OutboundNode, field: &str, message: &str) -> ConfigError {
+fn error(node: &OutboundNode, field: &str, message: &'static str) -> ConfigError {
     ConfigError::new(format!("proxies[{}].{field}", node.name), message)
 }
 
@@ -296,7 +296,7 @@ impl RollingTag {
     fn append(&mut self, data: &[u8], chained: bool) -> [u8; TAG] {
         self.0.update(data);
         let digest = self.0.clone().sign();
-        let tag = digest.as_ref()[..TAG].try_into().expect("four byte tag");
+        let tag: [u8; TAG] = digest.as_ref()[..TAG].try_into().expect("four byte tag");
         if chained {
             self.0.update(&tag);
         }

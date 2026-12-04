@@ -150,24 +150,49 @@ async fn rejects_untrusted_certificates_and_incorrect_peer_password() {
 #[ignore = "run with CLASHNEXT_TEST_CN pointing to the built CLI"]
 async fn cli_proxy_forwards_shadowtls_shadowsocks_tcp() {
     timeout(Duration::from_secs(25), async {
-        for (cipher, method, password, key_bytes) in [
+        for (singbox, cipher, method, password, key_bytes) in [
             (
+                false,
                 "aes-128-gcm",
                 CipherKind::AES_128_GCM,
                 "ss-pass".to_owned(),
                 evp_bytes_to_key(b"ss-pass", 16),
             ),
             (
+                false,
                 "2022-blake3-aes-128-gcm",
                 CipherKind::AEAD2022_BLAKE3_AES_128_GCM,
                 STANDARD.encode([7; 16]),
                 vec![7; 16],
             ),
+            (
+                true,
+                "aes-128-gcm",
+                CipherKind::AES_128_GCM,
+                "ss-pass".to_owned(),
+                evp_bytes_to_key(b"ss-pass", 16),
+            ),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let chain = issue_localhost_chain(NAME, [73; 32], [74; 32]);
-            let profile = profile(listener.local_addr().unwrap().port(), cipher, &password);
-            let cli = CliProxy::start(&profile, Some(&chain.ca_der)).await;
+            let port = listener.local_addr().unwrap().port();
+            let cli = if singbox {
+                let config = serde_json::json!({
+                    "outbounds": [
+                        {"type":"shadowsocks", "tag":"edge", "server":"127.0.0.1",
+                         "server_port":port, "method":cipher, "password":password,
+                         "network":"tcp", "detour":"carrier"},
+                        {"type":"shadowtls", "tag":"carrier", "server":"127.0.0.1",
+                         "server_port":port, "version":3, "password":PASSWORD,
+                         "tls":{"enabled":true, "server_name":NAME}}
+                    ],
+                    "route": {"final":"edge"}
+                })
+                .to_string();
+                CliProxy::start_with_format(&config, "singbox", Some(&chain.ca_der)).await
+            } else {
+                CliProxy::start(&profile(port, cipher, &password), Some(&chain.ca_der)).await
+            };
             let peer = async {
                 let (socket, _) = listener.accept().await.unwrap();
                 let (socket, random) =

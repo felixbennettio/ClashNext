@@ -24,10 +24,7 @@ use shadowsocks::{
         CipherKind,
     },
     relay::{
-        tcprelay::{
-            crypto_io::{CryptoRead, CryptoStream, CryptoWrite},
-            StreamType,
-        },
+        tcprelay::crypto_io::{CryptoRead, CryptoStream, CryptoWrite, StreamType},
         udprelay::{crypto_io::encrypt_client_payload, options::UdpSocketControlData},
         Address,
     },

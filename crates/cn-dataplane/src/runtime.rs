@@ -12,6 +12,7 @@ use crate::{
         bind_udp_matching, BoxStream, ShadowsocksUdpSession, ShadowsocksUpstream, TrojanUdpSession,
         UpstreamEndpoint, UDP_BUFFER_LEN,
     },
+    ss2022::Shadowsocks2022Udp,
     telemetry::{
         ConnectionSnapshot, FailureKind, NodeLease, SessionGuard, Telemetry, TelemetrySnapshot,
         TrafficWindowSnapshot,
@@ -82,6 +83,7 @@ pub(crate) enum UdpFlowTransport {
 
 pub(crate) enum ProxyUdpSession {
     Vmess(VmessUdp),
+    Shadowsocks2022(Shadowsocks2022Udp),
     Hysteria2(Hysteria2Udp),
 }
 
@@ -89,6 +91,7 @@ impl ProxyUdpSession {
     pub(crate) async fn send(&self, payload: &[u8]) -> Result<(), DialFailure> {
         match self {
             Self::Vmess(session) => session.send(payload).await,
+            Self::Shadowsocks2022(session) => session.send(payload).await,
             Self::Hysteria2(session) => session.send(payload).await,
         }
     }
@@ -96,6 +99,7 @@ impl ProxyUdpSession {
     pub(crate) async fn recv(&self) -> Result<Vec<u8>, DialFailure> {
         match self {
             Self::Vmess(session) => session.recv().await,
+            Self::Shadowsocks2022(session) => session.recv().await,
             Self::Hysteria2(session) => session.recv().await,
         }
     }
@@ -741,6 +745,7 @@ impl ProxyRuntime {
                     RouteAction::Http(u) => u.connect_over_stream(transport, target).await,
                     RouteAction::Trojan(u) => u.connect_over_stream(transport, target).await,
                     RouteAction::Shadowsocks(u) => u.connect_over_stream(transport, target).await,
+                    RouteAction::Shadowsocks2022(u) => u.connect_over_stream(transport, target).await,
                     RouteAction::Vless(u) => u.connect_over_stream(transport, target).await,
                     RouteAction::Vmess(u) => u.connect_over_stream(transport, &target).await,
                 }?;
@@ -943,6 +948,13 @@ impl ProxyRuntime {
                         .await?;
                     let session = upstream.open_udp_over_stream(stream, target).await?;
                     Ok((UdpFlowTransport::Trojan(session), leases))
+                }
+                RouteAction::Shadowsocks2022(upstream) if upstream.supports_udp() => {
+                    let session = upstream.open_udp(target).await?;
+                    Ok((
+                        UdpFlowTransport::Proxy(ProxyUdpSession::Shadowsocks2022(session)),
+                        Vec::new(),
+                    ))
                 }
                 RouteAction::Vmess(upstream) if upstream.supports_udp() => {
                     let (stream, _, leases) = self
@@ -1314,7 +1326,10 @@ impl ProxyRuntime {
                         }
                     }
                 }
-                RouteAction::WireGuard(..) | RouteAction::Vmess(_) | RouteAction::Hysteria2(_) => {
+                RouteAction::WireGuard(..)
+                | RouteAction::Vmess(_)
+                | RouteAction::Hysteria2(_)
+                | RouteAction::Shadowsocks2022(_) => {
                     let started = Instant::now();
                     let exchange = async {
                         let (transport, _leases) = self

@@ -21,6 +21,7 @@ pub mod protocols;
 pub mod runtime;
 pub mod sniff;
 mod socks4;
+mod ss2022;
 pub mod telemetry;
 pub mod tun;
 mod tun_udp;

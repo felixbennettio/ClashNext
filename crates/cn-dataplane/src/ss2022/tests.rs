@@ -1,0 +1,150 @@
+use super::*;
+use crate::cli_test_support::CliProxy;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use shadowsocks::relay::{
+    tcprelay::ProxyServerStream,
+    udprelay::crypto_io::{decrypt_client_payload, encrypt_server_payload},
+};
+use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+
+const TARGET: TargetAddr<'static> = TargetAddr {
+    host: TargetHost::Domain("echo.test"),
+    port: 53,
+};
+const METHODS: [&str; 3] = [
+    "2022-blake3-aes-128-gcm",
+    "2022-blake3-aes-256-gcm",
+    "2022-blake3-chacha20-poly1305",
+];
+
+fn yaml(method: &str, port: u16, key: &[u8]) -> String {
+    let key = STANDARD.encode(key);
+    format!("proxies:\n  - {{name: edge, type: ss, server: 127.0.0.1, port: {port}, cipher: {method}, password: '{key}', udp: true}}\nrules: ['MATCH,edge']\n")
+}
+
+#[test]
+fn replay_windows_bound_sessions_and_allow_unseen_reordering() {
+    let mut state = ReceiveState::default();
+    let now = Instant::now();
+    assert!(state.accept(1, 10, now));
+    assert!(state.accept(1, 9, now));
+    assert!(!state.accept(1, 9, now));
+    assert!(state.accept(1, 138, now));
+    assert!(!state.accept(1, 10, now));
+    for id in 2..=MAX_SERVER_SESSIONS as u64 {
+        assert!(state.accept(id, 1, now));
+    }
+    assert!(!state.accept(100, 1, now));
+    assert!(state.accept(100, 1, now + SESSION_IDLE));
+}
+
+async fn tcp_peer(peer: TcpListener, method: CipherKind, key: &[u8]) {
+    let (stream, _) = peer.accept().await.unwrap();
+    let mut stream = ProxyServerStream::from_stream(
+        Context::new_shared(ServerType::Server),
+        stream,
+        method,
+        key,
+    );
+    let expected = target_address(TARGET).unwrap();
+    assert_eq!(stream.handshake().await.unwrap(), expected);
+    let mut ping = [0; 8];
+    stream.read_exact(&mut ping).await.unwrap();
+    assert_eq!(&ping, b"tcp ping");
+    stream.write_all(b"tcp pong").await.unwrap();
+    stream.flush().await.unwrap();
+}
+
+async fn udp_peer(peer: UdpSocket, method: CipherKind, key: &[u8], with_replay: bool) {
+    let context = Context::new(ServerType::Server);
+    let expected = target_address(TARGET).unwrap();
+    let mut input = [0u8; 8192];
+    let (n, client) = peer.recv_from(&mut input).await.unwrap();
+    let (len, addr, control) =
+        decrypt_client_payload(&context, method, key, &mut input[..n], None).unwrap();
+    assert_eq!(addr, expected);
+    assert_eq!(&input[..len], b"udp ping");
+    let mut control = control.unwrap();
+    control.server_session_id = 42;
+    let mut packet = BytesMut::new();
+    encrypt_server_payload(
+        &context,
+        method,
+        key,
+        &expected,
+        &control,
+        b"udp pong",
+        &mut packet,
+    );
+    peer.send_to(&packet, client).await.unwrap();
+    if with_replay {
+        peer.send_to(&packet, client).await.unwrap();
+        packet.clear();
+        control.packet_id += 1;
+        encrypt_server_payload(
+            &context,
+            method,
+            key,
+            &expected,
+            &control,
+            b"next",
+            &mut packet,
+        );
+        peer.send_to(&packet, client).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn native_udp_drops_replayed_authenticated_packets() {
+    for name in METHODS {
+        timeout(Duration::from_secs(5), async {
+            let method = cipher_kind(name).unwrap();
+            let key = vec![21; method.key_len()];
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let profile = cn_ir::clash::import_clash_yaml(&yaml(
+                name,
+                peer.local_addr().unwrap().port(),
+                &key,
+            ))
+            .unwrap();
+            let upstream =
+                Shadowsocks2022Upstream::from_node(profile.find_node("edge").unwrap()).unwrap();
+            let flow = upstream.open_udp(TARGET).await.unwrap();
+            let client = async {
+                flow.send(b"udp ping").await.unwrap();
+                assert_eq!(flow.recv().await.unwrap(), b"udp pong");
+                assert_eq!(flow.recv().await.unwrap(), b"next");
+            };
+            tokio::join!(udp_peer(peer, method, &key, true), client);
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the built cn binary (desktop CLI workflow)"]
+async fn cli_proxy_forwards_ss2022_tcp_and_udp() {
+    for name in METHODS {
+        timeout(Duration::from_secs(20), async {
+            let method = cipher_kind(name).unwrap();
+            let key = vec![21; method.key_len()];
+            let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let local = tcp.local_addr().unwrap();
+            let udp = UdpSocket::bind(local).await.unwrap();
+            let config = yaml(name, local.port(), &key);
+            let proxy = CliProxy::start(&config, None).await;
+            let client = async {
+                proxy.check_tcp("echo.test", 53).await;
+                proxy.check_udp("echo.test", 53).await;
+            };
+            tokio::join!(
+                tcp_peer(tcp, method, &key),
+                udp_peer(udp, method, &key, false),
+                client
+            );
+        })
+        .await
+        .unwrap();
+    }
+}

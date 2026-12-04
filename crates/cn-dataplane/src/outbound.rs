@@ -9,6 +9,7 @@ use crate::{
         VlessUpstream, UDP_BUFFER_LEN,
     },
     socks4::Socks4Upstream,
+    ss2022::{is_ss2022_cipher, Shadowsocks2022Upstream},
     telemetry::{FailureKind, Telemetry},
     vmess::VmessUpstream,
     wg_outbound::WireGuardOutbound,
@@ -485,6 +486,7 @@ pub(crate) enum RouteAction {
     Http(HttpConnectUpstream),
     Trojan(TrojanUpstream),
     Shadowsocks(ShadowsocksUpstream),
+    Shadowsocks2022(Shadowsocks2022Upstream),
     Vless(VlessUpstream),
     Vmess(VmessUpstream),
     Hysteria2(Hysteria2Upstream),
@@ -500,6 +502,7 @@ impl RouteAction {
             Self::Http(u) => Some(u.upstream_endpoint()),
             Self::Trojan(u) => Some(u.upstream_endpoint()),
             Self::Shadowsocks(u) => Some(u.upstream_endpoint()),
+            Self::Shadowsocks2022(u) => Some(u.upstream_endpoint()),
             Self::Vless(u) => Some(u.upstream_endpoint()),
             Self::Vmess(u) => Some(u.upstream_endpoint()),
             Self::Hysteria2(u) => Some(u.upstream_endpoint()),
@@ -517,6 +520,7 @@ impl RouteAction {
             Self::Direct | Self::Reject => true,
             Self::Socks5(u) => u.supports_udp(),
             Self::Shadowsocks(u) => u.supports_udp(),
+            Self::Shadowsocks2022(u) => u.supports_udp(),
             Self::Trojan(u) => u.supports_udp(),
             Self::Vmess(u) => u.supports_udp(),
             Self::Hysteria2(u) => u.udp_enabled(),
@@ -545,6 +549,10 @@ impl fmt::Debug for RouteAction {
             Self::Trojan(u) => f.debug_tuple("Trojan").field(u.upstream_endpoint()).finish(),
             Self::Shadowsocks(u) => f
                 .debug_tuple("Shadowsocks")
+                .field(u.upstream_endpoint())
+                .finish(),
+            Self::Shadowsocks2022(u) => f
+                .debug_tuple("Shadowsocks2022")
                 .field(u.upstream_endpoint())
                 .finish(),
             Self::Vless(u) => f.debug_tuple("Vless").field(u.upstream_endpoint()).finish(),
@@ -1045,6 +1053,7 @@ impl OutboundTable {
                 RouteAction::Http(_) => "Http",
                 RouteAction::Trojan(_) => "Trojan",
                 RouteAction::Shadowsocks(_) => "Shadowsocks",
+                RouteAction::Shadowsocks2022(_) => "Shadowsocks2022",
                 RouteAction::Vless(_) => "Vless",
                 RouteAction::Vmess(_) => "Vmess",
                 RouteAction::Hysteria2(_) => "Hysteria2",
@@ -1477,6 +1486,9 @@ fn compile_node(node: &OutboundNode, roots: &RootCertStore) -> Result<RouteActio
         OutboundSettings::Trojan { .. } => {
             Ok(RouteAction::Trojan(TrojanUpstream::from_node(node, roots)?))
         }
+        OutboundSettings::Shadowsocks { cipher, .. } if is_ss2022_cipher(cipher) => Ok(
+            RouteAction::Shadowsocks2022(Shadowsocks2022Upstream::from_node(node)?),
+        ),
         OutboundSettings::Shadowsocks { .. } => Ok(RouteAction::Shadowsocks(
             ShadowsocksUpstream::from_node(node)?,
         )),

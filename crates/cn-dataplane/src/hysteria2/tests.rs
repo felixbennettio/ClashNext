@@ -442,6 +442,7 @@ async fn cli_proxy_forwards_hysteria2_tcp_and_udp() {
         let yaml = format!(
             "proxies:\n  - {{name: edge, type: hysteria2, server: 127.0.0.1, port: {port}, sni: {TEST_NAME}, password: {AUTH}, obfs: salamander, obfs-password: {OBFS}}}\nrules: ['MATCH,edge']\n"
         );
+        let (done, finished) = tokio::sync::oneshot::channel();
         let server = async {
             let (connection, _http3) = authenticate(&peer, 233, Some("true"), Some("auto")).await;
             let (mut send, mut recv) = accept_tcp(&connection, DOMAIN_ADDR).await;
@@ -459,12 +460,13 @@ async fn cli_proxy_forwards_hysteria2_tcp_and_udp() {
             assert_eq!(request.payload.as_ref(), b"udp ping");
             let reply = make_datagram(incoming[..4].try_into().unwrap(), 0, 0, 1, DOMAIN_ADDR, b"udp pong");
             connection.send_datagram(reply).unwrap();
-            connection.closed().await;
+            finished.await.unwrap();
         };
         let client = async {
             let proxy = CliProxy::start(&yaml, Some(&chain.ca_der)).await;
             proxy.check_tcp("echo.example.test", 53).await;
             proxy.check_udp("echo.example.test", 53).await;
+            done.send(()).unwrap();
         };
         tokio::join!(server, client);
     }).await.unwrap();

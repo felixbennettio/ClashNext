@@ -750,8 +750,12 @@ impl ProxyRuntime {
                     let (stream, local_addr) = upstream.connect(target).await?;
                     return Ok((stream, local_addr, Vec::new()));
                 }
+                if matches!(action, RouteAction::ShadowTls(_)) {
+                    return Err(DialFailure::protocol());
+                }
                 let (transport, local_addr, leases) = self
-                    .open_endpoint_transport(policy, endpoint, hop_num)
+                    .open_endpoint_transport(policy, endpoint, hop_num,
+                        matches!(action, RouteAction::Shadowsocks(_) | RouteAction::Shadowsocks2022(_)))
                     .await?;
                 let stream = match action {
                     RouteAction::Direct
@@ -760,6 +764,7 @@ impl ProxyRuntime {
                     | RouteAction::Ssh(_)
                     | RouteAction::Tuic(_)
                     | RouteAction::AnyTls(_)
+                    | RouteAction::ShadowTls(_)
                     | RouteAction::Hysteria2(_) => {
                         unreachable!()
                     }
@@ -797,6 +802,7 @@ impl ProxyRuntime {
         policy: &CompiledPolicy,
         endpoint: &UpstreamEndpoint,
         hop_num: usize,
+        allow_shadowtls: bool,
     ) -> Result<(BoxStream, Option<SocketAddr>, Vec<NodeLease>), DialFailure> {
         match endpoint {
             UpstreamEndpoint::Direct(addr) => match TcpStream::connect(*addr).await {
@@ -828,6 +834,31 @@ impl ProxyRuntime {
                             kind: FailureKind::PermissionDenied,
                         };
                         continue;
+                    }
+                    if let RouteAction::ShadowTls(carrier) = detour_action {
+                        if !allow_shadowtls || hop_num >= MAX_CHAIN_HOPS {
+                            continue;
+                        }
+                        let start = Instant::now();
+                        let prepare = Box::pin(self.open_endpoint_transport(
+                            policy, carrier.upstream_endpoint(), hop_num + 1, false,
+                        ));
+                        let established = async {
+                            let (stream, local, leases) = prepare.await?;
+                            let stream = carrier.wrap(stream).await?;
+                            Ok::<_, DialFailure>((stream, local, leases))
+                        }.await;
+                        match established {
+                            Ok((stream, local, mut leases)) => {
+                                leases.push(self.telemetry.record_node_success(detour_name, start.elapsed()));
+                                return Ok((stream, local, leases));
+                            }
+                            Err(failure) => {
+                                self.telemetry.record_node_failure(detour_name, failure.kind);
+                                last_err = failure;
+                                continue;
+                            }
+                        }
                     }
                     match self
                         .dial_route_action(
@@ -967,7 +998,7 @@ impl ProxyRuntime {
                 }
                 RouteAction::Trojan(upstream) => {
                     let (stream, _, leases) = self
-                        .open_endpoint_transport(policy, upstream.upstream_endpoint(), hop_num)
+                        .open_endpoint_transport(policy, upstream.upstream_endpoint(), hop_num, false)
                         .await?;
                     let session = upstream.open_udp_over_stream(stream, target).await?;
                     Ok((UdpFlowTransport::Trojan(session), leases))
@@ -981,7 +1012,7 @@ impl ProxyRuntime {
                 }
                 RouteAction::Vmess(upstream) if upstream.supports_udp() => {
                     let (stream, _, leases) = self
-                        .open_endpoint_transport(policy, upstream.upstream_endpoint(), hop_num)
+                        .open_endpoint_transport(policy, upstream.upstream_endpoint(), hop_num, false)
                         .await?;
                     let session = upstream.open_udp_over_stream(stream, &target).await?;
                     Ok((UdpFlowTransport::Proxy(ProxyUdpSession::Vmess(session)), leases))
@@ -1335,7 +1366,7 @@ impl ProxyRuntime {
                     let started = Instant::now();
                     let fut = async {
                         let (transport, _, _leases) = self
-                            .open_endpoint_transport(&policy, u.upstream_endpoint(), 1)
+                            .open_endpoint_transport(&policy, u.upstream_endpoint(), 1, false)
                             .await?;
                         u.exchange_udp_over_stream(transport, target_addr, payload)
                             .await

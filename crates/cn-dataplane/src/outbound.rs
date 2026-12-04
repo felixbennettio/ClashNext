@@ -3,6 +3,7 @@
 
 use crate::{
     anytls::AnyTlsUpstream,
+    shadowtls::ShadowTls,
     hysteria2::Hysteria2Upstream,
     tuic::TuicUpstream,
     protocols::{
@@ -496,6 +497,7 @@ pub(crate) enum RouteAction {
     Hysteria2(Hysteria2Upstream),
     Tuic(TuicUpstream),
     AnyTls(AnyTlsUpstream),
+    ShadowTls(ShadowTls),
     WireGuard(WireGuardOutbound, Option<Arc<OutboundNode>>),
 }
 
@@ -515,6 +517,7 @@ impl RouteAction {
             Self::Hysteria2(u) => Some(u.upstream_endpoint()),
             Self::Tuic(u) => Some(u.upstream_endpoint()),
             Self::AnyTls(u) => Some(u.upstream_endpoint()),
+            Self::ShadowTls(u) => Some(u.upstream_endpoint()),
             Self::WireGuard(u, _) => Some(u.upstream_endpoint()),
         }
     }
@@ -535,6 +538,7 @@ impl RouteAction {
             Self::Hysteria2(u) => u.udp_enabled(),
             Self::Tuic(u) => u.supports_udp(),
             Self::AnyTls(u) => u.supports_udp(),
+            Self::ShadowTls(_) => false,
             Self::WireGuard(u, _) => u.udp_enabled(),
             Self::Http(_) | Self::Vless(_) | Self::Socks4(_) | Self::Ssh(_) => false,
         }
@@ -574,6 +578,7 @@ impl fmt::Debug for RouteAction {
                 .field(u.upstream_endpoint())
                 .finish(),
             Self::Tuic(u) => f.debug_tuple("TUIC").field(u.upstream_endpoint()).finish(),
+            Self::ShadowTls(u) => f.debug_tuple("ShadowTLS").field(u.upstream_endpoint()).finish(),
             Self::AnyTls(u) => f
                 .debug_tuple("AnyTLS")
                 .field(u.upstream_endpoint())
@@ -1077,6 +1082,7 @@ impl OutboundTable {
                 RouteAction::Hysteria2(_) => "Hysteria2",
                 RouteAction::Tuic(_) => "TUIC",
                 RouteAction::AnyTls(_) => "AnyTLS",
+                RouteAction::ShadowTls(_) => "ShadowTLS",
                 RouteAction::WireGuard(..) => "WireGuard",
             };
             let udp = action.supports_udp();
@@ -1508,10 +1514,10 @@ fn compile_node(node: &OutboundNode, roots: &RootCertStore) -> Result<RouteActio
             Ok(RouteAction::Trojan(TrojanUpstream::from_node(node, roots)?))
         }
         OutboundSettings::Shadowsocks { cipher, .. } if is_ss2022_cipher(cipher) => Ok(
-            RouteAction::Shadowsocks2022(Shadowsocks2022Upstream::from_node(node)?),
+            RouteAction::Shadowsocks2022(Shadowsocks2022Upstream::from_node(node, roots)?),
         ),
         OutboundSettings::Shadowsocks { .. } => Ok(RouteAction::Shadowsocks(
-            ShadowsocksUpstream::from_node(node)?,
+            ShadowsocksUpstream::from_node(node, roots)?,
         )),
         OutboundSettings::Vless { .. } => {
             Ok(RouteAction::Vless(VlessUpstream::from_node(node, roots)?))
@@ -1526,6 +1532,7 @@ fn compile_node(node: &OutboundNode, roots: &RootCertStore) -> Result<RouteActio
         OutboundSettings::AnyTls { .. } => {
             Ok(RouteAction::AnyTls(AnyTlsUpstream::from_node(node, roots)?))
         }
+        OutboundSettings::ShadowTls { .. } => Ok(RouteAction::ShadowTls(ShadowTls::from_node(node, roots)?)),
         OutboundSettings::WireGuard { .. } => {
             let upstream = WireGuardOutbound::from_node(node)?;
             let config = upstream

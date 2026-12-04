@@ -2,6 +2,7 @@
 
 use crate::{clash::AMNEZIA_WG_OPTION, model::*};
 use serde_yaml::{Mapping, Value};
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -278,6 +279,52 @@ pub(crate) fn validate_anytls_export(
     Ok(())
 }
 
+fn export_shadowtls_plugin_opts(
+    node: &OutboundNode,
+    opts: &BTreeMap<String, String>,
+    prefix: &str,
+) -> Result<Mapping, ExportError> {
+    if node.udp {
+        return Err(ExportError::new(
+            format!("{prefix}.udp"),
+            "the ShadowTLS plugin supports only TCP",
+        ));
+    }
+    if node.tls.is_some() {
+        return Err(ExportError::new(
+            format!("{prefix}.tls"),
+            "the ShadowTLS plugin uses plugin-opts for its TLS handshake",
+        ));
+    }
+    let prefix = format!("{prefix}.plugin-opts");
+    if opts
+        .keys()
+        .any(|key| !matches!(key.as_str(), "host" | "password" | "version"))
+    {
+        return Err(ExportError::new(prefix, "contains unsupported options"));
+    }
+    let host = opts
+        .get("host")
+        .filter(|host| is_shadowtls_dns_name(host))
+        .ok_or_else(|| ExportError::new(format!("{prefix}.host"), "expected a DNS name"))?;
+    let password = opts
+        .get("password")
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| ExportError::new(format!("{prefix}.password"), "must not be blank"))?;
+    let version = opts
+        .get("version")
+        .and_then(|v| v.parse::<u8>().ok())
+        .filter(|v| (1..=3).contains(v))
+        .ok_or_else(|| {
+            ExportError::new(format!("{prefix}.version"), "expected ShadowTLS version 1, 2, or 3")
+        })?;
+    let mut out = Mapping::new();
+    put(&mut out, "host", host.clone());
+    put(&mut out, "password", password.clone());
+    put(&mut out, "version", u64::from(version));
+    Ok(out)
+}
+
 fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, ExportError> {
     let prefix = format!("proxies[{index}]");
     let mut m = Mapping::new();
@@ -385,7 +432,11 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
             if let Some(pl) = plugin {
                 put(&mut m, "plugin", pl.clone());
             }
-            if !plugin_opts.is_empty() {
+            if plugin.as_deref() == Some(SHADOWTLS_PLUGIN) {
+                let opts = export_shadowtls_plugin_opts(node, plugin_opts, &prefix)?;
+                put(&mut m, "plugin-opts", Value::Mapping(opts));
+                put(&mut m, "udp", false);
+            } else if !plugin_opts.is_empty() {
                 let mut opts = Mapping::new();
                 for (k, v) in plugin_opts {
                     put(&mut opts, k, v.clone());
@@ -581,6 +632,12 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
                 put(&mut m, AMNEZIA_WG_OPTION, value);
             }
             false
+        }
+        OutboundSettings::ShadowTls { .. } => {
+            return Err(ExportError::new(
+                format!("{prefix}.type"),
+                "standalone ShadowTLS and its detour chains cannot be exported as a Mihomo Shadowsocks plugin",
+            ));
         }
         _ => {
             return Err(ExportError::new(

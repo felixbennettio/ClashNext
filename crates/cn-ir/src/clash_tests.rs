@@ -321,3 +321,23 @@ rules: ['MATCH,edge']";
         assert!(crate::singbox::export_singbox_json(&profile).is_err());
     }
 }
+
+#[test]
+fn vless_packet_encoding_preserves_format_defaults() {
+    let yaml = "proxies:\n  - {name: edge, type: vless, server: 127.0.0.1, port: 443, uuid: a2597bca-ffff-4aab-ae86-2a0b93d50caf, udp: true}\nrules: ['MATCH,edge']";
+    for (suffix, expected) in [("", "xudp"), (", packet-addr: true", "packetaddr")] {
+        let profile = import_clash_yaml(&yaml.replace("udp: true", &format!("udp: true{suffix}"))).unwrap();
+        let json = crate::singbox::export_singbox_json(&profile).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let edge = value["outbounds"].as_array().unwrap().iter().find(|n| n["tag"] == "edge").unwrap();
+        assert_eq!(edge["packet_encoding"], expected);
+        let restored = crate::singbox::import_singbox_json(&json).unwrap();
+        assert_eq!(restored.find_node("edge").unwrap().settings, profile.find_node("edge").unwrap().settings);
+    }
+    let json = r#"{"outbounds":[{"type":"vless","tag":"edge","server":"127.0.0.1","server_port":443,"uuid":"a2597bca-ffff-4aab-ae86-2a0b93d50caf","packet_encoding":""}],"route":{"final":"edge"}}"#;
+    let fixed = crate::singbox::import_singbox_json(json).unwrap();
+    let exported = crate::singbox::export_singbox_json(&fixed).unwrap();
+    let restored = crate::singbox::import_singbox_json(&exported).unwrap();
+    assert_eq!(restored.find_node("edge").unwrap().settings, fixed.find_node("edge").unwrap().settings);
+    assert!(crate::export::export_clash_yaml(&fixed).unwrap_err().path.ends_with(".packet-encoding"));
+}

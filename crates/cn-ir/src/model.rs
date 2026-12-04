@@ -83,6 +83,15 @@ impl ProtocolKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VlessPacketEncoding {
+    Fixed,
+    #[default]
+    Xudp,
+    PacketAddr,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum TransportOpts {
@@ -251,6 +260,8 @@ pub enum OutboundSettings {
         uuid: String,
         #[serde(default)]
         flow: Option<String>,
+        #[serde(default)]
+        packet_encoding: VlessPacketEncoding,
         #[serde(default)]
         transport: TransportOpts,
     },

@@ -884,12 +884,19 @@ fn parse_singbox_node(
         "vless" => {
             let uuid = f.text("uuid")?;
             let flow = f.optional::<String>("flow")?;
+            let packet_encoding = match f.optional::<String>("packet_encoding")?.as_deref() {
+                None | Some("xudp") => VlessPacketEncoding::Xudp,
+                Some("") => VlessPacketEncoding::Fixed,
+                Some("packetaddr") => VlessPacketEncoding::PacketAddr,
+                Some(_) => return Err(import_err(format!("{}.packet_encoding", f.path), "unsupported VLESS packet encoding")),
+            };
             let tls = parse_singbox_tls(f, false)?;
             let transport = parse_singbox_transport(f, tls.as_ref())?;
             (
                 OutboundSettings::Vless {
                     uuid,
                     flow,
+                    packet_encoding,
                     transport,
                 },
                 tls,
@@ -1455,9 +1462,16 @@ fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, Expor
         OutboundSettings::Vless {
             uuid,
             flow,
+            packet_encoding,
             transport,
         } => {
             m.insert("uuid".into(), Value::String(uuid.clone()));
+            let packet_encoding = match packet_encoding {
+                VlessPacketEncoding::Fixed => "",
+                VlessPacketEncoding::Xudp => "xudp",
+                VlessPacketEncoding::PacketAddr => "packetaddr",
+            };
+            m.insert("packet_encoding".into(), Value::String(packet_encoding.into()));
             if let Some(fl) = flow {
                 m.insert("flow".into(), Value::String(fl.clone()));
             }

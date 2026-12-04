@@ -19,6 +19,7 @@ use crate::{
         ConnectionSnapshot, FailureKind, NodeLease, SessionGuard, Telemetry, TelemetrySnapshot,
         TrafficWindowSnapshot,
     },
+    vless_udp::VlessUdp,
     vmess::VmessUdp,
     wg_outbound::{OuterSocket, WireGuardUdp},
     Host, Reply, Request,
@@ -84,6 +85,7 @@ pub(crate) enum UdpFlowTransport {
 }
 
 pub(crate) enum ProxyUdpSession {
+    Vless(VlessUdp),
     Vmess(VmessUdp),
     Shadowsocks2022(Shadowsocks2022Udp),
     Hysteria2(Hysteria2Udp),
@@ -95,6 +97,7 @@ impl ProxyUdpSession {
     pub(crate) async fn send(&self, payload: &[u8]) -> Result<(), DialFailure> {
         match self {
             Self::Vmess(session) => session.send(payload).await,
+            Self::Vless(session) => session.send(payload).await,
             Self::Shadowsocks2022(session) => session.send(payload).await,
             Self::Hysteria2(session) => session.send(payload).await,
             Self::Tuic(session) => session.send(payload).await,
@@ -105,6 +108,7 @@ impl ProxyUdpSession {
     pub(crate) async fn recv(&self) -> Result<Vec<u8>, DialFailure> {
         match self {
             Self::Vmess(session) => session.recv().await,
+            Self::Vless(session) => session.recv().await,
             Self::Shadowsocks2022(session) => session.recv().await,
             Self::Hysteria2(session) => session.recv().await,
             Self::Tuic(session) => session.recv().await,
@@ -1010,6 +1014,13 @@ impl ProxyRuntime {
                         Vec::new(),
                     ))
                 }
+                RouteAction::Vless(upstream) if upstream.supports_udp() => {
+                    let (stream, _, leases) = self
+                        .open_endpoint_transport(policy, upstream.upstream_endpoint(), hop_num, false)
+                        .await?;
+                    let session = upstream.open_udp_over_stream(stream, target).await?;
+                    Ok((UdpFlowTransport::Proxy(ProxyUdpSession::Vless(session)), leases))
+                }
                 RouteAction::Vmess(upstream) if upstream.supports_udp() => {
                     let (stream, _, leases) = self
                         .open_endpoint_transport(policy, upstream.upstream_endpoint(), hop_num, false)
@@ -1393,6 +1404,7 @@ impl ProxyRuntime {
                 }
                 RouteAction::WireGuard(..)
                 | RouteAction::Vmess(_)
+                | RouteAction::Vless(_)
                 | RouteAction::Hysteria2(_)
                 | RouteAction::Tuic(_)
                 | RouteAction::AnyTls(_)
@@ -1435,7 +1447,6 @@ impl ProxyRuntime {
                     }
                 }
                 RouteAction::Http(_)
-                | RouteAction::Vless(_)
                 | RouteAction::Socks4(_)
                 | RouteAction::ShadowTls(_)
                 | RouteAction::Ssh(_) => {

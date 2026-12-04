@@ -535,12 +535,13 @@ impl RouteAction {
             Self::Shadowsocks2022(u) => u.supports_udp(),
             Self::Trojan(u) => u.supports_udp(),
             Self::Vmess(u) => u.supports_udp(),
+            Self::Vless(u) => u.supports_udp(),
             Self::Hysteria2(u) => u.udp_enabled(),
             Self::Tuic(u) => u.supports_udp(),
             Self::AnyTls(u) => u.supports_udp(),
             Self::ShadowTls(_) => false,
             Self::WireGuard(u, _) => u.udp_enabled(),
-            Self::Http(_) | Self::Vless(_) | Self::Socks4(_) | Self::Ssh(_) => false,
+            Self::Http(_) | Self::Socks4(_) | Self::Ssh(_) => false,
         }
     }
 

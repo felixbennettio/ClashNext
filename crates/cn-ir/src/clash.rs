@@ -271,6 +271,27 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
                     .unwrap_or_else(super::model::default_hop_interval),
             }
         }
+        "tuic" => {
+            if f.optional::<bool>("disable-sni")?.unwrap_or(false) {
+                return Err(error(
+                    format!("{}.disable-sni", f.path),
+                    "disabling SNI is not supported",
+                ));
+            }
+            OutboundSettings::Tuic {
+                version: 5,
+                uuid: Some(f.text("uuid")?),
+                password: Some(f.text("password")?),
+                token: None,
+                congestion_control: f
+                    .optional("congestion-controller")?
+                    .unwrap_or_else(|| "cubic".into()),
+                udp_relay_mode: f
+                    .optional("udp-relay-mode")?
+                    .unwrap_or_else(|| "native".into()),
+                zero_rtt: f.optional("reduce-rtt")?.unwrap_or(false),
+            }
+        }
         _ => {
             return Err(error(
                 format!("{}.type", f.path),
@@ -279,7 +300,7 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
         }
     };
     let tls = match kind.as_str() {
-        "trojan" | "hysteria2" => tls(&mut f, true)?,
+        "trojan" | "hysteria2" | "tuic" => tls(&mut f, true)?,
         "http" | "socks5" | "vmess" | "vless" => tls(&mut f, false)?,
         _ => None,
     };
@@ -288,7 +309,9 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
         return Err(error(format!("{}.port", f.path), "port must be nonzero"));
     }
     let server = f.text("server")?;
-    let udp = f.optional("udp")?.unwrap_or(kind == "hysteria2");
+    let udp = f
+        .optional("udp")?
+        .unwrap_or(matches!(kind.as_str(), "hysteria2" | "tuic"));
     if kind == "ssh" && udp {
         return Err(error(format!("{}.udp", f.path), "SSH supports only TCP"));
     }

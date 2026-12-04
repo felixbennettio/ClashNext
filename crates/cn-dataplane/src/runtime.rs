@@ -2,6 +2,7 @@
 
 use crate::{
     hysteria2::Hysteria2Udp,
+    tuic::TuicUdp,
     map_connect_error,
     outbound::{
         hash_target_addr, ConfigError, DialFailure, OutboundTable, RouteAction, SelectionError,
@@ -85,6 +86,7 @@ pub(crate) enum ProxyUdpSession {
     Vmess(VmessUdp),
     Shadowsocks2022(Shadowsocks2022Udp),
     Hysteria2(Hysteria2Udp),
+    Tuic(TuicUdp),
 }
 
 impl ProxyUdpSession {
@@ -93,6 +95,7 @@ impl ProxyUdpSession {
             Self::Vmess(session) => session.send(payload).await,
             Self::Shadowsocks2022(session) => session.send(payload).await,
             Self::Hysteria2(session) => session.send(payload).await,
+            Self::Tuic(session) => session.send(payload).await,
         }
     }
 
@@ -101,6 +104,7 @@ impl ProxyUdpSession {
             Self::Vmess(session) => session.recv().await,
             Self::Shadowsocks2022(session) => session.recv().await,
             Self::Hysteria2(session) => session.recv().await,
+            Self::Tuic(session) => session.recv().await,
         }
     }
 }
@@ -730,6 +734,10 @@ impl ProxyRuntime {
                     let stream = upstream.connect(&target).await?;
                     return Ok((stream, None, Vec::new()));
                 }
+                if let RouteAction::Tuic(upstream) = action {
+                    let stream = upstream.connect(target).await?;
+                    return Ok((stream, None, Vec::new()));
+                }
                 if let RouteAction::Ssh(upstream) = action {
                     let (stream, local_addr) = upstream.connect(target).await?;
                     return Ok((stream, local_addr, Vec::new()));
@@ -742,6 +750,7 @@ impl ProxyRuntime {
                     | RouteAction::Reject
                     | RouteAction::WireGuard(..)
                     | RouteAction::Ssh(_)
+                    | RouteAction::Tuic(_)
                     | RouteAction::Hysteria2(_) => {
                         unreachable!()
                     }
@@ -971,6 +980,10 @@ impl ProxyRuntime {
                 RouteAction::Hysteria2(upstream) if upstream.udp_enabled() => {
                     let session = upstream.open_udp(&target).await?;
                     Ok((UdpFlowTransport::Proxy(ProxyUdpSession::Hysteria2(session)), Vec::new()))
+                }
+                RouteAction::Tuic(upstream) if upstream.supports_udp() => {
+                    let session = upstream.open_udp(target).await?;
+                    Ok((UdpFlowTransport::Proxy(ProxyUdpSession::Tuic(session)), Vec::new()))
                 }
                 RouteAction::WireGuard(upstream, _) if upstream.udp_enabled() => {
                     let remote = self.resolve_wireguard_target(target, destination).await?;
@@ -1334,6 +1347,7 @@ impl ProxyRuntime {
                 RouteAction::WireGuard(..)
                 | RouteAction::Vmess(_)
                 | RouteAction::Hysteria2(_)
+                | RouteAction::Tuic(_)
                 | RouteAction::Shadowsocks2022(_) => {
                     let started = Instant::now();
                     let exchange = async {

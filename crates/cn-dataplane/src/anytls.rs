@@ -177,14 +177,22 @@ impl AnyTlsUpstream {
 
     async fn open(&self, target: Vec<u8>, initial: &[u8]) -> Result<BoxStream, DialFailure> {
         let opened = async {
-            let mut session = match self.pool.take().await {
+            let pooled = self.pool.take().await;
+            let reused = pooled.is_some();
+            let mut session = match pooled {
                 Some(session) => session,
                 None => self.dial().await?,
             };
-            let id = session
-                .open(&self.pool, &target, initial)
-                .await
-                .map_err(|_| DialFailure::protocol())?;
+            let id = match session.open(&self.pool, &target, initial).await {
+                Err(error) if reused && is_transport_closed(error.kind()) => {
+                    // Only the destination has been sent. No application data is replayed.
+                    drop(session);
+                    session = self.dial().await?;
+                    session.open(&self.pool, &target, initial).await
+                }
+                result => result,
+            }
+            .map_err(|_| DialFailure::protocol())?;
             let (front, mut back) = tokio_io::duplex(COPY_CHUNK * 2);
             let pool = self.pool.clone();
             tokio::spawn(async move {
@@ -414,7 +422,7 @@ impl Session {
                 match classify(pool, &mut self.peer_v2, id, frame)? {
                     Action::Ignore => {}
                     Action::Heartbeat(id) => {
-                        heartbeats.try_send(id).map_err(|_| invalid_frame())?
+                        heartbeats.send(id).await.map_err(|_| invalid_frame())?
                     }
                     Action::Data(payload) => download.write_all(&payload).await?,
                     Action::Close => return Ok::<(), io::Error>(()),
@@ -579,6 +587,17 @@ fn push_frame(out: &mut Vec<u8>, cmd: u8, id: u32, data: &[u8]) {
             .to_be_bytes(),
     );
     out.extend_from_slice(data);
+}
+
+fn is_transport_closed(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
+    )
 }
 
 fn invalid_frame() -> io::Error {

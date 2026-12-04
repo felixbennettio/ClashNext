@@ -1,12 +1,13 @@
 use crate::{
-    outbound::{DialFailure, TargetAddr},
+    outbound::{ConfigError, DialFailure, TargetAddr},
     protocols::{
         encode_socks5_target, parse_node_endpoint, BoxStream, CompiledTls, UpstreamEndpoint,
     },
-    ConfigError, FailureKind, Reply,
+    telemetry::FailureKind,
+    Reply,
 };
 use bytes::{Buf, Bytes, BytesMut};
-use cn_ir::{OutboundNode, OutboundSettings};
+use cn_ir::model::{OutboundNode, OutboundSettings};
 use md5::Md5;
 use parking_lot::{Mutex, RwLock};
 use ring::rand::{SecureRandom, SystemRandom};

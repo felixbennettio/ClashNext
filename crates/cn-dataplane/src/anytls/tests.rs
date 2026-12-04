@@ -1,6 +1,7 @@
 use super::*;
 use crate::{cli_test_support::CliProxy, outbound::TargetHost};
 use cn_dns::test_pki::{issue_localhost_chain, TestCertChain};
+use cn_ir::clash::import_clash_yaml;
 use tokio::net::TcpListener;
 use tokio_rustls::{server::TlsStream, TlsAcceptor};
 
@@ -91,8 +92,8 @@ async fn reuses_tls_session_and_applies_padding_updates_to_new_connections() {
     timeout(Duration::from_secs(15), async {
         let listener = listener().await;
         let port = listener.local_addr().unwrap().port();
-        let chain = issue_localhost_chain(NAME);
-        let profile = cn_ir::import_clash_yaml(&profile(port, PASSWORD)).unwrap();
+        let chain = issue_localhost_chain(NAME, [39; 32], [51; 32]);
+        let profile = import_clash_yaml(&profile(port, PASSWORD)).unwrap();
         let upstream =
             AnyTlsUpstream::from_node(profile.find_node("edge").unwrap(), &chain.root_store())
                 .unwrap();
@@ -168,8 +169,8 @@ async fn rejects_untrusted_tls_and_bad_auth_or_refused_stream() {
     timeout(Duration::from_secs(15), async {
         let listener = listener().await;
         let port = listener.local_addr().unwrap().port();
-        let chain = issue_localhost_chain(NAME);
-        let node = |password| cn_ir::import_clash_yaml(&profile(port, password)).unwrap();
+        let chain = issue_localhost_chain(NAME, [40; 32], [52; 32]);
+        let node = |password| import_clash_yaml(&profile(port, password)).unwrap();
         let untrusted = node(PASSWORD);
         let rejected = node("wrong-password");
         let untrusted = AnyTlsUpstream::from_node(
@@ -212,7 +213,7 @@ async fn rejects_untrusted_tls_and_bad_auth_or_refused_stream() {
 async fn cli_proxy_forwards_anytls_tcp_and_uot() {
     timeout(Duration::from_secs(20), async {
         let listener = listener().await;
-        let chain = issue_localhost_chain(NAME);
+        let chain = issue_localhost_chain(NAME, [41; 32], [53; 32]);
         let proxy = CliProxy::start(
             &profile(listener.local_addr().unwrap().port(), PASSWORD),
             Some(&chain.ca_der),

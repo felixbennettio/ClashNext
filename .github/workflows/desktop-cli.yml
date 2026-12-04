@@ -26,6 +26,6 @@ jobs:
           cargo +stable build -p cn --bin cn
           export CLASHNEXT_TEST_CN="$GITHUB_WORKSPACE/target/debug/cn"
           if [ "$RUNNER_OS" = Windows ]; then
-            export CLASHNEXT_TEST_CN="$4{CLASHNEXT_TEST_CN}.exe"
+            export CLASHNEXT_TEST_CN="$CLASHNEXT_TEST_CN.exe"
           fi
           cargo +stable test -p cn-dataplane --lib cli_proxy_forwards -- --ignored

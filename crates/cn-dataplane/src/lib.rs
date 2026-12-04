@@ -10,6 +10,8 @@
 //! verbatim and never fall back to `DIRECT` unless `DIRECT` is explicitly
 //! configured as a group member.
 
+#[cfg(test)]
+mod cli_test_support;
 pub mod controller;
 mod hysteria2;
 pub mod outbound;

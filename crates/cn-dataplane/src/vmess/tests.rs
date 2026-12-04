@@ -3,7 +3,7 @@ use aes::cipher::BlockDecrypt;
 use cn_ir::model::TransportOpts;
 use ring::hmac;
 use std::time::Duration;
-use tokio::io::{duplex, AsyncReadExt, DuplexStream};
+use tokio::io::{duplex, AsyncReadExt};
 use tokio::time::timeout;
 
 const UUID: &str = "de305d54-75b4-431b-adb2-eb6b9e546014";
@@ -128,7 +128,7 @@ fn peer_aead(key: &[u8], iv: &[u8], keys: &[&[u8]], nonces: &[&[u8]]) -> (LessSa
 }
 
 async fn peer_request(
-    stream: &mut DuplexStream,
+    stream: &mut (impl AsyncRead + Unpin),
     command: u8,
     security: Security,
 ) -> (SessionKeys, u8) {
@@ -231,7 +231,7 @@ fn peer_response(request: SessionKeys, marker: u8) -> (SessionKeys, Vec<u8>) {
     (response, len)
 }
 
-async fn peer_read_chunk(stream: &mut DuplexStream, codec: &mut ChunkCodec) -> Vec<u8> {
+async fn peer_read_chunk(stream: &mut (impl AsyncRead + Unpin), codec: &mut ChunkCodec) -> Vec<u8> {
     let pad = codec.padding_len();
     let len = usize::from(stream.read_u16().await.unwrap() ^ codec.mask_word());
     assert!((pad..=16384).contains(&len));
@@ -242,7 +242,11 @@ async fn peer_read_chunk(stream: &mut DuplexStream, codec: &mut ChunkCodec) -> V
     body
 }
 
-async fn peer_send_chunk(stream: &mut DuplexStream, codec: &mut ChunkCodec, data: &[u8]) {
+async fn peer_send_chunk(
+    stream: &mut (impl AsyncWrite + Unpin),
+    codec: &mut ChunkCodec,
+    data: &[u8],
+) {
     let mut wire = Vec::new();
     codec.seal(data, &mut wire).unwrap();
     stream.write_all(&wire).await.unwrap();
@@ -422,4 +426,41 @@ fn nonce_cursor_never_wraps() {
     assert_eq!(rx.open(&mut frame[2..end]).unwrap(), 0);
     assert!(tx.nonce().is_err());
     assert!(rx.nonce().is_err());
+}
+
+#[tokio::test]
+#[ignore = "requires the built cn binary (desktop CLI workflow)"]
+async fn cli_proxy_forwards_vmess_tcp_and_udp() {
+    use crate::cli_test_support::CliProxy;
+    use tokio::net::TcpListener;
+
+    timeout(Duration::from_secs(20), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let yaml = format!(
+            "proxies:\n  - {{name: edge, type: vmess, server: 127.0.0.1, port: {port}, uuid: {UUID}, udp: true}}\nrules: ['MATCH,edge']\n"
+        );
+        let server = async {
+            let security = Security::AesGcm;
+            for (command, ping, pong) in [(TCP, b"tcp ping", b"tcp pong"), (UDP, b"udp ping", b"udp pong")] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (request, marker) = peer_request(&mut stream, command, security).await;
+                let (response, header) = peer_response(request, marker);
+                let mut upload = ChunkCodec::new(request, security).unwrap();
+                let mut download = ChunkCodec::new(response, security).unwrap();
+                assert_eq!(peer_read_chunk(&mut stream, &mut upload).await, ping);
+                stream.write_all(&header).await.unwrap();
+                peer_send_chunk(&mut stream, &mut download, pong).await;
+                if command == TCP {
+                    peer_send_chunk(&mut stream, &mut download, b"").await;
+                }
+            }
+        };
+        let client = async {
+            let proxy = CliProxy::start(&yaml, None).await;
+            proxy.check_tcp("echo.test", 53).await;
+            proxy.check_udp("echo.test", 53).await;
+        };
+        tokio::join!(server, client);
+    }).await.unwrap();
 }

@@ -264,3 +264,41 @@ fn other_shadowsocks_plugin_versions_keep_string_representation() {
     let doc: Value = serde_yaml::from_str(&out).unwrap();
     assert_eq!(doc["proxies"][0]["plugin-opts"]["version"].as_str(), Some("3"));
 }
+
+#[test]
+fn http2_transport_round_trips_and_rejects_unrepresentable_profiles() {
+    use crate::{
+        export::export_clash_yaml,
+        singbox::{export_singbox_json, import_singbox_json},
+    };
+
+    let yaml = "proxies:
+  - {name: edge, type: vless, server: 127.0.0.1, port: 443,
+     uuid: a2597bca-ffff-4aab-ae86-2a0b93d50caf, tls: true, network: h2,
+     h2-opts: {host: [one.test, two.test], path: /endpoint}}
+rules: ['MATCH,edge']";
+    let clash = import_clash_yaml(yaml).unwrap();
+    let sing = import_singbox_json(&export_singbox_json(&clash).unwrap()).unwrap();
+    let again = import_clash_yaml(&export_clash_yaml(&sing).unwrap()).unwrap();
+    assert_eq!(
+        clash.find_node("edge").unwrap().settings,
+        again.find_node("edge").unwrap().settings
+    );
+
+    let mut json = serde_json::json!({
+        "outbounds": [{"type": "vless", "tag": "edge", "server": "127.0.0.1",
+            "server_port": 443, "uuid": "a2597bca-ffff-4aab-ae86-2a0b93d50caf",
+            "tls": {"enabled": true}, "transport": {"type": "http", "method": "POST",
+                "headers": {"x-one": "one", "x-many": ["one", "two"]}}}],
+        "route": {"final": "edge"}
+    });
+    let sing = import_singbox_json(&json.to_string()).unwrap();
+    let again = import_singbox_json(&export_singbox_json(&sing).unwrap()).unwrap();
+    assert_eq!(
+        sing.find_node("edge").unwrap().settings,
+        again.find_node("edge").unwrap().settings
+    );
+    assert!(export_clash_yaml(&sing).is_err());
+    json["outbounds"][0]["tls"]["enabled"] = false.into();
+    assert!(import_singbox_json(&json.to_string()).is_err());
+}

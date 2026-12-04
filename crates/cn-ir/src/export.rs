@@ -496,6 +496,12 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
             password,
             transport,
         } => {
+            if matches!(transport, TransportOpts::H2 { .. }) {
+                return Err(ExportError::new(
+                    format!("{prefix}.network"),
+                    "Mihomo Trojan does not support network h2",
+                ));
+            }
             put(&mut m, "type", "trojan");
             put(&mut m, "password", password.clone());
             export_clash_transport(&mut m, transport, &prefix)?;
@@ -754,6 +760,28 @@ fn export_clash_transport(
                 put(&mut ws, "max-early-data", u64::from(*max_early_data));
             }
             m.insert(key("ws-opts"), Value::Mapping(ws));
+            Ok(())
+        }
+        TransportOpts::H2 {
+            path,
+            hosts,
+            method,
+            headers,
+        } => {
+            if method.as_deref().is_some_and(|method| method != "PUT") || !headers.is_empty() {
+                return Err(ExportError::new(
+                    format!("{prefix}.h2-opts"),
+                    "Clash HTTP/2 cannot represent custom request methods or headers",
+                ));
+            }
+            put(m, "network", "h2");
+            let mut h2 = Mapping::new();
+            put(&mut h2, "path", path.clone());
+            h2.insert(
+                key("host"),
+                Value::Sequence(hosts.iter().cloned().map(Value::String).collect()),
+            );
+            m.insert(key("h2-opts"), Value::Mapping(h2));
             Ok(())
         }
         TransportOpts::Grpc { service_name } => {

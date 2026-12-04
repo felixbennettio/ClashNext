@@ -2,6 +2,7 @@
 
 use crate::{
     grpc::GrpcConfig,
+    http2::H2Config,
     outbound::{ConfigError, DialFailure},
     protocols::{BoxStream, EndpointHost, PrefixedStream},
     telemetry::FailureKind,
@@ -42,6 +43,7 @@ pub(crate) enum CompiledStreamTransport {
     Tcp,
     Ws(WsClientConfig),
     Grpc(GrpcConfig),
+    H2(H2Config),
     HttpUpgrade(HttpUpgradeConfig),
 }
 
@@ -124,6 +126,26 @@ impl CompiledStreamTransport {
                     extra_headers,
                 }))
             }
+            TransportOpts::H2 {
+                path,
+                hosts,
+                method,
+                headers,
+            } => {
+                if tls.is_none() {
+                    return Err(ConfigError::new(
+                        format!("{prefix}.tls"),
+                        "HTTP/2 transport requires TLS",
+                    ));
+                }
+                Ok(Self::H2(H2Config::new(
+                    node_name,
+                    hosts,
+                    path,
+                    method.as_deref(),
+                    headers,
+                )?))
+            }
             TransportOpts::HttpUpgrade { path, host } => {
                 validate_request_path(path, &format!("{prefix}.http-upgrade.path"))?;
                 let effective_host = match host {
@@ -153,7 +175,7 @@ impl CompiledStreamTransport {
 
     pub(crate) fn required_alpn(&self) -> Option<&'static [u8]> {
         match self {
-            Self::Grpc(_) => Some(b"h2"),
+            Self::Grpc(_) | Self::H2(_) => Some(b"h2"),
             _ => None,
         }
     }
@@ -163,6 +185,7 @@ impl CompiledStreamTransport {
             Self::Tcp => Ok(stream),
             Self::Ws(cfg) => negotiate_ws(stream, cfg).await,
             Self::Grpc(cfg) => cfg.wrap(stream).await,
+            Self::H2(cfg) => cfg.wrap(stream).await,
             Self::HttpUpgrade(cfg) => negotiate_http_upgrade(stream, cfg).await,
         }
     }

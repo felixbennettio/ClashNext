@@ -114,6 +114,10 @@ pub enum TransportOpts {
         path: String,
         #[serde(default)]
         hosts: Vec<String>,
+        #[serde(default)]
+        method: Option<String>,
+        #[serde(default)]
+        headers: BTreeMap<String, Vec<String>>,
     },
 }
 

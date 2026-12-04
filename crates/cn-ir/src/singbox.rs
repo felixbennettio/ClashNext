@@ -511,7 +511,17 @@ fn parse_anytls_singbox_duration(f: &mut JsonFields, key: &str) -> ImportResult<
         .transpose()
 }
 
-fn parse_singbox_transport(f: &mut JsonFields) -> ImportResult<TransportOpts> {
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum HttpHeaderValues {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+fn parse_singbox_transport(
+    f: &mut JsonFields,
+    tls: Option<&TlsOpts>,
+) -> ImportResult<TransportOpts> {
     let Some(map) = f.optional::<Map<String, Value>>("transport")? else {
         return Ok(TransportOpts::Tcp);
     };
@@ -531,6 +541,50 @@ fn parse_singbox_transport(f: &mut JsonFields) -> ImportResult<TransportOpts> {
                 path,
                 headers,
                 max_early_data,
+            }
+        }
+        "http" => {
+            if !tls.is_some_and(|options| options.enabled) {
+                return Err(import_err(
+                    &tr.path,
+                    "Sing-box HTTP without TLS uses HTTP/1.1",
+                ));
+            }
+            let mut hosts = tr.optional::<Vec<String>>("host")?.unwrap_or_default();
+            if hosts.is_empty() {
+                hosts.push("www.example.com".into());
+            }
+            let headers = tr
+                .optional::<BTreeMap<String, HttpHeaderValues>>("headers")?
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(name, values)| {
+                    (
+                        name,
+                        match values {
+                            HttpHeaderValues::Single(value) => vec![value],
+                            HttpHeaderValues::Multiple(values) => values,
+                        },
+                    )
+                })
+                .collect();
+            TransportOpts::H2 {
+                path: tr
+                    .optional::<String>("path")?
+                    .filter(|path| !path.is_empty())
+                    .map(|path| {
+                        if path.starts_with('/') {
+                            path
+                        } else {
+                            format!("/{path}")
+                        }
+                    })
+                    .unwrap_or_else(|| "/".into()),
+                hosts,
+                method: tr
+                    .optional::<String>("method")?
+                    .filter(|method| !method.is_empty()),
+                headers,
             }
         }
         "grpc" => TransportOpts::Grpc {
@@ -688,7 +742,7 @@ fn parse_singbox_node(
         "trojan" => {
             let password = f.text("password")?;
             let tls = parse_singbox_tls(f, true)?;
-            let transport = parse_singbox_transport(f)?;
+            let transport = parse_singbox_transport(f, tls.as_ref())?;
             (
                 OutboundSettings::Trojan {
                     password,
@@ -752,7 +806,7 @@ fn parse_singbox_node(
                 .optional::<String>("security")?
                 .unwrap_or_else(|| "auto".into());
             let tls = parse_singbox_tls(f, false)?;
-            let transport = parse_singbox_transport(f)?;
+            let transport = parse_singbox_transport(f, tls.as_ref())?;
             (
                 OutboundSettings::Vmess {
                     uuid,
@@ -831,7 +885,7 @@ fn parse_singbox_node(
             let uuid = f.text("uuid")?;
             let flow = f.optional::<String>("flow")?;
             let tls = parse_singbox_tls(f, false)?;
-            let transport = parse_singbox_transport(f)?;
+            let transport = parse_singbox_transport(f, tls.as_ref())?;
             (
                 OutboundSettings::Vless {
                     uuid,
@@ -1269,7 +1323,7 @@ fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, Expor
             transport,
         } => {
             m.insert("password".into(), Value::String(password.clone()));
-            if let Some(tr) = export_singbox_transport(transport, &prefix)? {
+            if let Some(tr) = export_singbox_transport(transport, node.tls.as_ref(), &prefix)? {
                 m.insert("transport".into(), tr);
             }
             ("trojan", true)
@@ -1329,7 +1383,7 @@ fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, Expor
                 m.insert("alter_id".into(), Value::from(*alter_id));
             }
             m.insert("security".into(), Value::String(cipher.clone()));
-            if let Some(tr) = export_singbox_transport(transport, &prefix)? {
+            if let Some(tr) = export_singbox_transport(transport, node.tls.as_ref(), &prefix)? {
                 m.insert("transport".into(), tr);
             }
             ("vmess", true)
@@ -1407,7 +1461,7 @@ fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, Expor
             if let Some(fl) = flow {
                 m.insert("flow".into(), Value::String(fl.clone()));
             }
-            if let Some(tr) = export_singbox_transport(transport, &prefix)? {
+            if let Some(tr) = export_singbox_transport(transport, node.tls.as_ref(), &prefix)? {
                 m.insert("transport".into(), tr);
             }
             ("vless", true)
@@ -1565,6 +1619,7 @@ fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, Expor
 
 fn export_singbox_transport(
     transport: &TransportOpts,
+    tls: Option<&TlsOpts>,
     prefix: &str,
 ) -> Result<Option<Value>, ExportError> {
     match transport {
@@ -1584,6 +1639,30 @@ fn export_singbox_transport(
                 m.insert("max_early_data".into(), Value::from(*max_early_data));
             }
             Ok(Some(Value::Object(m)))
+        }
+        TransportOpts::H2 {
+            path,
+            hosts,
+            method,
+            headers,
+        } => {
+            if !tls.is_some_and(|options| options.enabled) {
+                return Err(ExportError::new(
+                    format!("{prefix}.tls"),
+                    "HTTP/2 transport requires TLS",
+                ));
+            }
+            let mut object = Map::new();
+            object.insert("type".into(), json!("http"));
+            object.insert("path".into(), json!(path));
+            object.insert("host".into(), json!(hosts));
+            if let Some(method) = method {
+                object.insert("method".into(), json!(method));
+            }
+            if !headers.is_empty() {
+                object.insert("headers".into(), json!(headers));
+            }
+            Ok(Some(Value::Object(object)))
         }
         TransportOpts::Grpc { service_name } => Ok(Some(json!({
             "type": "grpc",

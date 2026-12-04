@@ -6,6 +6,10 @@ English · [简体中文](README.zh-CN.md) · [Roadmap](docs/ROADMAP.md) · [Tar
 
 ClashNext is a Rust routing project with native Apple and Android clients. Today you can inspect and convert static Clash/Surge/Sing-box profiles, compile and memory-map `CNRB` v1 binary rule indexes, explain routes, run a split DNS resolver (including `tls://` DNS-over-TLS), synchronize zero-knowledge `CNS1` encrypted vaults, and relay matched TCP/UDP sessions over a loopback Mixed (`SOCKS5` + `SOCKS5 UDP ASSOCIATE` + `HTTP CONNECT` + plain HTTP) listener through `SOCKS5` (TCP/UDP), `HTTP(S) CONNECT`, `Trojan` (TCP/UDP over TLS or WSS), `Shadowsocks AEAD` (TCP/UDP, `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`), and `VLESS` (TCP/TLS/WS/HTTPUpgrade) outbounds with `dialer-proxy` (`detour`) multi-hop chaining, `Select` / `Fallback` / `UrlTest` policy groups, Fake-IP domain recovery, live telemetry, atomic hot-reload, and a loopback Clash-compatible HTTP REST controller. The Apple hosts also embed a single-peer WireGuard packet tunnel for one private IPv4 host (`/32`). **Forwarding through the signed system VPN has not been verified on a Mac or iPhone.** Importing a node for an unimplemented protocol or transport is not evidence that it can carry traffic.
 
+## macOS desktop GUI concept preview
+
+[![macOS desktop GUI concept with signal flow, traffic, route inspection and live connections](docs/screenshots/desktop-preview.png)](docs/screenshots/desktop-preview.png)
+
 ## Try the CLI
 
 With a built `cn` binary, run these commands against a local profile:
@@ -42,11 +46,28 @@ cn sync pull --output profile.yaml --target https://sync.example.org/vault --pas
 ```
 
 `proxy` binds a loopback Mixed listener (auto-detecting `SOCKS5` TCP/UDP, `HTTP CONNECT`, and plain HTTP proxy requests on the same port) and routes sessions using `profile.rules` or a memory-mapped `--cnrb` blob. Supported targets are `socks5` (TCP/UDP), `http` (plain or TLS), `trojan` (TCP/UDP over TLS or `ws`), `ss` (TCP/UDP `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`), `vless` (TCP, TLS, `ws`, or `httpupgrade`), multi-hop `dialer-proxy` (`detour`) chains, `select` / `fallback` / `url-test` policy groups, loopback `DIRECT`, and `REJECT`. `--http-controller` serves loopback Clash-compatible REST endpoints (`/version`, `/proxies`, `/rules`, `/traffic`, `/configs`, `/memory-warning`) protected by constant-time Bearer `secret` verification. `sync` encrypts and authenticates vaults locally (`XChaCha20-Poly1305` + `Argon2id`) before storing or pushing over `https://` with optional `If-Match` concurrency checks.
-## Platform previews
+## Platform concept previews
+
+### iOS and Android preview
+
+[![iOS connection overview and Android proxy selection concepts](docs/screenshots/mobile-preview.png)](docs/screenshots/mobile-preview.png)
+
+### TUI preview
+
+[![TUI concept with traffic, route inspection, live connections and keyboard shortcuts](docs/screenshots/tui-preview.png)](docs/screenshots/tui-preview.png)
+
+### CUI preview
+
+[![CUI concept with fuzzy search and latency readings in an interactive node picker](docs/screenshots/cui-preview.png)](docs/screenshots/cui-preview.png)
+
+### CLI preview
+
+[![CLI concept with cn why commands and JSON results from YAML and CNRB rules](docs/screenshots/cli-preview.png)](docs/screenshots/cli-preview.png)
+
+### Current platform verification
 
 | iPhone simulator | macOS window | Android emulator |
 |---|---|---|
-| <img src="docs/screenshots/ios-inspector.png" width="200" alt="iPhone profile inspector awaiting a YAML file"> | <img src="docs/screenshots/macos-inspector.png" width="340" alt="macOS profile inspector window"> | <img src="docs/screenshots/android-inspector.png" width="200" alt="Android shows one node, two groups and three rules"> |
 | [Open and dismiss picker](https://github.com/felixbennettio/ClashNext/actions/runs/46677643632) | [Launch native app](https://github.com/felixbennettio/ClashNext/actions/runs/46778482216) | [Import through system picker](https://github.com/felixbennettio/ClashNext/actions/runs/46781269543) |
 
 These are profile inspectors. Android has no VPN service yet; Windows and Linux have a CLI, not a desktop GUI. HarmonyOS NEXT is planned.

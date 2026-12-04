@@ -87,6 +87,23 @@ pub(crate) async fn open_http2(
     request: Request<()>,
     mode: Http2Mode,
 ) -> Result<BoxStream, DialFailure> {
+    open_http2_stream(stream, request, mode, None).await
+}
+
+pub(crate) async fn open_http2_split(
+    stream: BoxStream,
+    upload: Request<()>,
+    download: Request<()>,
+) -> Result<BoxStream, DialFailure> {
+    open_http2_stream(stream, upload, Http2Mode::Raw, Some(download)).await
+}
+
+async fn open_http2_stream(
+    stream: BoxStream,
+    request: Request<()>,
+    mode: Http2Mode,
+    download: Option<Request<()>>,
+) -> Result<BoxStream, DialFailure> {
     let (sender, connection) = h2::client::Builder::new()
         .max_header_list_size(8192)
         .max_send_buffer_size(WRITE_CHUNK + MAX_FRAME_OVERHEAD)
@@ -95,14 +112,28 @@ pub(crate) async fn open_http2(
         .map_err(|_| DialFailure::protocol())?;
     let driver = ConnectionDriver(tokio::spawn(connection));
     let mut sender = sender.ready().await.map_err(|_| DialFailure::protocol())?;
+    let download_response = if let Some(download) = download {
+        let (response, _) = sender
+            .send_request(download, true)
+            .map_err(|_| DialFailure::protocol())?;
+        sender = sender.ready().await.map_err(|_| DialFailure::protocol())?;
+        Some(response)
+    } else {
+        None
+    };
     let (response, send) = sender
         .send_request(request, false)
         .map_err(|_| DialFailure::protocol())?;
+    let (response, upload_response) = match download_response {
+        Some(download) => (download, UploadResponse::Headers(response)),
+        None => (response, UploadResponse::Done),
+    };
     // The peer may send response headers after the outbound protocol writes its request.
     Ok(Box::new(Http2Stream {
         mode,
         _driver: driver,
         response: Some(response),
+        upload_response,
         send,
         recv: None,
         decode: Decoder::default(),
@@ -178,10 +209,51 @@ fn check_status(headers: &HeaderMap) -> io::Result<()> {
     }
 }
 
+enum UploadResponse {
+    Headers(h2::client::ResponseFuture),
+    Body(h2::RecvStream),
+    Done,
+}
+
+impl UploadResponse {
+    fn poll_discard(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        if let Self::Headers(response) = self {
+            let Poll::Ready(response) = Pin::new(response).poll(cx) else {
+                return Ok(());
+            };
+            let response = response.map_err(transport_error)?;
+            if response.status() != StatusCode::OK {
+                return Err(invalid("HTTP/2 upload rejected by peer"));
+            }
+            *self = Self::Body(response.into_body());
+        }
+        if let Self::Body(body) = self {
+            // Consume only a bounded number of keepalive frames per poll.
+            for _ in 0..8 {
+                match body.poll_data(cx) {
+                    Poll::Ready(Some(Ok(data))) => body
+                        .flow_control()
+                        .release_capacity(data.len())
+                        .map_err(transport_error)?,
+                    Poll::Ready(Some(Err(err))) => return Err(transport_error(err)),
+                    Poll::Ready(None) => {
+                        *self = Self::Done;
+                        return Ok(());
+                    }
+                    Poll::Pending => return Ok(()),
+                }
+            }
+            cx.waker().wake_by_ref();
+        }
+        Ok(())
+    }
+}
+
 struct Http2Stream {
     mode: Http2Mode,
     _driver: ConnectionDriver,
     response: Option<h2::client::ResponseFuture>,
+    upload_response: UploadResponse,
     send: h2::SendStream<Bytes>,
     recv: Option<h2::RecvStream>,
     decode: Decoder,
@@ -196,6 +268,7 @@ impl Http2Stream {
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        self.upload_response.poll_discard(cx)?;
         let grpc = matches!(self.mode, Http2Mode::Grpc);
         if let Some(response) = &mut self.response {
             let response = ready!(Pin::new(response).poll(cx)).map_err(transport_error)?;

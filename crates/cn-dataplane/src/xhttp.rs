@@ -1,28 +1,29 @@
-//! XHTTP stream-one over verified HTTP/2.
+//! XHTTP stream-one and stream-up over verified HTTP/2.
 
 #[cfg(test)]
 mod tests;
 
 use crate::{
-    grpc::{open_http2, Http2Mode},
+    grpc::{open_http2, open_http2_split, Http2Mode},
     outbound::{ConfigError, DialFailure},
     protocols::BoxStream,
 };
-use http::{header, uri::Authority, HeaderValue, Request, Uri, Version};
+use http::{header, uri::Authority, HeaderValue, Method, Request, Uri, Version};
 use ring::rand::{SecureRandom, SystemRandom};
 
 #[derive(Clone, Debug)]
 pub(crate) struct XhttpConfig {
     uri: Uri,
+    split: bool,
 }
 
 impl XhttpConfig {
     pub(crate) fn new(node: &str, host: &str, path: &str, mode: &str) -> Result<Self, ConfigError> {
         let prefix = format!("proxies[{node}].xhttp-opts");
-        if mode != "stream-one" {
+        if !matches!(mode, "stream-one" | "stream-up") {
             return Err(ConfigError::new(
                 format!("{prefix}.mode"),
-                "native XHTTP currently requires explicit stream-one mode",
+                "native XHTTP requires explicit stream-one or stream-up mode",
             ));
         }
         if path.len() > 4096 || path.contains('#') {
@@ -61,10 +62,13 @@ impl XhttpConfig {
             .path_and_query(normalized)
             .build()
             .map_err(|_| ConfigError::new(format!("{prefix}.path"), "invalid XHTTP request URI"))?;
-        Ok(Self { uri })
+        Ok(Self {
+            uri,
+            split: mode == "stream-up",
+        })
     }
 
-    fn request(&self) -> Result<Request<()>, DialFailure> {
+    fn request(&self, method: Method, session: Option<&str>) -> Result<Request<()>, DialFailure> {
         let mut entropy = [0; 4];
         SystemRandom::new()
             .fill(&mut entropy)
@@ -78,16 +82,39 @@ impl XhttpConfig {
         );
         let mut referer = HeaderValue::from_str(&referer).map_err(|_| DialFailure::protocol())?;
         referer.set_sensitive(true);
-        Request::post(self.uri.clone())
+        let uri = if let Some(session) = session {
+            let mut parts = self.uri.clone().into_parts();
+            let mut path = format!("{}{session}", self.uri.path());
+            if let Some(query) = self.uri.query() {
+                path.push('?');
+                path.push_str(query);
+            }
+            parts.path_and_query = Some(path.parse().map_err(|_| DialFailure::protocol())?);
+            Uri::from_parts(parts).map_err(|_| DialFailure::protocol())?
+        } else {
+            self.uri.clone()
+        };
+        let is_upload = method == Method::POST;
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
             .version(Version::HTTP_2)
-            .header(header::CONTENT_TYPE, "application/grpc")
             .header(header::ACCEPT_ENCODING, "identity")
-            .header(header::REFERER, referer)
-            .body(())
-            .map_err(|_| DialFailure::protocol())
+            .header(header::REFERER, referer);
+        if is_upload {
+            request = request.header(header::CONTENT_TYPE, "application/grpc");
+        }
+        request.body(()).map_err(|_| DialFailure::protocol())
     }
 
     pub(crate) async fn wrap(&self, stream: BoxStream) -> Result<BoxStream, DialFailure> {
-        open_http2(stream, self.request()?, Http2Mode::Raw).await
+        if self.split {
+            let session = uuid::Uuid::new_v4().to_string();
+            let download = self.request(Method::GET, Some(&session))?;
+            let upload = self.request(Method::POST, Some(&session))?;
+            open_http2_split(stream, upload, download).await
+        } else {
+            open_http2(stream, self.request(Method::POST, None)?, Http2Mode::Raw).await
+        }
     }
 }

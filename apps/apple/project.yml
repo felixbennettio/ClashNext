@@ -14,7 +14,7 @@ settings:
     CODE_SIGNING_ALLOWED: "NO"
     SWIFT_INCLUDE_PATHS: '$(inherited) "$(SRCROOT)/../../crates/cn-ffi/include"'
     LIBRARY_SEARCH_PATHS: '$(inherited) "$(CN_RUST_LIB_DIR)"'
-    OTHER_LDFLAGS: '$(inherited) -lcn_ffi'
+    OTHER_LDFLAGS: '$(inherited) -lcn_ffi -lz'
 
 targetTemplates:
   Tunnel:

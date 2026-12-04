@@ -40,7 +40,7 @@ jobs:
       - name: Exercise the Swift-to-Rust ABI
         if: matrix.target == 'aarch64-apple-darwin'
         run: |
-          xcrun swiftc -target arm64-apple-macos14.0 -I crates/cn-ffi/include -L target/aarch64-apple-darwin/debug -lcn_ffi crates/cn-ffi/ProfileSummarySmoke.swift -o "$RUNNER_TEMP/profile-smoke"
+          xcrun swiftc -target arm64-apple-macos14.0 -I crates/cn-ffi/include -L target/aarch64-apple-darwin/debug -lcn_ffi -lz crates/cn-ffi/ProfileSummarySmoke.swift -o "$RUNNER_TEMP/profile-smoke"
           "$RUNNER_TEMP/profile-smoke"
       - name: Generate and build the native application
         env:

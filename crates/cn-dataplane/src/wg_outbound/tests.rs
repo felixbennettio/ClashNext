@@ -130,7 +130,8 @@ rules: ['IP-CIDR,{SERVER}/32,mesh,no-resolve','IP-CIDR,127.0.0.1/32,DIRECT,no-re
 ",
             STANDARD.encode(client_key.to_bytes()), STANDARD.encode(server_pub.as_bytes()),
         )).unwrap();
-        let mut server_settings = OutboundPeerConfig::try_from(&profile.nodes[0]).unwrap();
+        let node = profile.find_node("mesh").expect("Mesh test node");
+        let mut server_settings = OutboundPeerConfig::try_from(node).unwrap();
         *server_settings.private_key = server_key.to_bytes();
         server_settings.public_key = *client_pub.as_bytes();
         server_settings.ipv4 = SERVER;

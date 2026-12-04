@@ -129,11 +129,19 @@ impl VmessUpstream {
         let endpoint = parse_node_endpoint(node, "VMess")?;
         let host = endpoint.host();
         let tls_opts = node.tls.as_ref().filter(|opts| opts.enabled);
+        let transport =
+            CompiledStreamTransport::from_opts(&node.name, &host, node.port, tls_opts, transport)?;
         let tls = tls_opts
-            .map(|opts| CompiledTls::from_opts(&node.name, &host, opts, roots))
+            .map(|opts| {
+                CompiledTls::from_opts_with_alpn(
+                    &node.name,
+                    &host,
+                    opts,
+                    roots,
+                    transport.required_alpn(),
+                )
+            })
             .transpose()?;
-        let sni = tls_opts.and_then(|opts| opts.sni.as_deref());
-        let transport = CompiledStreamTransport::from_opts(&node.name, &host, sni, transport)?;
         Ok(Self {
             endpoint,
             command_key: command_key(uuid.as_bytes()),

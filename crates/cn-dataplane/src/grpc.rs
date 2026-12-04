@@ -1,0 +1,316 @@
+//! GunService single-Hunk gRPC transport over one HTTP/2 stream.
+
+#[cfg(test)]
+pub(crate) mod tests;
+
+use crate::{
+    outbound::{ConfigError, DialFailure},
+    protocols::BoxStream,
+};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use http::{header, uri::Authority, HeaderMap, Request, StatusCode, Uri};
+use prost::Message;
+use std::{
+    future::Future,
+    io,
+    pin::Pin,
+    task::{ready, Context, Poll},
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    task::JoinHandle,
+};
+
+const GRPC_HEADER: usize = 5;
+const MAX_MESSAGE: usize = 256 * 1024;
+const WRITE_CHUNK: usize = 16 * 1024;
+// One protobuf tag and up to three bytes for the payload length.
+const MAX_FRAME_OVERHEAD: usize = GRPC_HEADER + 4;
+
+#[derive(Message)]
+struct Hunk {
+    #[prost(bytes = "bytes", tag = "1")]
+    data: Bytes,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct GrpcConfig {
+    uri: Uri,
+}
+
+impl GrpcConfig {
+    pub(crate) fn new(
+        node_name: &str,
+        authority: &str,
+        tls: bool,
+        service_name: &str,
+    ) -> Result<Self, ConfigError> {
+        let prefix = format!("proxies[{node_name}].grpc-opts");
+        if service_name.len() > 255
+            || !service_name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b'~'))
+        {
+            return Err(ConfigError::new(prefix, "unsupported gRPC service name"));
+        }
+        let authority: Authority = authority
+            .parse()
+            .map_err(|_| ConfigError::new(&prefix, "invalid gRPC authority"))?;
+        let uri = Uri::builder()
+            .scheme(if tls { "https" } else { "http" })
+            .authority(authority)
+            .path_and_query(format!("/{service_name}/Tun"))
+            .build()
+            .map_err(|_| ConfigError::new(prefix, "invalid gRPC request URI"))?;
+        Ok(Self { uri })
+    }
+
+    pub(crate) async fn wrap(&self, stream: BoxStream) -> Result<BoxStream, DialFailure> {
+        let (sender, connection) = h2::client::Builder::new()
+            .max_header_list_size(8192)
+            .max_send_buffer_size(WRITE_CHUNK + MAX_FRAME_OVERHEAD)
+            .handshake::<_, Bytes>(stream)
+            .await
+            .map_err(|_| DialFailure::protocol())?;
+        let driver = ConnectionDriver(tokio::spawn(connection));
+        let mut sender = sender.ready().await.map_err(|_| DialFailure::protocol())?;
+        let request = Request::post(self.uri.clone())
+            .header(header::CONTENT_TYPE, "application/grpc")
+            .version(http::Version::HTTP_2)
+            .header(header::TE, "trailers")
+            .body(())
+            .map_err(|_| DialFailure::protocol())?;
+        let (response, send) = sender
+            .send_request(request, false)
+            .map_err(|_| DialFailure::protocol())?;
+        // The peer may send response headers only after the outbound protocol writes its request.
+        Ok(Box::new(GrpcStream {
+            _driver: driver,
+            response: Some(response),
+            send,
+            recv: None,
+            decode: Decoder::default(),
+            read_closed: false,
+            read_failed: false,
+            write_closed: false,
+        }))
+    }
+}
+
+struct ConnectionDriver(JoinHandle<Result<(), h2::Error>>);
+
+impl Drop for ConnectionDriver {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[derive(Default)]
+struct Decoder {
+    // At most one incomplete message and one HTTP/2 data frame.
+    frame: BytesMut,
+    pending: Bytes,
+}
+
+impl Decoder {
+    fn next(&mut self) -> io::Result<Option<Bytes>> {
+        let Some(header) = self.frame.get(..GRPC_HEADER) else {
+            return Ok(None);
+        };
+        if header[0] != 0 {
+            return Err(invalid("compressed or invalid gRPC message"));
+        }
+        let length = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+        if length > MAX_MESSAGE {
+            return Err(invalid("oversized gRPC message"));
+        }
+        if self.frame.len() < GRPC_HEADER + length {
+            return Ok(None);
+        }
+        let mut message = self.frame.split_to(GRPC_HEADER + length).freeze();
+        message.advance(GRPC_HEADER);
+        Hunk::decode(message)
+            .map(|hunk| Some(hunk.data))
+            .map_err(|_| invalid("invalid gRPC Hunk"))
+    }
+}
+
+fn encode(data: &[u8]) -> Bytes {
+    let message = Hunk {
+        data: Bytes::copy_from_slice(data),
+    };
+    let len = message.encoded_len();
+    let mut frame = BytesMut::with_capacity(GRPC_HEADER + len);
+    frame.put_u8(0);
+    frame.put_u32(len as u32);
+    message.encode_raw(&mut frame);
+    frame.freeze()
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn transport_error(_: h2::Error) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        "gRPC HTTP/2 stream failed",
+    )
+}
+
+fn check_status(headers: &HeaderMap) -> io::Result<()> {
+    match headers.get("grpc-status").map(|value| value.as_bytes()) {
+        Some(b"0") => Ok(()),
+        Some(_) => Err(invalid("gRPC peer rejected or failed the stream")),
+        None => Err(invalid("missing gRPC status")),
+    }
+}
+
+struct GrpcStream {
+    _driver: ConnectionDriver,
+    response: Option<h2::client::ResponseFuture>,
+    send: h2::SendStream<Bytes>,
+    recv: Option<h2::RecvStream>,
+    decode: Decoder,
+    read_closed: bool,
+    read_failed: bool,
+    write_closed: bool,
+}
+
+impl GrpcStream {
+    fn poll_receive(
+        &mut self,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if let Some(response) = &mut self.response {
+            let response = ready!(Pin::new(response).poll(cx)).map_err(transport_error)?;
+            self.response = None;
+            let content_type = response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.split(';').next())
+                .map(str::trim);
+            if response.status() != StatusCode::OK
+                || !matches!(
+                    content_type,
+                    Some("application/grpc" | "application/grpc+proto")
+                )
+            {
+                return Poll::Ready(Err(invalid("invalid gRPC response headers")));
+            }
+            if response.headers().contains_key("grpc-status") {
+                check_status(response.headers())?;
+                if !response.body().is_end_stream() {
+                    return Poll::Ready(Err(invalid("data after final gRPC status")));
+                }
+                self.read_closed = true;
+                return Poll::Ready(Ok(()));
+            }
+            self.recv = Some(response.into_body());
+        }
+        let recv = self.recv.as_mut().expect("gRPC response already opened");
+        for _ in 0..32 {
+            if !self.decode.pending.is_empty() {
+                let count = out.remaining().min(self.decode.pending.len());
+                out.put_slice(&self.decode.pending.split_to(count));
+                return Poll::Ready(Ok(()));
+            }
+            if let Some(data) = self.decode.next()? {
+                self.decode.pending = data;
+                continue;
+            }
+            match ready!(recv.poll_data(cx)) {
+                Some(Ok(data)) => {
+                    self.decode.frame.extend_from_slice(&data);
+                    recv.flow_control()
+                        .release_capacity(data.len())
+                        .map_err(transport_error)?;
+                }
+                Some(Err(err)) => return Poll::Ready(Err(transport_error(err))),
+                None => {
+                    if !self.decode.frame.is_empty() {
+                        return Poll::Ready(Err(invalid("truncated gRPC message")));
+                    }
+                    let trailers = ready!(recv.poll_trailers(cx))
+                        .map_err(transport_error)?
+                        .ok_or_else(|| invalid("missing gRPC trailers"))?;
+                    check_status(&trailers)?;
+                    self.read_closed = true;
+                    return Poll::Ready(Ok(()));
+                }
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+impl AsyncRead for GrpcStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.read_failed {
+            return Poll::Ready(Err(invalid("gRPC response stream failed")));
+        }
+        if self.read_closed || out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let result = self.poll_receive(cx, out);
+        if matches!(result, Poll::Ready(Err(_))) {
+            self.read_failed = true;
+            self.send.send_reset(h2::Reason::CANCEL);
+        }
+        result
+    }
+}
+
+impl AsyncWrite for GrpcStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.write_closed || self.read_failed {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let count = data.len().min(WRITE_CHUNK);
+        self.send.reserve_capacity(count + MAX_FRAME_OVERHEAD);
+        // h2 splits this bounded message across DATA frames, even with a tiny window.
+        // Require available credit before enqueueing another message to bound the queue.
+        if self.send.capacity() == 0 {
+            let capacity = ready!(self.send.poll_capacity(cx))
+                .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?
+                .map_err(transport_error)?;
+            if capacity == 0 {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+        }
+        self.send
+            .send_data(encode(&data[..count]), false)
+            .map_err(transport_error)?;
+        Poll::Ready(Ok(count))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // The connection task drives writes. Send capacity bounds the outstanding data.
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.write_closed {
+            self.send
+                .send_data(Bytes::new(), true)
+                .map_err(transport_error)?;
+            self.write_closed = true;
+        }
+        Poll::Ready(Ok(()))
+    }
+}

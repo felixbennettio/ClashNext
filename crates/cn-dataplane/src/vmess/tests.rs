@@ -442,22 +442,48 @@ async fn cli_proxy_forwards_vmess_tcp_and_udp() {
         );
         let server = async {
             let security = Security::AesGcm;
-            for (command, ping, pong) in [(TCP, b"tcp ping", b"tcp pong"), (UDP, b"udp ping", b"udp pong")] {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let (request, marker) = peer_request(&mut stream, command, security).await;
-                let (response, header) = peer_response(request, marker);
-                let mut upload = ChunkCodec::new(request, security).unwrap();
-                let mut download = ChunkCodec::new(response, security).unwrap();
-                assert_eq!(peer_read_chunk(&mut stream, &mut upload).await, ping);
-                stream.write_all(&header).await.unwrap();
-                peer_send_chunk(&mut stream, &mut download, pong).await;
-                if command == TCP {
-                    peer_send_chunk(&mut stream, &mut download, b"").await;
+            for grpc in [false, true] {
+                for (command, ping, pong) in [
+                    (TCP, b"tcp ping", b"tcp pong"),
+                    (UDP, b"udp ping", b"udp pong"),
+                ] {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let mut stream: BoxStream = if grpc {
+                        Box::new(
+                            crate::grpc::tests::accept_test_tunnel(
+                                socket,
+                                &format!("127.0.0.1:{port}"),
+                                "vmess-proxy",
+                            )
+                            .await,
+                        )
+                    } else {
+                        Box::new(socket)
+                    };
+                    let (request, marker) = peer_request(&mut stream, command, security).await;
+                    let (response, header) = peer_response(request, marker);
+                    let mut upload = ChunkCodec::new(request, security).unwrap();
+                    let mut download = ChunkCodec::new(response, security).unwrap();
+                    assert_eq!(peer_read_chunk(&mut stream, &mut upload).await, ping);
+                    stream.write_all(&header).await.unwrap();
+                    peer_send_chunk(&mut stream, &mut download, pong).await;
+                    if command == TCP {
+                        peer_send_chunk(&mut stream, &mut download, b"").await;
+                    }
                 }
             }
         };
         let client = async {
             let proxy = CliProxy::start(&yaml, None).await;
+            proxy.check_tcp("echo.test", 53).await;
+            proxy.check_udp("echo.test", 53).await;
+            let json = serde_json::json!({
+                "outbounds": [{"type":"vmess", "tag":"edge", "server":"127.0.0.1",
+                    "server_port":port, "uuid":UUID, "security":"aes-128-gcm", "alter_id":0,
+                    "transport":{"type":"grpc", "service_name":"vmess-proxy"}}],
+                "route": {"final":"edge"}
+            }).to_string();
+            let proxy = CliProxy::start_with_format(&json, "singbox", None).await;
             proxy.check_tcp("echo.test", 53).await;
             proxy.check_udp("echo.test", 53).await;
         };

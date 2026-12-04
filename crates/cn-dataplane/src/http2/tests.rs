@@ -41,6 +41,7 @@ where
                 return;
             }
         }
+        let _ = write.shutdown().await;
     });
     tokio::spawn(async move {
         let mut buf = [0; 4096];

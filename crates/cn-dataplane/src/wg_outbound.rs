@@ -385,10 +385,6 @@ impl TcpFlow {
         let Some(stream) = &mut self.stream else {
             return;
         };
-        if !socket.is_active() {
-            self.stream = None;
-            return;
-        }
         if !self.remote_eof && socket.can_recv() {
             let mut broken = false;
             let _ = socket.recv(|data| {
@@ -404,6 +400,7 @@ impl TcpFlow {
             });
             if broken {
                 socket.abort();
+                self.stream = None;
                 return;
             }
         }
@@ -426,6 +423,10 @@ impl TcpFlow {
                 self.local_eof = true;
                 socket.close();
             }
+        }
+        // FIN can move the socket to TIME-WAIT while its last payload is still buffered.
+        if !socket.is_active() && !socket.may_recv() {
+            self.stream = None;
         }
     }
 }
@@ -615,7 +616,10 @@ impl Actor {
         self.tcp.retain(|_, flow| {
             let socket = sockets.get_mut::<tcp::Socket>(flow.socket);
             flow.drive(socket, &mut cx);
-            if socket.state() == tcp::State::Closed && socket.local_endpoint().is_none() {
+            if socket.state() == tcp::State::Closed
+                && socket.local_endpoint().is_none()
+                && (flow.stream.is_none() || !socket.may_recv())
+            {
                 sockets.remove(flow.socket);
                 return false;
             }

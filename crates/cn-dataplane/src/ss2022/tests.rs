@@ -122,6 +122,28 @@ async fn native_udp_drops_replayed_authenticated_packets() {
     }
 }
 
+async fn bind_tcp_and_udp() -> io::Result<(SocketAddr, TcpListener, UdpSocket)> {
+    // Windows can exclude different ephemeral ports for TCP and UDP.
+    let mut last_error = None;
+    for _ in 0..16 {
+        let udp = UdpSocket::bind("127.0.0.1:0").await?;
+        let local = udp.local_addr()?;
+        match TcpListener::bind(local).await {
+            Ok(tcp) => return Ok((local, tcp, udp)),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                last_error = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error.expect("at least one bind attempt"))
+}
+
 #[tokio::test]
 #[ignore = "requires the built cn binary (desktop CLI workflow)"]
 async fn cli_proxy_forwards_ss2022_tcp_and_udp() {
@@ -129,9 +151,7 @@ async fn cli_proxy_forwards_ss2022_tcp_and_udp() {
         timeout(Duration::from_secs(20), async {
             let method = cipher_kind(name).unwrap();
             let key = vec![21; method.key_len()];
-            let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let local = tcp.local_addr().unwrap();
-            let udp = UdpSocket::bind(local).await.unwrap();
+            let (local, tcp, udp) = bind_tcp_and_udp().await.unwrap();
             let config = yaml(name, local.port(), &key);
             let proxy = CliProxy::start(&config, None).await;
             let client = async {

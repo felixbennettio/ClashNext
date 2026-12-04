@@ -313,9 +313,10 @@ fn auth_failure_rule_rejection_and_upstream_drop_never_steal_direct_path() {
     let drop_up = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let drop_port = drop_up.local_addr().unwrap().port();
 
-    let closed_up = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    // Keep the port reserved so a concurrent listener cannot claim it.
+    let closed_up = tokio::net::TcpSocket::new_v4().unwrap();
+    closed_up.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
     let closed_port = closed_up.local_addr().unwrap().port();
-    drop(closed_up);
 
     let cfg = profile(
         "no-leak",

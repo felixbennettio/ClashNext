@@ -1,6 +1,7 @@
 //! A bounded Mixed (SOCKS5 + HTTP `CONNECT` + HTTP forward) TCP relay with policy groups,
 //! `dialer-proxy` multi-hop chaining, telemetry, atomic hot-reload, and native
-//! SOCKS5 / HTTP(S) CONNECT / Trojan / Shadowsocks AEAD / VLESS outbounds.
+//! SOCKS5, HTTP(S) CONNECT, Trojan, Shadowsocks AEAD, VLESS, VMess AEAD,
+//! Hysteria2 and WireGuard family outbounds.
 //!
 //! Inbound listeners bind loopback addresses only. `DIRECT` routes remain
 //! restricted to loopback destinations (`127.0.0.1`, `::1`, and `localhost`
@@ -10,6 +11,7 @@
 //! configured as a group member.
 
 pub mod controller;
+mod hysteria2;
 pub mod outbound;
 pub mod packet;
 pub mod prober;
@@ -20,6 +22,7 @@ pub mod telemetry;
 pub mod tun;
 mod tun_udp;
 pub mod udp;
+mod vmess;
 mod wg_outbound;
 pub mod ws;
 use cn_rules::RuleTable;
@@ -571,9 +574,10 @@ fn http_status_for_reply(reply: Reply) -> &'static str {
     match reply {
         Reply::NotAllowed => "403 Forbidden",
         Reply::CommandNotSupported | Reply::AddressTypeNotSupported => "400 Bad Request",
-        Reply::ConnectionRefused | Reply::HostUnreachable | Reply::GeneralFailure | Reply::Succeeded => {
-            "502 Bad Gateway"
-        }
+        Reply::ConnectionRefused
+        | Reply::HostUnreachable
+        | Reply::GeneralFailure
+        | Reply::Succeeded => "502 Bad Gateway",
     }
 }
 

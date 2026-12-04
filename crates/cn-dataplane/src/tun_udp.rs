@@ -3,7 +3,10 @@
 use crate::{
     outbound::Socks5UdpSession,
     protocols::{BoxStream, TrojanUdpSession},
-    runtime::{send_wireguard_datagram, udp_target, ProxyRuntime, UdpFlow, UdpFlowTransport},
+    runtime::{
+        send_wireguard_datagram, udp_target, ProxyRuntime, ProxyUdpSession, UdpFlow,
+        UdpFlowTransport,
+    },
     telemetry::FailureKind,
     tun::encode_udp_reply,
     wg_outbound::WireGuardUdp,
@@ -134,6 +137,12 @@ impl Flow<'_> {
                     result = self.read_trojan(&mut reader, &target_wire) => result,
                 }
             }
+            UdpFlowTransport::Proxy(session) => {
+                tokio::select! {
+                    result = self.upload(input, first, UpstreamWriter::Proxy(&session)) => result,
+                    result = self.read_proxy(&session) => result,
+                }
+            }
             UdpFlowTransport::WireGuard(session) => {
                 tokio::select! {
                     result = self.upload(input, first, UpstreamWriter::WireGuard(&session)) => result,
@@ -260,6 +269,16 @@ impl Flow<'_> {
         }
     }
 
+    async fn read_proxy(&self, session: &ProxyUdpSession) -> Result<(), FailureKind> {
+        loop {
+            let reply = session.recv().await.map_err(|err| err.kind)?;
+            if reply.len() <= self.payload_limit {
+                self.runtime.record_udp_flow_traffic(0, reply.len());
+                self.emit(&reply);
+            }
+        }
+    }
+
     async fn read_wireguard(&self, session: &WireGuardUdp) -> Result<(), FailureKind> {
         let mut buffer = vec![0; self.payload_limit + 1];
         loop {
@@ -301,6 +320,7 @@ enum UpstreamWriter<'a> {
     Direct(&'a UdpSocket),
     Socks5(&'a UdpSocket, &'a [u8]),
     Trojan(&'a mut WriteHalf<BoxStream>, &'a [u8]),
+    Proxy(&'a ProxyUdpSession),
     WireGuard(&'a WireGuardUdp),
 }
 
@@ -321,6 +341,7 @@ impl UpstreamWriter<'_> {
                     .await
                     .map_err(|err| err.kind)
             }
+            Self::Proxy(session) => session.send(payload).await.map_err(|err| err.kind),
             Self::WireGuard(session) => send_wireguard_datagram(session, payload)
                 .await
                 .map_err(|err| err.kind),

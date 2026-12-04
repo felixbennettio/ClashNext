@@ -1,0 +1,25 @@
+# P4.4 代理协议交付路线图
+
+P4.4 补齐 ClashNext 的代理出站。覆盖清单以协议与传输 IR 和目标架构为基线。每一项记录可用版本、传输组合、TCP/UDP 能力、导入格式和发行版本。IR 新增协议时同步更新清单。[协议与传输 IR](../crates/cn-ir/src/model.rs) · [目标架构](ARCHITECTURE.md)
+
+## 已合入的基线
+
+- R1–R3 已交付回环 Mixed 入站、SOCKS5、HTTP(S) CONNECT、Trojan、Shadowsocks AEAD 和 VLESS 出站，以及策略组、代理链和 Fake-IP。
+- P4.3 已将 WireGuard、AmneziaWG 1.5 与 WARP 接入统一 TUN。标准 WireGuard 已通过 Linux 内核独立对端的 TCP/UDP 测试。AmneziaWG 双端测试与 WARP 保留字节测试已通过，独立 AmneziaWG 对端与真实 WARP 服务仍列入验收清单。[PR #14](https://github.com/felixbennettio/ClashNext/pull/14)
+
+## 子阶段
+
+| 阶段 | 交付 | 专项验收 |
+|---|---|---|
+| P4.4a | 原生 VMess AEAD 与 Hysteria2。VMess 复用 TCP、TLS、WebSocket 和 HTTPUpgrade。Hysteria2 接入 HTTP/3、QUIC TCP 流、UDP 数据报和 Salamander。 | 认证成功和失败、TLS 信任检查、TCP/UDP 转发、数据报边界与超时。将带宽、跳端口和 VMess 变体逐项列入能力矩阵。 |
+| P4.4b | SOCKS4/4a、SSH TCP 转发、SS-2022。SSH 校验对端主机密钥，SS-2022 明确单用户和多用户支持范围。 | SOCKS4a 域名地址、SSH 错误主机密钥、SS-2022 会话密钥和 UDP 防重放。 |
+| P4.4c | TUIC v5、AnyTLS 和 ShadowTLS v3。接入对应的会话、认证和传输层组合。 | 并发流、断连回收、协议版本与对端认证。按协议核验 UDP 和组合代理出站。 |
+| P4.4d | VLESS 与 VMess 传输补齐。核对 gRPC、HTTP/2、XHTTP、Reality、Vision、UDP/XUDP，以及 Trojan 与 Shadowsocks 在模型中声明的传输组合。 | 每个承诺的组合都用对应对端验收握手与转发。配置转换保留影响线协议的字段。 |
+| P4.4e | MASQUE 与 Juicity。MASQUE 覆盖当前 IR 表示的 CONNECT-UDP 与 CONNECT-IP。 | 数据报上下文、地址和路由边界、QUIC 认证、MTU 与双栈转发。 |
+| P4.4f | Hysteria 1、TUIC v4、ShadowsocksR、Snell v1–v5、NaiveProxy、Mieru 及旧版 ShadowTLS。用原生实现或受支持的外部引擎覆盖对应版本。 | 各版本用对应对端验证。外部引擎由 `direct_edition` 的 `BridgeSupervisor` 单独启动，验证配置投递、进程回收、故障隔离及商店版构建边界。 |
+| P4.4g | Tailscale 控制面、节点和出口路由、MagicDNS 及 WireGuard 家族的剩余互操作。 | 在授权测试网验证登录、节点更新、路由发布和回收。补齐独立 AmneziaWG 对端与真实 WARP 服务验收。 |
+| P4.4h | 全协议回归。覆盖 DIRECT、REJECT、REJECT-DROP，以及上表各协议、版本和传输组合。 | 发布覆盖矩阵，为每个受支持条目附配置、转发和失败路径证据，并标记待取得的对端或设备授权。 |
+
+在各子阶段内按协议或依赖拆分 PR，合并后核对 `main` 的四条 GitHub Actions 工作流。验收从 `cn proxy` 或统一 TUN 走实际路由，按协议能力检查 TCP、UDP、IPv4/IPv6、认证失败以及配置转换。CI 记录区分字节向量、仓库内对端与独立实现。运行时遵守回环 DIRECT 限制、证书验证和失败后无直连降级的约束。
+
+外部引擎桥随 P4.4f 交付。P4.5 交付签名规则更新、回滚和 `cn doctor`，并在 `cn doctor` 中加入桥接诊断。签名 Apple 系统转发按 Mac、iPhone 的顺序验收。

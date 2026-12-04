@@ -6,21 +6,32 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+aes = "0.8"
 arc-swap.workspace = true
 base64.workspace = true
+blake2 = "0.10"
+bytes.workspace = true
 cn-dns.workspace = true
 cn-ir.workspace = true
 cn-mesh.workspace = true
 cn-rules.workspace = true
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
 hex.workspace = true
+http = "1"
 md-5.workspace = true
 parking_lot.workspace = true
 percent-encoding.workspace = true
+quinn.workspace = true
+# Keep the unlocked QUIC graph within the workspace's Rust 1.82 MSRV.
+quinn-proto = { version = "=0.11.14", default-features = false }
+quinn-udp = { version = "=0.5.14", default-features = false }
 ring.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+sha3 = "0.10"
 smoltcp.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

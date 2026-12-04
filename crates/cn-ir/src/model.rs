@@ -384,7 +384,7 @@ fn default_up_mbps() -> u32 {
 fn default_down_mbps() -> u32 {
     200
 }
-fn default_hop_interval() -> u32 {
+pub(crate) fn default_hop_interval() -> u32 {
     30
 }
 fn default_tuic_version() -> u8 {
@@ -512,13 +512,14 @@ impl OutboundNode {
             | OutboundSettings::WireGuard { .. }
             | OutboundSettings::Tailscale { .. } => EngineTier::RustNative,
             OutboundSettings::Shadowsocks { plugin: None, .. } => EngineTier::RustNative,
-            OutboundSettings::Vless { transport, .. } | OutboundSettings::Vmess { transport, .. } => {
-                match transport {
-                    TransportOpts::Xhttp { .. } => EngineTier::BridgeProvider,
-                    _ => EngineTier::RustNative,
-                }
+            OutboundSettings::Vless { transport, .. }
+            | OutboundSettings::Vmess { transport, .. } => match transport {
+                TransportOpts::Xhttp { .. } => EngineTier::BridgeProvider,
+                _ => EngineTier::RustNative,
+            },
+            OutboundSettings::Shadowsocks {
+                plugin: Some(_), ..
             }
-            OutboundSettings::Shadowsocks { plugin: Some(_), .. }
             | OutboundSettings::ShadowsocksR { .. }
             | OutboundSettings::Snell { .. }
             | OutboundSettings::Hysteria { .. }

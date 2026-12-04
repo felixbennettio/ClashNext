@@ -435,6 +435,18 @@ fn invalid_listeners_and_unsupported_outbounds_fail_before_readiness() {
             "not supported",
         ),
         (
+            "vmess-legacy-auth",
+            "proxies:\n  - {name: edge, type: vmess, server: 127.0.0.1, port: 443, uuid: 00000000-0000-4000-8000-000000000001, alterId: 1}\nrules:\n  - MATCH,edge\n",
+            vec!["--listen", "127.0.0.1:0"],
+            "requires alterId 0",
+        ),
+        (
+            "hysteria2-insecure-tls",
+            "proxies:\n  - {name: edge, type: hysteria2, server: 127.0.0.1, port: 443, password: test-secret, skip-cert-verify: true}\nrules:\n  - MATCH,edge\n",
+            vec!["--listen", "127.0.0.1:0"],
+            "skip-cert-verify is forbidden",
+        ),
+        (
             "unsupported-group",
             "proxies:\n  - {name: edge, type: socks5, server: 127.0.0.1, port: 1080}\nproxy-groups:\n  - {name: Chain, type: relay, proxies: [edge]}\nrules:\n  - MATCH,Chain\n",
             vec!["--listen", "127.0.0.1:0"],

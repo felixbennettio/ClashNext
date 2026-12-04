@@ -266,6 +266,45 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
             }
             false
         }
+        OutboundSettings::Ssh {
+            username,
+            password,
+            private_key,
+            host_keys,
+            private_key_passphrase,
+        } => {
+            if node.udp {
+                return Err(ExportError::new(
+                    format!("{prefix}.udp"),
+                    "SSH supports only TCP",
+                ));
+            }
+            if node.tls.is_some() {
+                return Err(ExportError::new(
+                    format!("{prefix}.tls"),
+                    "SSH does not support TLS",
+                ));
+            }
+            put(&mut m, "type", "ssh");
+            put(&mut m, "username", username.clone());
+            if !host_keys.is_empty() {
+                put(
+                    &mut m,
+                    "host-key",
+                    Value::Sequence(host_keys.iter().cloned().map(Value::String).collect()),
+                );
+            }
+            if let Some(password) = password {
+                put(&mut m, "password", password.clone());
+            }
+            if let Some(private_key) = private_key {
+                put(&mut m, "private-key", private_key.clone());
+            }
+            if let Some(passphrase) = private_key_passphrase {
+                put(&mut m, "private-key-passphrase", passphrase.clone());
+            }
+            false
+        }
         OutboundSettings::Shadowsocks {
             cipher,
             password,

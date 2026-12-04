@@ -1,7 +1,7 @@
 //! A bounded Mixed (SOCKS5 + HTTP `CONNECT` + HTTP forward) TCP relay with policy groups,
 //! `dialer-proxy` multi-hop chaining, telemetry, atomic hot-reload, and native
-//! SOCKS5, HTTP(S) CONNECT, Trojan, Shadowsocks AEAD, VLESS, VMess AEAD,
-//! Hysteria2 and WireGuard family outbounds.
+//! SOCKS4/4a, SOCKS5, HTTP(S) CONNECT, Trojan, Shadowsocks AEAD and 2022,
+//! VLESS, VMess AEAD, Hysteria2, SSH, and WireGuard family outbounds.
 //!
 //! Inbound listeners bind loopback addresses only. `DIRECT` routes remain
 //! restricted to loopback destinations (`127.0.0.1`, `::1`, and `localhost`
@@ -22,6 +22,7 @@ pub mod runtime;
 pub mod sniff;
 mod socks4;
 mod ss2022;
+mod ssh;
 pub mod telemetry;
 pub mod tun;
 mod tun_udp;

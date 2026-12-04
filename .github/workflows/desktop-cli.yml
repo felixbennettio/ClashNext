@@ -29,3 +29,5 @@ jobs:
             export CLASHNEXT_TEST_CN="$CLASHNEXT_TEST_CN.exe"
           fi
           cargo +stable test -p cn-dataplane --lib cli_proxy_forwards -- --ignored
+          python -m pip install paramiko==4.0.0
+          python -I .github/scripts/ssh_proxy.py

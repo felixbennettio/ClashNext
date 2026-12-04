@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 aes = "0.8"
 arc-swap.workspace = true
+async-io = "2.6"
 base64.workspace = true
 blake2 = "0.10"
 bytes.workspace = true
@@ -36,6 +37,7 @@ sha3 = "0.10"
 blake3 = "=1.8.2"
 shadowsocks = { version = "=1.22.0", default-features = false, features = ["aead-cipher-2022"] }
 shadowsocks-crypto = { version = "=0.5.8", default-features = false }
+ssh2 = { version = "=0.9.7", features = ["vendored-openssl", "openssl-on-win32"] }
 smoltcp.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

@@ -344,31 +344,65 @@ fn vless_packet_encoding_preserves_format_defaults() {
 
 #[test]
 fn grpc_preserves_singbox_empty_service_default() {
-   use crate::{
-       export::export_clash_yaml,
-       singbox::{export_singbox_json, import_singbox_json},
-   };
+    use crate::{
+        export::export_clash_yaml,
+        singbox::{export_singbox_json, import_singbox_json},
+    };
 
-   for transport in [
-       serde_json::json!({"type": "grpc"}),
-       serde_json::json!({"type": "grpc", "service_name": ""}),
-   ] {
-       let input = serde_json::json!({
-           "outbounds": [{"type": "vless", "tag": "edge", "server": "127.0.0.1",
-               "server_port": 443, "uuid": "a2597bca-ffff-4aab-ae86-2a0b93d50caf",
-               "tls": {"enabled": true}, "transport": transport}],
-           "route": {"final": "edge"}
-       });
-       let profile = import_singbox_json(&input.to_string()).unwrap();
-       let edge = profile.find_node("edge").unwrap();
-       assert!(matches!(
-           &edge.settings,
-           OutboundSettings::Vless { transport: TransportOpts::Grpc { service_name }, .. }
-               if service_name.is_empty()
-       ));
-       let restored = import_singbox_json(&export_singbox_json(&profile).unwrap()).unwrap();
-       assert_eq!(restored.find_node("edge").unwrap().settings, edge.settings);
-       let error = export_clash_yaml(&profile).unwrap_err();
-       assert!(error.path.ends_with(".grpc-opts.grpc-service-name"));
-   }
+    for transport in [
+        serde_json::json!({"type": "grpc"}),
+        serde_json::json!({"type": "grpc", "service_name": ""}),
+    ] {
+        let input = serde_json::json!({
+            "outbounds": [{"type": "vless", "tag": "edge", "server": "127.0.0.1",
+                "server_port": 443, "uuid": "a2597bca-ffff-4aab-ae86-2a0b93d50caf",
+                "tls": {"enabled": true}, "transport": transport}],
+            "route": {"final": "edge"}
+        });
+        let profile = import_singbox_json(&input.to_string()).unwrap();
+        let edge = profile.find_node("edge").unwrap();
+        assert!(matches!(
+            &edge.settings,
+            OutboundSettings::Vless { transport: TransportOpts::Grpc { service_name }, .. }
+                if service_name.is_empty()
+        ));
+        let restored = import_singbox_json(&export_singbox_json(&profile).unwrap()).unwrap();
+        assert_eq!(restored.find_node("edge").unwrap().settings, edge.settings);
+        let clash = import_clash_yaml(&export_clash_yaml(&profile).unwrap()).unwrap();
+        assert!(matches!(
+            &clash.find_node("edge").unwrap().settings,
+            OutboundSettings::Vless { transport: TransportOpts::GrpcPath { path }, .. }
+                if path == "//Tun"
+        ));
+        let restored = import_singbox_json(&export_singbox_json(&clash).unwrap()).unwrap();
+        assert_eq!(restored.find_node("edge").unwrap().settings, edge.settings);
+    }
+}
+
+#[test]
+fn grpc_preserves_clash_custom_path() {
+    use crate::{export::export_clash_yaml, singbox::export_singbox_json};
+
+    let source = "proxies:\n  - {name: edge, type: vless, server: 127.0.0.1, port: 443, uuid: a2597bca-ffff-4aab-ae86-2a0b93d50caf, tls: true, network: grpc, grpc-opts: {grpc-service-name: '/v1/peer%2Fname/Connect'}}\nrules: ['MATCH,edge']\n";
+    let profile = import_clash_yaml(source).unwrap();
+    let edge = profile.find_node("edge").unwrap();
+    assert!(matches!(
+        &edge.settings,
+        OutboundSettings::Vless { transport: TransportOpts::GrpcPath { path }, .. }
+            if path == "/v1/peer%2Fname/Connect"
+    ));
+    let restored = import_clash_yaml(&export_clash_yaml(&profile).unwrap()).unwrap();
+    assert_eq!(restored.find_node("edge").unwrap().settings, edge.settings);
+    let error = export_singbox_json(&profile).unwrap_err();
+    assert!(error.path.ends_with(".transport.service_name"));
+
+    let equivalent =
+        import_clash_yaml(&source.replace("/v1/peer%2Fname/Connect", "/peer/Tun")).unwrap();
+    let restored = crate::singbox::import_singbox_json(&export_singbox_json(&equivalent).unwrap())
+        .unwrap();
+    assert!(matches!(
+        &restored.find_node("edge").unwrap().settings,
+        OutboundSettings::Vless { transport: TransportOpts::Grpc { service_name }, .. }
+            if service_name == "peer"
+    ));
 }

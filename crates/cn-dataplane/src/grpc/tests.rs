@@ -46,10 +46,17 @@ pub(crate) async fn accept_test_tunnel<T>(io: T, authority: &str, service: &str)
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    accept_test_tunnel_at_path(io, authority, &format!("/{service}/Tun")).await
+}
+
+async fn accept_test_tunnel_at_path<T>(io: T, authority: &str, path: &str) -> DuplexStream
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let mut connection = h2::server::handshake(io).await.unwrap();
     let (request, mut response) = connection.accept().await.unwrap().unwrap();
     assert_eq!(request.method(), http::Method::POST);
-    assert_eq!(request.uri().path(), format!("/{service}/Tun"));
+    assert_eq!(request.uri().path(), path);
     assert_eq!(request.uri().authority().unwrap().as_str(), authority);
     assert_eq!(request.headers()[header::CONTENT_TYPE], "application/grpc");
     assert_eq!(request.headers()[header::TE], "trailers");
@@ -102,6 +109,16 @@ where
 #[tokio::test]
 #[ignore = "requires the built cn binary (desktop CLI workflow)"]
 async fn cli_proxy_forwards_grpc_vless_and_trojan_tcp() {
+    cli_grpc_vless_and_trojan_tcp("ClashTunnel", "/ClashTunnel/Tun").await;
+}
+
+#[tokio::test]
+#[ignore = "requires the built cn binary (desktop CLI workflow)"]
+async fn cli_proxy_forwards_grpc_clash_custom_path() {
+    cli_grpc_vless_and_trojan_tcp("/v1/peer%2Fname/Connect", "/v1/peer%2Fname/Connect").await;
+}
+
+async fn cli_grpc_vless_and_trojan_tcp(service_name: &str, path: &str) {
     timeout(Duration::from_secs(20), async {
         let chain = issue_localhost_chain(NAME, [83; 32], [84; 32]);
         let mut tls = chain.server_config().as_ref().clone();
@@ -116,13 +133,13 @@ async fn cli_proxy_forwards_grpc_vless_and_trojan_tcp() {
                 "password: grpc-password".to_owned()
             };
             let yaml = format!(
-                "proxies:\n  - {{name: edge, type: {protocol}, server: 127.0.0.1, port: {port}, {auth}, tls: true, sni: {NAME}, network: grpc, grpc-opts: {{grpc-service-name: ClashTunnel}}}}\nrules: ['MATCH,edge']\n"
+                "proxies:\n  - {{name: edge, type: {protocol}, server: 127.0.0.1, port: {port}, {auth}, tls: true, sni: {NAME}, network: grpc, grpc-opts: {{grpc-service-name: '{service_name}'}}}}\nrules: ['MATCH,edge']\n"
             );
             let peer = async {
                 let (socket, _) = listener.accept().await.unwrap();
                 let tls = acceptor.accept(socket).await.unwrap();
                 assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
-                let mut tunnel = accept_test_tunnel(tls, NAME, "ClashTunnel").await;
+                let mut tunnel = accept_test_tunnel_at_path(tls, NAME, path).await;
                 let mut expected = if protocol == "vless" {
                     let mut request = vec![0];
                     request.extend_from_slice(Uuid::parse_str(UUID).unwrap().as_bytes());

@@ -107,6 +107,9 @@ pub enum TransportOpts {
     Grpc {
         service_name: String,
     },
+    GrpcPath {
+        path: String,
+    },
     HttpUpgrade {
         path: String,
         #[serde(default)]

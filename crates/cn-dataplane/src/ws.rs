@@ -72,18 +72,19 @@ impl CompiledStreamTransport {
 
         match opts {
             TransportOpts::Tcp => Ok(Self::Tcp),
-            TransportOpts::Grpc { service_name } => {
+            TransportOpts::Grpc { service_name }
+            | TransportOpts::GrpcPath { path: service_name } => {
                 let authority = if sni.is_some() {
                     default_host
                 } else {
                     format!("{default_host}:{port}")
                 };
-                Ok(Self::Grpc(GrpcConfig::new(
-                    node_name,
-                    &authority,
-                    tls.is_some(),
-                    service_name,
-                )?))
+                let grpc = if matches!(opts, TransportOpts::GrpcPath { .. }) {
+                    GrpcConfig::new_path(node_name, &authority, tls.is_some(), service_name)?
+                } else {
+                    GrpcConfig::new(node_name, &authority, tls.is_some(), service_name)?
+                };
+                Ok(Self::Grpc(grpc))
             }
             TransportOpts::Ws {
                 path,

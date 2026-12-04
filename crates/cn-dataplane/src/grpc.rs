@@ -53,13 +53,26 @@ impl GrpcConfig {
         {
             return Err(ConfigError::new(prefix, "unsupported gRPC service name"));
         }
+        Self::new_path(node_name, authority, tls, &format!("/{service_name}/Tun"))
+    }
+
+    pub(crate) fn new_path(
+        node_name: &str,
+        authority: &str,
+        tls: bool,
+        path: &str,
+    ) -> Result<Self, ConfigError> {
+        let prefix = format!("proxies[{node_name}].grpc-opts.grpc-service-name");
+        if !path.starts_with('/') || path.len() > 4096 || path.contains('#') {
+            return Err(ConfigError::new(prefix, "invalid gRPC request path"));
+        }
         let authority: Authority = authority
             .parse()
             .map_err(|_| ConfigError::new(&prefix, "invalid gRPC authority"))?;
         let uri = Uri::builder()
             .scheme(if tls { "https" } else { "http" })
             .authority(authority)
-            .path_and_query(format!("/{service_name}/Tun"))
+            .path_and_query(path)
             .build()
             .map_err(|_| ConfigError::new(prefix, "invalid gRPC request URI"))?;
         Ok(Self { uri })

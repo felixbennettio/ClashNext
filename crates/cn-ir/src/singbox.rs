@@ -1682,6 +1682,27 @@ fn export_singbox_transport(
             "type": "grpc",
             "service_name": service_name,
         }))),
+        TransportOpts::GrpcPath { path } => {
+            let service_name = path
+                .strip_prefix('/')
+                .and_then(|path| path.strip_suffix("/Tun"))
+                .filter(|name| {
+                    name.len() <= 255
+                        && name.bytes().all(|byte| {
+                            byte.is_ascii_alphanumeric()
+                                || matches!(byte, b'.' | b'_' | b'-' | b'~')
+                        })
+                })
+                .ok_or_else(|| {
+                    ExportError::new(
+                        format!("{prefix}.transport.service_name"),
+                        "Sing-box service names cannot represent this custom gRPC path",
+                    )
+                })?;
+            Ok(Some(
+                json!({ "type": "grpc", "service_name": service_name }),
+            ))
+        }
         TransportOpts::HttpUpgrade { path, host } => {
             let mut m = Map::new();
             m.insert("type".into(), Value::String("httpupgrade".into()));

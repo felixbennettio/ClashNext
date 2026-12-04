@@ -138,6 +138,11 @@ fn transport(f: &mut Fields) -> Result<TransportOpts> {
         }
         "grpc" => {
             let grpc: Grpc = f.optional("grpc-opts")?.unwrap_or_default();
+            if grpc.grpc_service_name.starts_with('/') {
+                return Ok(TransportOpts::GrpcPath {
+                    path: grpc.grpc_service_name,
+                });
+            }
             Ok(TransportOpts::Grpc {
                 service_name: if grpc.grpc_service_name.is_empty() {
                     "GunService".to_owned()

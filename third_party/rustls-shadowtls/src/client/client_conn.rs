@@ -13,7 +13,7 @@ use crate::builder::ConfigBuilder;
 use crate::client::{EchMode, EchStatus};
 use crate::common_state::{CommonState, Protocol, Side};
 use crate::conn::{ConnectionCore, UnbufferedConnectionCommon};
-use crate::crypto::{CryptoProvider, SupportedKxGroup};
+use crate::crypto::{ActiveKeyExchange, CryptoProvider, SupportedKxGroup};
 use crate::enums::{CipherSuite, ProtocolVersion, SignatureScheme};
 use crate::error::Error;
 use crate::kernel::KernelConnection;
@@ -172,6 +172,7 @@ pub struct ClientConfig {
     pub check_selected_alpn: bool,
 
     pub(super) shadowtls_session_id_signer: Option<ShadowTlsSessionIdSigner>,
+    pub(super) reality_session_id_sealer: Option<RealitySessionIdSealer>,
 
     /// How and when the client can resume a previous session.
     ///
@@ -316,7 +317,33 @@ impl fmt::Debug for ShadowTlsSessionIdSigner {
     }
 }
 
+type RealitySeal =
+    dyn Fn(&dyn ActiveKeyExchange, &[u8; 32], &[u8]) -> Result<[u8; 32], Error> + Send + Sync;
+
+#[derive(Clone)]
+pub(super) struct RealitySessionIdSealer(pub(super) Arc<RealitySeal>);
+
+impl fmt::Debug for RealitySessionIdSealer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RealitySessionIdSealer")
+    }
+}
+
 impl ClientConfig {
+    /// Seal the 32-byte legacy session ID for a fresh REALITY TLS 1.3 handshake.
+    /// The callback receives the active TLS key share, ClientHello random and
+    /// the encoded handshake message with the session ID bytes zeroed.
+    pub fn set_reality_session_id_sealer(
+        &mut self,
+        seal: impl Fn(&dyn ActiveKeyExchange, &[u8; 32], &[u8]) -> Result<[u8; 32], Error>
+            + Send
+            + Sync
+            + 'static,
+    ) {
+        self.reality_session_id_sealer = Some(RealitySessionIdSealer(Arc::new(seal)));
+        self.resumption = Resumption::disabled();
+    }
+
     /// Sign the initial TLS 1.3 ClientHello for ShadowTLS v3. The signer sees the
     /// handshake message without its record header, with the last four bytes of
     /// the 32-byte legacy session ID cleared. This disables session resumption.

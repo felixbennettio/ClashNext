@@ -443,6 +443,35 @@ fn emit_client_hello_for_retry(
         _ => {}
     }
 
+    if let Some(sealer) = &config.reality_session_id_sealer {
+        if cx.common.is_quic()
+            || config.ech_mode.is_some()
+            || config.shadowtls_session_id_signer.is_some()
+            || !supported_versions.tls13
+            || supported_versions.tls12
+            || input.resuming.is_some()
+            || retryreq.is_some()
+        {
+            return Err(Error::General(
+                "REALITY requires a fresh TLS 1.3 handshake".into(),
+            ));
+        }
+        let active = key_share
+            .as_deref()
+            .filter(|share| share.group() == crate::NamedGroup::X25519)
+            .ok_or_else(|| Error::General("REALITY requires an X25519 share".into()))?;
+        let random = chp_payload.random.0;
+        chp_payload.session_id.set_reality_id([0; 32])?;
+        let hello = HandshakeMessagePayload(HandshakePayload::ClientHello(chp_payload));
+        let sealed = (sealer.0)(active, &random, &hello.get_encoding())?;
+        let HandshakePayload::ClientHello(mut payload) = hello.0 else {
+            unreachable!()
+        };
+        payload.session_id.set_reality_id(sealed)?;
+        input.session_id = payload.session_id;
+        chp_payload = payload;
+    }
+
     if let Some(signer) = &config.shadowtls_session_id_signer {
         if cx.common.is_quic()
             || config.ech_mode.is_some()

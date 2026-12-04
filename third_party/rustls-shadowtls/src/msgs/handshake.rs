@@ -167,6 +167,16 @@ impl Codec<'_> for SessionId {
 }
 
 impl SessionId {
+    pub(crate) fn set_reality_id(&mut self, id: [u8; 32]) -> Result<(), crate::Error> {
+        if self.len != self.data.len() {
+            return Err(crate::Error::General(
+                "REALITY requires a 32-byte session ID".into(),
+            ));
+        }
+        self.data = id;
+        Ok(())
+    }
+
     pub(crate) fn set_shadowtls_tag(&mut self, tag: [u8; 4]) -> Result<(), crate::Error> {
         if self.len != self.data.len() {
             return Err(crate::Error::General("ShadowTLS requires a 32-byte session ID".into()));

@@ -29,6 +29,14 @@ impl Drop for CliProxy {
 
 impl CliProxy {
     pub(super) async fn start(yaml: &str, ca_der: Option<&[u8]>) -> Self {
+        Self::start_with_format(yaml, "clash", ca_der).await
+    }
+
+    pub(super) async fn start_with_format(
+        config: &str,
+        format: &str,
+        ca_der: Option<&[u8]>,
+    ) -> Self {
         let executable = std::env::var_os("CLASHNEXT_TEST_CN").expect("path to built cn CLI");
         let directory =
             std::env::temp_dir().join(format!("clashnext-cli-{}", uuid::Uuid::new_v4()));
@@ -38,12 +46,13 @@ impl CliProxy {
             directory,
             address: (Ipv4Addr::LOCALHOST, 0).into(),
         };
-        let profile = proxy.directory.join("profile.yaml");
-        fs::write(&profile, yaml).unwrap();
+        let profile = proxy.directory.join("profile.conf");
+        fs::write(&profile, config).unwrap();
         let mut command = Command::new(executable);
         command
             .args(["proxy", "--listen", "127.0.0.1:0", "--profile"])
             .arg(profile)
+            .args(["--format", format])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());

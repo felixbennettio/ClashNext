@@ -1437,6 +1437,7 @@ impl ProxyRuntime {
                 RouteAction::Http(_)
                 | RouteAction::Vless(_)
                 | RouteAction::Socks4(_)
+                | RouteAction::ShadowTls(_)
                 | RouteAction::Ssh(_) => {
                     last_failure = Reply::CommandNotSupported;
                 }

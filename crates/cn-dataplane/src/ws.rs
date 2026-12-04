@@ -6,6 +6,7 @@ use crate::{
     outbound::{ConfigError, DialFailure},
     protocols::{BoxStream, EndpointHost, PrefixedStream},
     telemetry::FailureKind,
+    xhttp::XhttpConfig,
     Reply,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -44,6 +45,7 @@ pub(crate) enum CompiledStreamTransport {
     Ws(WsClientConfig),
     Grpc(GrpcConfig),
     H2(H2Config),
+    Xhttp(XhttpConfig),
     HttpUpgrade(HttpUpgradeConfig),
 }
 
@@ -146,6 +148,22 @@ impl CompiledStreamTransport {
                     headers,
                 )?))
             }
+            TransportOpts::Xhttp { path, host, mode } => {
+                if tls.is_none() {
+                    return Err(ConfigError::new(
+                        format!("{prefix}.tls"),
+                        "XHTTP transport requires TLS",
+                    ));
+                }
+                Ok(Self::Xhttp(XhttpConfig::new(
+                    node_name,
+                    host.as_deref()
+                        .filter(|host| !host.is_empty())
+                        .unwrap_or(&default_host),
+                    path,
+                    mode,
+                )?))
+            }
             TransportOpts::HttpUpgrade { path, host } => {
                 validate_request_path(path, &format!("{prefix}.http-upgrade.path"))?;
                 let effective_host = match host {
@@ -175,7 +193,7 @@ impl CompiledStreamTransport {
 
     pub(crate) fn required_alpn(&self) -> Option<&'static [u8]> {
         match self {
-            Self::Grpc(_) | Self::H2(_) => Some(b"h2"),
+            Self::Grpc(_) | Self::H2(_) | Self::Xhttp(_) => Some(b"h2"),
             _ => None,
         }
     }
@@ -186,6 +204,7 @@ impl CompiledStreamTransport {
             Self::Ws(cfg) => negotiate_ws(stream, cfg).await,
             Self::Grpc(cfg) => cfg.wrap(stream).await,
             Self::H2(cfg) => cfg.wrap(stream).await,
+            Self::Xhttp(cfg) => cfg.wrap(stream).await,
             Self::HttpUpgrade(cfg) => negotiate_http_upgrade(stream, cfg).await,
         }
     }

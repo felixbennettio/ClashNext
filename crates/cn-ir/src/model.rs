@@ -569,7 +569,9 @@ impl OutboundNode {
             }
             OutboundSettings::Vless { transport, .. }
             | OutboundSettings::Vmess { transport, .. } => match transport {
-                TransportOpts::Xhttp { .. } => EngineTier::BridgeProvider,
+                TransportOpts::Xhttp { mode, .. } if mode != "stream-one" => {
+                    EngineTier::BridgeProvider
+                }
                 _ => EngineTier::RustNative,
             },
             OutboundSettings::Shadowsocks {

@@ -302,3 +302,20 @@ rules: ['MATCH,edge']";
     json["outbounds"][0]["tls"]["enabled"] = false.into();
     assert!(import_singbox_json(&json.to_string()).is_err());
 }
+
+#[test]
+fn xhttp_clash_keeps_host_path_and_mode() {
+    let yaml = "proxies:
+  - {name: edge, type: vless, server: 127.0.0.1, port: 443,
+     uuid: 19d7b1e7-9441-44fa-a2bb-c917027b8d9b, tls: true, network: xhttp,
+     xhttp-opts: {host: cdn.test, path: '/route?source=ci', mode: stream-one}}
+rules: ['MATCH,edge']";
+    let profile = import_clash_yaml(yaml).unwrap();
+    let exported = crate::export::export_clash_yaml(&profile).unwrap();
+    let restored = import_clash_yaml(&exported).unwrap();
+    assert_eq!(
+        profile.find_node("edge").unwrap().settings,
+        restored.find_node("edge").unwrap().settings
+    );
+    assert!(crate::singbox::export_singbox_json(&profile).is_err());
+}

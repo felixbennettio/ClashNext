@@ -191,6 +191,7 @@ pub(crate) fn parse_node_endpoint(
 pub(crate) struct CompiledTls {
     server_name: ServerName<'static>,
     connector: TlsConnector,
+    required_alpn: Option<&'static [u8]>,
 }
 
 impl CompiledTls {
@@ -199,6 +200,16 @@ impl CompiledTls {
         host: &EndpointHost,
         tls: &TlsOpts,
         roots: &RootCertStore,
+    ) -> Result<Self, ConfigError> {
+        Self::from_opts_with_alpn(node_name, host, tls, roots, None)
+    }
+
+    pub(crate) fn from_opts_with_alpn(
+        node_name: &str,
+        host: &EndpointHost,
+        tls: &TlsOpts,
+        roots: &RootCertStore,
+        required_alpn: Option<&'static [u8]>,
     ) -> Result<Self, ConfigError> {
         let prefix = format!("proxies[{node_name}].tls");
         if tls.skip_cert_verify {
@@ -234,12 +245,21 @@ impl CompiledTls {
             .map_err(|_| ConfigError::new(&prefix, "invalid TLS protocol configuration"))?
             .with_root_certificates(roots.clone())
             .with_no_client_auth();
-        if !tls.alpn.is_empty() {
+        if let Some(required) = required_alpn {
+            if !tls.alpn.is_empty() && !tls.alpn.iter().any(|value| value.as_bytes() == required) {
+                return Err(ConfigError::new(
+                    format!("{prefix}.alpn"),
+                    "ALPN options must include the protocol required by the transport",
+                ));
+            }
+            client_cfg.alpn_protocols = vec![required.to_vec()];
+        } else if !tls.alpn.is_empty() {
             client_cfg.alpn_protocols = tls.alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
         }
         Ok(Self {
             server_name,
             connector: TlsConnector::from(Arc::new(client_cfg)),
+            required_alpn,
         })
     }
 
@@ -252,6 +272,9 @@ impl CompiledTls {
                 reply: Reply::GeneralFailure,
                 kind: FailureKind::ProtocolError,
             })?;
+        if self.required_alpn.is_some() && tls.get_ref().1.alpn_protocol() != self.required_alpn {
+            return Err(DialFailure::protocol());
+        }
         Ok(Box::new(tls))
     }
 }
@@ -560,12 +583,19 @@ impl TrojanUpstream {
             ));
         };
         let host = endpoint.host();
-        let tls = CompiledTls::from_opts(&node.name, &host, tls_opts, roots)?;
         let compiled_transport = CompiledStreamTransport::from_opts(
             &node.name,
             &host,
-            tls_opts.sni.as_deref(),
+            node.port,
+            Some(tls_opts),
             transport,
+        )?;
+        let tls = CompiledTls::from_opts_with_alpn(
+            &node.name,
+            &host,
+            tls_opts,
+            roots,
+            compiled_transport.required_alpn(),
         )?;
         let digest = Sha224::digest(password.as_bytes());
         let encoded = hex::encode(digest);
@@ -1179,22 +1209,20 @@ impl VlessUpstream {
         let parsed_uuid = Uuid::parse_str(uuid)
             .map_err(|_| ConfigError::new(format!("{prefix}.uuid"), "invalid VLESS UUID"))?;
         let host = endpoint.host();
-        let tls = match &node.tls {
-            Some(opts) if opts.enabled => Some(CompiledTls::from_opts(
-                &node.name,
-                &host,
-                opts,
-                roots,
-            )?),
-            _ => None,
-        };
-        let sni = node
-            .tls
-            .as_ref()
-            .filter(|t| t.enabled)
-            .and_then(|t| t.sni.as_deref());
+        let tls_opts = node.tls.as_ref().filter(|opts| opts.enabled);
         let compiled_transport =
-            CompiledStreamTransport::from_opts(&node.name, &host, sni, transport)?;
+            CompiledStreamTransport::from_opts(&node.name, &host, node.port, tls_opts, transport)?;
+        let tls = tls_opts
+            .map(|opts| {
+                CompiledTls::from_opts_with_alpn(
+                    &node.name,
+                    &host,
+                    opts,
+                    roots,
+                    compiled_transport.required_alpn(),
+                )
+            })
+            .transpose()?;
         Ok(Self {
             endpoint,
             uuid_bytes: parsed_uuid.into_bytes(),

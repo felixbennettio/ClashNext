@@ -87,7 +87,11 @@ fn transport(f: &mut Fields) -> Result<TransportOpts> {
         "grpc" => {
             let grpc: Grpc = f.optional("grpc-opts")?.unwrap_or_default();
             Ok(TransportOpts::Grpc {
-                service_name: grpc.grpc_service_name,
+                service_name: if grpc.grpc_service_name.is_empty() {
+                    "GunService".to_owned()
+                } else {
+                    grpc.grpc_service_name
+                },
             })
         }
         _ => Err(error(

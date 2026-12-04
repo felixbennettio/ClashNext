@@ -14,6 +14,7 @@ mod anytls;
 #[cfg(test)]
 mod cli_test_support;
 pub mod controller;
+mod grpc;
 mod hysteria2;
 pub mod outbound;
 pub mod packet;

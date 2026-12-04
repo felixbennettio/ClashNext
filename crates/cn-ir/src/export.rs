@@ -757,6 +757,12 @@ fn export_clash_transport(
             Ok(())
         }
         TransportOpts::Grpc { service_name } => {
+            if service_name.is_empty() {
+                return Err(ExportError::new(
+                    format!("{prefix}.grpc-opts.grpc-service-name"),
+                    "Clash uses GunService for an empty gRPC service name",
+                ));
+            }
             put(m, "network", "grpc");
             let mut grpc = Mapping::new();
             put(&mut grpc, "grpc-service-name", service_name.clone());

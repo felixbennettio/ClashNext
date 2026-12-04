@@ -1,13 +1,14 @@
 //! Pure-Rust RFC 6455 WebSocket (`ws` / `wss`) and `HTTPUpgrade` stream transports.
 
 use crate::{
+    grpc::GrpcConfig,
     outbound::{ConfigError, DialFailure},
     protocols::{BoxStream, EndpointHost, PrefixedStream},
     telemetry::FailureKind,
     Reply,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use cn_ir::model::TransportOpts;
+use cn_ir::model::{TlsOpts, TransportOpts};
 use ring::{
     digest::{digest, SHA1_FOR_LEGACY_USE_ONLY},
     rand::{SecureRandom, SystemRandom},
@@ -40,6 +41,7 @@ pub(crate) struct HttpUpgradeConfig {
 pub(crate) enum CompiledStreamTransport {
     Tcp,
     Ws(WsClientConfig),
+    Grpc(GrpcConfig),
     HttpUpgrade(HttpUpgradeConfig),
 }
 
@@ -47,11 +49,15 @@ impl CompiledStreamTransport {
     pub(crate) fn from_opts(
         node_name: &str,
         endpoint_host: &EndpointHost,
-        sni: Option<&str>,
+        port: u16,
+        tls: Option<&TlsOpts>,
         opts: &TransportOpts,
     ) -> Result<Self, ConfigError> {
         let prefix = format!("proxies[{node_name}]");
-        let default_host = match sni.filter(|s| !s.trim().is_empty()) {
+        let sni = tls
+            .and_then(|opts| opts.sni.as_deref())
+            .filter(|s| !s.trim().is_empty());
+        let default_host = match sni {
             Some(name) => name.to_owned(),
             None => match endpoint_host {
                 EndpointHost::Ip(ip) if ip.is_ipv6() => format!("[{ip}]"),
@@ -62,6 +68,19 @@ impl CompiledStreamTransport {
 
         match opts {
             TransportOpts::Tcp => Ok(Self::Tcp),
+            TransportOpts::Grpc { service_name } => {
+                let authority = if sni.is_some() {
+                    default_host
+                } else {
+                    format!("{default_host}:{port}")
+                };
+                Ok(Self::Grpc(GrpcConfig::new(
+                    node_name,
+                    &authority,
+                    tls.is_some(),
+                    service_name,
+                )?))
+            }
             TransportOpts::Ws {
                 path,
                 headers,
@@ -132,10 +151,18 @@ impl CompiledStreamTransport {
         }
     }
 
+    pub(crate) fn required_alpn(&self) -> Option<&'static [u8]> {
+        match self {
+            Self::Grpc(_) => Some(b"h2"),
+            _ => None,
+        }
+    }
+
     pub(crate) async fn wrap_stream(&self, stream: BoxStream) -> Result<BoxStream, DialFailure> {
         match self {
             Self::Tcp => Ok(stream),
             Self::Ws(cfg) => negotiate_ws(stream, cfg).await,
+            Self::Grpc(cfg) => cfg.wrap(stream).await,
             Self::HttpUpgrade(cfg) => negotiate_http_upgrade(stream, cfg).await,
         }
     }

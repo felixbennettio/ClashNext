@@ -16,6 +16,7 @@ cn-dns.workspace = true
 cn-ir.workspace = true
 cn-mesh.workspace = true
 cn-rules.workspace = true
+h2 = "0.4.12"
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
 hex.workspace = true
@@ -23,6 +24,7 @@ http = "1"
 md-5.workspace = true
 parking_lot.workspace = true
 percent-encoding.workspace = true
+prost = "0.13"
 quinn.workspace = true
 # Keep the unlocked QUIC graph within the workspace's Rust 1.82 MSRV.
 quinn-proto = { version = "=0.11.14", default-features = false }

@@ -5,7 +5,11 @@ use shadowsocks::relay::{
     tcprelay::ProxyServerStream,
     udprelay::crypto_io::{decrypt_client_payload, encrypt_server_payload},
 };
-use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    time::timeout,
+};
 
 const TARGET: TargetAddr<'static> = TargetAddr {
     host: TargetHost::Domain("echo.test"),
@@ -36,6 +40,49 @@ fn replay_windows_bound_sessions_and_allow_unseen_reordering() {
     }
     assert!(!state.accept(100, 1, now));
     assert!(state.accept(100, 1, now + SESSION_IDLE));
+}
+
+#[tokio::test]
+async fn native_tcp_sends_padded_request_for_server_first_protocol() {
+    for name in METHODS {
+        timeout(Duration::from_secs(5), async {
+            let method = cipher_kind(name).unwrap();
+            let key = vec![33; method.key_len()];
+            let profile = cn_ir::clash::import_clash_yaml(&yaml(name, 443, &key)).unwrap();
+            let upstream = Shadowsocks2022Upstream::from_node(
+                profile.find_node("edge").unwrap(),
+                &rustls::RootCertStore::empty(),
+            )
+            .unwrap();
+            let (client_io, peer_io) = tokio::io::duplex(4096);
+            let peer = async {
+                let mut stream = ProxyServerStream::from_stream(
+                    Context::new_shared(ServerType::Server),
+                    peer_io,
+                    method,
+                    &key,
+                );
+                assert_eq!(
+                    stream.handshake().await.unwrap(),
+                    target_address(TARGET).unwrap()
+                );
+                stream.write_all(b"hello").await.unwrap();
+                stream.flush().await.unwrap();
+            };
+            let client = async {
+                let mut stream = upstream
+                    .connect_over_stream(Box::new(client_io), TARGET)
+                    .await
+                    .unwrap();
+                let mut greeting = [0; 5];
+                stream.read_exact(&mut greeting).await.unwrap();
+                assert_eq!(&greeting, b"hello");
+            };
+            tokio::join!(peer, client);
+        })
+        .await
+        .unwrap();
+    }
 }
 
 async fn tcp_peer(peer: TcpListener, method: CipherKind, key: &[u8]) {

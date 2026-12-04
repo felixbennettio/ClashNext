@@ -13,7 +13,7 @@ use aes::{
     cipher::{BlockDecrypt, KeyInit},
     Aes128, Aes256, Block,
 };
-use bytes::BytesMut;
+use bytes::{BufMut, BytesMut};
 use cn_ir::model::{OutboundNode, OutboundSettings};
 use ring::rand::{SecureRandom, SystemRandom};
 use shadowsocks::{
@@ -24,7 +24,10 @@ use shadowsocks::{
         CipherKind,
     },
     relay::{
-        tcprelay::ProxyClientStream,
+        tcprelay::{
+            crypto_io::{CryptoRead, CryptoStream, CryptoWrite},
+            StreamType,
+        },
         udprelay::{crypto_io::encrypt_client_payload, options::UdpSocketControlData},
         Address,
     },
@@ -43,12 +46,13 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     net::UdpSocket,
     sync::Mutex,
 };
 
 const MAX_IDENTITY_KEYS: usize = 16;
+const MAX_TCP_PADDING: usize = 900;
 const MAX_RESPONSE_HEADER: usize = 91;
 const MAX_UDP_WIRE_LEN: usize = 65_507;
 const UDP_HEADER: usize = 35;
@@ -163,18 +167,42 @@ impl Shadowsocks2022Upstream {
             delivered: 0,
             length: 2 * method.salt_len() + 11 + method.tag_len(),
         };
-        let mut stream = ProxyClientStream::from_stream(
-            Arc::clone(&self.context),
+        let context = Arc::clone(&self.context);
+        let mut stream = CryptoStream::from_stream_with_identity(
+            &context,
             transport,
-            &self.config,
-            target,
+            StreamType::Client,
+            method,
+            self.config.key(),
+            self.config.identity_keys(),
+            None,
         );
-        // Emit the handshake even for protocols where the destination sends the first bytes.
-        poll_fn(|cx| Pin::new(&mut stream).poll_write(cx, &[]))
+
+        // An empty first request needs nonzero padding, including for server-first protocols.
+        let mut padding = [0; MAX_TCP_PADDING];
+        SystemRandom::new()
+            .fill(&mut padding)
+            .map_err(|_| DialFailure::general())?;
+        let length = 1 + usize::from(u16::from_be_bytes([padding[0], padding[1]])) % padding.len();
+        let mut header = BytesMut::with_capacity(target.serialized_len() + 2 + length);
+        target.write_to_buf(&mut header);
+        header.put_u16(length as u16);
+        header.extend_from_slice(&padding[..length]);
+        let written = poll_fn(|cx| Pin::new(&mut stream).poll_write_encrypted(cx, &header))
             .await
             .map_err(|_| DialFailure::general())?;
-        stream.flush().await.map_err(|_| DialFailure::general())?;
-        Ok(Box::new(stream))
+        if written != header.len() {
+            return Err(DialFailure::general());
+        }
+        poll_fn(|cx| stream.poll_flush(cx))
+            .await
+            .map_err(|_| DialFailure::general())?;
+        Ok(Box::new(TcpStream2022 {
+            stream,
+            context,
+            response_verified: false,
+            read_failed: false,
+        }))
     }
 
     pub(crate) async fn open_udp(
@@ -219,6 +247,74 @@ fn target_address(target: TargetAddr<'_>) -> Result<Address, DialFailure> {
         TargetHost::Ip(ip) => Address::SocketAddress(SocketAddr::new(ip, target.port)),
         TargetHost::Domain(name) => Address::DomainNameAddress(name.to_owned(), target.port),
     })
+}
+
+struct TcpStream2022 {
+    stream: CryptoStream<FirstHeader>,
+    context: SharedContext,
+    response_verified: bool,
+    read_failed: bool,
+}
+
+impl AsyncRead for TcpStream2022 {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if this.read_failed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid Shadowsocks 2022 response",
+            )));
+        }
+        let filled = out.filled().len();
+        if let Err(error) =
+            ready!(Pin::new(&mut this.stream).poll_read_decrypted(cx, &this.context, out))
+        {
+            this.read_failed = true;
+            return Poll::Ready(Err(error.into()));
+        }
+        if !this.response_verified {
+            if this.stream.received_request_nonce() != Some(this.stream.sent_nonce()) {
+                out.set_filled(filled);
+                this.read_failed = true;
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Shadowsocks 2022 response salt mismatch",
+                )));
+            }
+            this.response_verified = true;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for TcpStream2022 {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        Pin::new(&mut self.stream)
+            .poll_write_encrypted(cx, data)
+            .map_err(Into::into)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        self.stream.poll_flush(cx).map_err(Into::into)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        self.stream.poll_shutdown(cx).map_err(Into::into)
+    }
 }
 
 // The native decoder consumes the fixed response header in one read. Buffer it across

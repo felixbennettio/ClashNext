@@ -2,7 +2,7 @@
 
 use crate::{
     clash::{validate_outbounds, ImportError},
-    export::ExportError,
+    export::{export_tuic_credentials, ExportError},
     model::*,
 };
 use ipnet::IpNet;
@@ -599,6 +599,30 @@ fn parse_singbox_node(
                 tls,
             )
         }
+        "tuic" => {
+            if net_mode.as_deref() == Some("udp") {
+                return Err(import_err(
+                    format!("{}.network", f.path),
+                    "UDP-only TUIC nodes are unsupported",
+                ));
+            }
+            (
+                OutboundSettings::Tuic {
+                    version: 5,
+                    uuid: Some(f.text("uuid")?),
+                    password: Some(f.text("password")?),
+                    token: None,
+                    congestion_control: f
+                        .optional("congestion_control")?
+                        .unwrap_or_else(|| "cubic".into()),
+                    udp_relay_mode: f
+                        .optional("udp_relay_mode")?
+                        .unwrap_or_else(|| "native".into()),
+                    zero_rtt: f.optional("zero_rtt_handshake")?.unwrap_or(false),
+                },
+                parse_singbox_tls(f, true)?,
+            )
+        }
         "vless" => {
             let uuid = f.text("uuid")?;
             let flow = f.optional::<String>("flow")?;
@@ -873,7 +897,9 @@ fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, Expor
 
     let mandatory_tls = matches!(
         node.settings,
-        OutboundSettings::Trojan { .. } | OutboundSettings::Hysteria2 { .. }
+        OutboundSettings::Trojan { .. }
+            | OutboundSettings::Hysteria2 { .. }
+            | OutboundSettings::Tuic { .. }
     );
     let mut m = Map::new();
     let (kind, tls_allowed) = match &node.settings {
@@ -1031,6 +1057,34 @@ fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, Expor
                 );
             }
             ("hysteria2", true)
+        }
+        OutboundSettings::Tuic {
+            version,
+            uuid,
+            password,
+            token,
+            congestion_control,
+            udp_relay_mode,
+            zero_rtt,
+        } => {
+            let (uuid, password) = export_tuic_credentials(
+                &prefix,
+                *version,
+                uuid.as_deref(),
+                password.as_deref(),
+                token.as_deref(),
+            )?;
+            m.insert("uuid".into(), Value::String(uuid.into()));
+            m.insert("password".into(), Value::String(password.into()));
+            m.insert(
+                "congestion_control".into(),
+                Value::String(congestion_control.clone()),
+            );
+            m.insert("udp_relay_mode".into(), Value::String(udp_relay_mode.clone()));
+            if *zero_rtt {
+                m.insert("zero_rtt_handshake".into(), Value::Bool(true));
+            }
+            ("tuic", true)
         }
         OutboundSettings::Vless {
             uuid,
@@ -1337,6 +1391,148 @@ fn export_singbox_rule(rule: &RuleSpec, index: usize) -> Result<Value, ExportErr
 mod tests {
     use super::*;
     use crate::{clash::import_clash_yaml, export::export_clash_yaml};
+
+    const TUIC_CLASH: &str = "\
+proxies:
+  - name: edge
+    type: tuic
+    server: 192.0.2.1
+    port: 443
+    uuid: 3c299c2a-4d56-4196-a108-d27f43b257ef
+    password: fixture-password
+";
+
+    fn tuic_singbox_outbound() -> Value {
+        json!({
+            "type": "tuic", "tag": "edge", "server": "192.0.2.1", "server_port": 443,
+            "uuid": "3c299c2a-4d56-4196-a108-d27f43b257ef", "password": "fixture-password",
+            "tls": { "enabled": true }
+        })
+    }
+
+    #[test]
+    fn tuic_preserves_defaults_and_explicit_options_across_formats() {
+        let mut outbound = tuic_singbox_outbound();
+        let default_clash =
+            import_clash_yaml(&format!("{TUIC_CLASH}    disable-sni: false\n")).unwrap();
+        let default_singbox =
+            import_singbox_json(&json!({"outbounds": [&outbound]}).to_string()).unwrap();
+        assert_eq!(default_clash.nodes, default_singbox.nodes);
+        let node = default_clash.find_node("edge").unwrap();
+        assert_eq!(
+            node.settings,
+            OutboundSettings::Tuic {
+                version: 5,
+                uuid: Some("3c299c2a-4d56-4196-a108-d27f43b257ef".into()),
+                password: Some("fixture-password".into()),
+                token: None,
+                congestion_control: "cubic".into(),
+                udp_relay_mode: "native".into(),
+                zero_rtt: false,
+            }
+        );
+        assert!(node.udp);
+        assert_eq!(
+            node.tls,
+            Some(TlsOpts { enabled: true, ..Default::default() })
+        );
+
+        outbound["congestion_control"] = json!("new_reno");
+        outbound["udp_relay_mode"] = json!("quic");
+        outbound["zero_rtt_handshake"] = json!(true);
+        outbound["network"] = json!("tcp");
+        outbound["tls"] = json!({
+            "enabled": true, "server_name": "edge.example", "alpn": ["h3"], "insecure": true
+        });
+        let original =
+            import_singbox_json(&json!({"outbounds": [&outbound]}).to_string()).unwrap();
+        let yaml = export_clash_yaml(&original).unwrap();
+        let doc: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+        let proxy = &doc["proxies"][0];
+        assert_eq!(proxy["congestion-controller"].as_str(), Some("new_reno"));
+        assert_eq!(proxy["udp-relay-mode"].as_str(), Some("quic"));
+        assert_eq!(proxy["reduce-rtt"].as_bool(), Some(true));
+        assert_eq!(proxy["udp"].as_bool(), Some(false));
+        assert_eq!(proxy["skip-cert-verify"].as_bool(), Some(true));
+        assert!(proxy.get("tls").is_none());
+
+        let converted = import_clash_yaml(&yaml).unwrap();
+        assert_eq!(converted.nodes, original.nodes);
+        let json = export_singbox_json(&converted).unwrap();
+        let doc: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(doc["outbounds"][2], outbound);
+        assert_eq!(import_singbox_json(&json).unwrap().nodes, original.nodes);
+    }
+
+    #[test]
+    fn tuic_clash_import_rejects_unrepresentable_options() {
+        for (option, path) in [
+            ("disable-sni: true", "proxies[0].disable-sni"),
+            ("tls: false", "proxies[0]"),
+            ("token: legacy", "proxies[0]"),
+            ("version: 4", "proxies[0]"),
+            ("heartbeat-interval: 5000", "proxies[0]"),
+            ("reduce-rtt: []", "proxies[0].reduce-rtt"),
+        ] {
+            let err = import_clash_yaml(&format!("{TUIC_CLASH}    {option}\n")).unwrap_err();
+            assert_eq!(err.path, path, "{option}");
+        }
+    }
+
+    #[test]
+    fn tuic_singbox_import_rejects_missing_auth_tls_and_unrepresentable_options() {
+        let outbound = tuic_singbox_outbound();
+        for field in ["uuid", "password", "tls"] {
+            let mut candidate = outbound.clone();
+            candidate.as_object_mut().unwrap().remove(field);
+            let err = import_singbox_json(&json!({"outbounds": [candidate]}).to_string())
+                .unwrap_err();
+            assert_eq!(err.path, format!("outbounds[0].{field}"));
+        }
+        for (field, value, path) in [
+            ("token", json!("legacy"), "outbounds[0]"),
+            ("version", json!(4), "outbounds[0]"),
+            ("udp_over_stream", json!(true), "outbounds[0]"),
+            ("network", json!("udp"), "outbounds[0].network"),
+            ("tls", json!({"enabled": false}), "outbounds[0].tls"),
+            ("tls", json!({"disable_sni": true}), "outbounds[0].tls"),
+        ] {
+            let mut candidate = outbound.clone();
+            candidate[field] = value;
+            let err = import_singbox_json(&json!({"outbounds": [candidate]}).to_string())
+                .unwrap_err();
+            assert_eq!(err.path, path, "{field}");
+        }
+    }
+
+    #[test]
+    fn tuic_export_rejects_unsupported_version_auth_and_missing_tls() {
+        let original = import_clash_yaml(TUIC_CLASH).unwrap();
+        for field in ["version", "uuid", "password", "token", "tls"] {
+            let mut profile = original.clone();
+            let node = profile.nodes.last_mut().unwrap();
+            let OutboundSettings::Tuic { version, uuid, password, token, .. } = &mut node.settings
+            else {
+                unreachable!();
+            };
+            match field {
+                "version" => *version = 4,
+                "uuid" => *uuid = None,
+                "password" => *password = Some(" ".into()),
+                "token" => *token = Some("legacy".into()),
+                "tls" => node.tls = None,
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                export_clash_yaml(&profile).unwrap_err().path,
+                format!("proxies[0].{field}")
+            );
+            assert_eq!(
+                export_singbox_json(&profile).unwrap_err().path,
+                format!("nodes[2].{field}")
+            );
+        }
+    }
 
     #[test]
     fn socks4a_round_trip_keeps_remote_dns_and_tcp_only() {

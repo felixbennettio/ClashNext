@@ -215,15 +215,44 @@ pub fn export_clash_yaml(profile: &IrProfile) -> Result<String, ExportError> {
         .map_err(|_| ExportError::new("profile", "failed to serialize Clash YAML"))
 }
 
+pub(crate) fn export_tuic_credentials<'a>(
+    prefix: &str,
+    version: u8,
+    uuid: Option<&'a str>,
+    password: Option<&'a str>,
+    token: Option<&str>,
+) -> Result<(&'a str, &'a str), ExportError> {
+    if version != 5 {
+        return Err(ExportError::new(
+            format!("{prefix}.version"),
+            "only TUIC v5 can be exported",
+        ));
+    }
+    if token.is_some() {
+        return Err(ExportError::new(
+            format!("{prefix}.token"),
+            "TUIC v5 does not support token authentication",
+        ));
+    }
+    let required = |value: Option<&'a str>, field: &str| {
+        value.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+            ExportError::new(format!("{prefix}.{field}"), "required for TUIC v5")
+        })
+    };
+    Ok((required(uuid, "uuid")?, required(password, "password")?))
+}
+
 fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, ExportError> {
     let prefix = format!("proxies[{index}]");
     let mut m = Mapping::new();
     put(&mut m, "name", node.name.clone());
 
-    let mandatory_tls = matches!(
-        node.settings,
-        OutboundSettings::Trojan { .. } | OutboundSettings::Hysteria2 { .. }
-    );
+    let implicit_tls = matches!(node.settings, OutboundSettings::Tuic { .. });
+    let mandatory_tls = implicit_tls
+        || matches!(
+            node.settings,
+            OutboundSettings::Trojan { .. } | OutboundSettings::Hysteria2 { .. }
+        );
     let supports_tls = match &node.settings {
         OutboundSettings::Http { username, password } => {
             put(&mut m, "type", "http");
@@ -413,6 +442,35 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
             }
             true
         }
+        OutboundSettings::Tuic {
+            version,
+            uuid,
+            password,
+            token,
+            congestion_control,
+            udp_relay_mode,
+            zero_rtt,
+        } => {
+            let (uuid, password) = export_tuic_credentials(
+                &prefix,
+                *version,
+                uuid.as_deref(),
+                password.as_deref(),
+                token.as_deref(),
+            )?;
+            put(&mut m, "type", "tuic");
+            put(&mut m, "uuid", uuid);
+            put(&mut m, "password", password);
+            put(&mut m, "congestion-controller", congestion_control.clone());
+            put(&mut m, "udp-relay-mode", udp_relay_mode.clone());
+            if *zero_rtt {
+                put(&mut m, "reduce-rtt", true);
+            }
+            if !node.udp {
+                put(&mut m, "udp", false);
+            }
+            true
+        }
         OutboundSettings::WireGuard {
             private_key,
             peer_public_key,
@@ -514,7 +572,9 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
                     "ECH config export to Clash YAML is not supported yet",
                 ));
             }
-            put(&mut m, "tls", true);
+            if !implicit_tls {
+                put(&mut m, "tls", true);
+            }
             if let Some(sni) = &tls.sni {
                 put(&mut m, "sni", sni.clone());
             }

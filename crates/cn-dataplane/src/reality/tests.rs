@@ -226,6 +226,39 @@ async fn cli_proxy_forwards_reality_vless() {
 }
 
 #[tokio::test]
+#[ignore = "run with CLASHNEXT_TEST_CN pointing to the built CLI"]
+async fn cli_proxy_forwards_vless_vision_reality_tcp() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let private = StaticSecret::from(SERVER_KEY);
+    let yaml = profile(listener.local_addr().unwrap().port(), &private).replace(
+        "rules:",
+        "    flow: xtls-rprx-vision\n    udp: false\nrules:",
+    );
+    let cli = CliProxy::start(&yaml, None).await;
+    let transport = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let (records, hello) = capture_client_hello(&mut socket).await.unwrap();
+        let auth_key = authenticate_hello(hello, &private);
+        let mut chain = issue_localhost_chain(SERVER_NAME, [93; 32], [94; 32]);
+        authenticate_certificate(&mut chain, &auth_key);
+        let io = crate::vision::RecordIo::new(Box::new(PrefixedStream::new(records, socket)));
+        let tls = TlsAcceptor::from(chain.server_config())
+            .accept(io)
+            .await
+            .expect("Reality Vision TLS handshake");
+        assert_eq!(tls.get_ref().1.server_name(), Some(SERVER_NAME));
+        tls
+    };
+    crate::vision::tests::cli_vision_tcp(
+        &cli,
+        *uuid::Uuid::parse_str(UUID).unwrap().as_bytes(),
+        true,
+        transport,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn ordinary_fallback_certificate_receives_no_vless_data() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

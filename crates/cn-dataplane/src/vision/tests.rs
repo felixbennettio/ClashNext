@@ -72,13 +72,25 @@ async fn cli_peer(direct: bool) {
         Some(&chain.ca_der),
     )
     .await;
-    let id = *uuid::Uuid::parse_str(ID).unwrap().as_bytes();
-    let peer = async {
+    let transport = async {
         let (socket, _) = listener.accept().await.unwrap();
-        let mut tls = TlsAcceptor::from(chain.server_config())
+        TlsAcceptor::from(chain.server_config())
             .accept(RecordIo::new(Box::new(socket)))
             .await
-            .unwrap();
+            .unwrap()
+    };
+    let id = *uuid::Uuid::parse_str(ID).unwrap().as_bytes();
+    cli_vision_tcp(&cli, id, direct, transport).await;
+}
+
+pub(crate) async fn cli_vision_tcp(
+    cli: &CliProxy,
+    id: [u8; 16],
+    direct: bool,
+    transport: impl std::future::Future<Output = tokio_rustls::server::TlsStream<RecordIo>>,
+) {
+    let peer = async {
+        let mut tls = transport.await;
         assert_eq!(
             tls.get_ref().1.protocol_version(),
             Some(rustls::ProtocolVersion::TLSv1_3)

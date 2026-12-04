@@ -58,7 +58,7 @@ def read_exact(stream, size):
     return bytes(result)
 
 
-def serve(listener, host_key, peer, expect_forwarding):
+def serve(listener, host_key, peer, expect_forwarding, client_done):
     connection, _ = listener.accept()
     with connection, paramiko.Transport(connection) as transport:
         transport.add_server_key(host_key)
@@ -74,6 +74,8 @@ def serve(listener, host_key, peer, expect_forwarding):
             assert channel.recv(1) == b""
             channel.sendall(b"tcp pong")
             channel.shutdown_write()
+            # Keep the SSH transport open until the SOCKS client reads the response.
+            assert client_done.wait(TIMEOUT), "client did not finish reading"
 
 
 def exercise_proxy(port, expected_reply):
@@ -128,8 +130,12 @@ def run_case(host_key, pinned_key, user_key, auth_config, attempts, stdout_dir):
                 address = json.loads(readiness.get(timeout=TIMEOUT))["listening"]
                 host, port = address.rsplit(":", 1)
                 assert host == "127.0.0.1"
-                result = worker.submit(serve, listener, host_key, peer, forwarding)
-                exercise_proxy(int(port), 0 if forwarding else 2)
+                client_done = threading.Event()
+                result = worker.submit(serve, listener, host_key, peer, forwarding, client_done)
+                try:
+                    exercise_proxy(int(port), 0 if forwarding else 2)
+                finally:
+                    client_done.set()
                 result.result(timeout=TIMEOUT)
             finally:
                 proxy.kill()

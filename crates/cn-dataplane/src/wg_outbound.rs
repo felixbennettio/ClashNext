@@ -1,5 +1,6 @@
-//! Userspace IP stack for one WireGuard outbound node.
+//! WireGuard outbound and the userspace IP stack shared with CONNECT-IP.
 use crate::{
+    masque::{ConnectIpTunnel, CONNECT_IP_MTU},
     outbound::{ConfigError, DialFailure},
     protocols::{parse_node_endpoint, BoxStream, UpstreamEndpoint},
     telemetry::FailureKind,
@@ -113,10 +114,17 @@ impl WireGuardOutbound {
         if let Some(commands) = commands.as_ref().filter(|entry| !entry.is_closed()) {
             return Ok(commands.clone());
         }
-        let actor = Actor::new(&self.settings)?;
+        let seed = random_seed()?;
+        let index = u32::from_le_bytes([seed[0], seed[1], seed[2], 0]);
+        let peer = Peer::from_outbound_config(&self.settings, index)
+            .map_err(|_| DialFailure::general())?;
+        let addresses =
+            std::iter::once(self.settings.ipv4.into()).chain(self.settings.ipv6.map(IpAddr::V6));
+        let stack = IpStack::new(usize::from(self.settings.mtu), addresses, seed);
         let outer = outer.await?;
         let (sender, receiver) = mpsc::channel(COMMAND_LIMIT);
-        tokio::spawn(actor.run(receiver, outer));
+        let remote = self.settings.endpoint.ip();
+        tokio::spawn(stack.run_wireguard(receiver, peer, remote, outer));
         *commands = Some(sender.clone());
         Ok(sender)
     }
@@ -128,57 +136,82 @@ impl WireGuardOutbound {
     ) -> Result<BoxStream, DialFailure> {
         let local_ip = self.local_ip(target)?;
         let commands = self.actor(outer).await?;
-        let (ready, connected) = oneshot::channel();
-        commands
-            .send(Command::Tcp {
-                target,
-                local_ip,
-                ready,
-            })
-            .await
-            .map_err(|_| DialFailure::general())?;
-        let stream = timeout(TCP_TIMEOUT, connected)
-            .await
-            .map_err(|_| timed_out())?
-            .map_err(|_| DialFailure::general())??;
-        Ok(Box::new(WireGuardStream {
-            stream,
-            _commands: commands,
-        }))
+        open_tcp_flow(commands, local_ip, target).await
     }
 
     pub(crate) async fn connect_udp(
         &self,
         target: SocketAddr,
         outer: impl Future<Output = Result<OuterSocket, DialFailure>> + Send,
-    ) -> Result<WireGuardUdp, DialFailure> {
+    ) -> Result<TunnelUdp, DialFailure> {
         if !self.udp_enabled {
             return Err(denied());
         }
         let local_ip = self.local_ip(target)?;
         let commands = self.actor(outer).await?;
-        let (output, incoming) = mpsc::channel(UDP_PACKETS_PER_FLOW);
-        let (ready, opened) = oneshot::channel();
-        commands
-            .send(Command::Udp {
-                target,
-                local_ip,
-                output,
-                ready,
-            })
-            .await
-            .map_err(|_| DialFailure::general())?;
-        let id = timeout(TCP_TIMEOUT, opened)
-            .await
-            .map_err(|_| timed_out())?
-            .map_err(|_| DialFailure::general())??;
-        Ok(WireGuardUdp {
-            id,
-            payload_limit: usize::from(self.settings.mtu) - if target.is_ipv4() { 28 } else { 48 },
-            commands,
-            incoming: Mutex::new(incoming),
-        })
+        open_udp_flow(commands, local_ip, target, usize::from(self.settings.mtu)).await
     }
+}
+
+async fn open_tcp_flow(
+    commands: mpsc::Sender<Command>,
+    local_ip: IpAddr,
+    target: SocketAddr,
+) -> Result<BoxStream, DialFailure> {
+    let (ready, connected) = oneshot::channel();
+    commands
+        .send(Command::Tcp {
+            target,
+            local_ip,
+            ready,
+        })
+        .await
+        .map_err(|_| DialFailure::general())?;
+    let stream = timeout(TCP_TIMEOUT, connected)
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(|_| DialFailure::general())??;
+    Ok(Box::new(TunnelStream {
+        stream,
+        _commands: commands,
+    }))
+}
+
+async fn open_udp_flow(
+    commands: mpsc::Sender<Command>,
+    local_ip: IpAddr,
+    target: SocketAddr,
+    mtu: usize,
+) -> Result<TunnelUdp, DialFailure> {
+    let (output, incoming) = mpsc::channel(UDP_PACKETS_PER_FLOW);
+    let (ready, opened) = oneshot::channel();
+    commands
+        .send(Command::Udp {
+            target,
+            local_ip,
+            output,
+            ready,
+        })
+        .await
+        .map_err(|_| DialFailure::general())?;
+    let id = timeout(TCP_TIMEOUT, opened)
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(|_| DialFailure::general())??;
+    Ok(TunnelUdp {
+        id,
+        payload_limit: mtu - if target.is_ipv4() { 28 } else { 48 },
+        commands,
+        incoming: Mutex::new(incoming),
+    })
+}
+
+fn random_seed() -> Result<[u8; 8], DialFailure> {
+    let mut seed = [0; 8];
+    SystemRandom::new()
+        .fill(&mut seed)
+        .map_err(|_| DialFailure::general())?;
+    Ok(seed)
 }
 
 fn denied() -> DialFailure {
@@ -196,7 +229,7 @@ fn timed_out() -> DialFailure {
 }
 
 fn closed() -> io::Error {
-    io::Error::new(io::ErrorKind::BrokenPipe, "WireGuard session closed")
+    io::Error::new(io::ErrorKind::BrokenPipe, "IP tunnel session closed")
 }
 
 pub(crate) enum OuterSocket {
@@ -262,12 +295,12 @@ impl Drop for OuterSocket {
     }
 }
 
-struct WireGuardStream {
+struct TunnelStream {
     stream: DuplexStream,
     _commands: mpsc::Sender<Command>,
 }
 
-impl AsyncRead for WireGuardStream {
+impl AsyncRead for TunnelStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -277,7 +310,7 @@ impl AsyncRead for WireGuardStream {
     }
 }
 
-impl AsyncWrite for WireGuardStream {
+impl AsyncWrite for TunnelStream {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -293,19 +326,19 @@ impl AsyncWrite for WireGuardStream {
     }
 }
 
-pub(crate) struct WireGuardUdp {
+pub(crate) struct TunnelUdp {
     id: u64,
     payload_limit: usize,
     commands: mpsc::Sender<Command>,
     incoming: Mutex<mpsc::Receiver<Vec<u8>>>,
 }
 
-impl WireGuardUdp {
+impl TunnelUdp {
     pub(crate) async fn send(&self, payload: &[u8]) -> io::Result<usize> {
         if payload.len() > self.payload_limit {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "UDP datagram exceeds WireGuard MTU",
+                "UDP datagram exceeds IP tunnel MTU",
             ));
         }
         let permit = self.commands.reserve().await.map_err(|_| closed())?;
@@ -438,9 +471,7 @@ struct UdpFlow {
     output: mpsc::Sender<Vec<u8>>,
 }
 
-struct Actor {
-    peer: Peer,
-    remote: IpAddr,
+pub(crate) struct IpStack {
     interface: Interface,
     device: QueueDevice,
     packets: mpsc::Receiver<Vec<u8>>,
@@ -452,18 +483,11 @@ struct Actor {
     udp: HashMap<u64, UdpFlow>,
 }
 
-impl Actor {
-    fn new(settings: &OutboundPeerConfig) -> Result<Self, DialFailure> {
-        let mut seed = [0; 8];
-        SystemRandom::new()
-            .fill(&mut seed)
-            .map_err(|_| DialFailure::general())?;
-        let index = u32::from_le_bytes([seed[0], seed[1], seed[2], 0]);
-        let peer =
-            Peer::from_outbound_config(settings, index).map_err(|_| DialFailure::general())?;
+impl IpStack {
+    fn new(mtu: usize, addresses: impl Iterator<Item = IpAddr>, seed: [u8; 8]) -> Self {
         let (output, packets) = mpsc::channel(PACKET_LIMIT);
         let mut device = QueueDevice {
-            mtu: usize::from(settings.mtu),
+            mtu,
             frame: None,
             output,
         };
@@ -471,19 +495,14 @@ impl Actor {
         config.random_seed = u64::from_le_bytes(seed);
         let mut interface = Interface::new(config, &mut device, StackInstant::from_millis(0));
         interface.update_ip_addrs(|addrs| {
-            addrs
-                .push(IpCidr::new(settings.ipv4.into(), 32))
-                .expect("one local address");
-            if let Some(ipv6) = settings.ipv6 {
+            for address in addresses {
+                let prefix = if address.is_ipv4() { 32 } else { 128 };
                 addrs
-                    .push(IpCidr::new(ipv6.into(), 128))
-                    .expect("two local addresses");
+                    .push(IpCidr::new(address.into(), prefix))
+                    .expect("at most one local address per address family");
             }
         });
-        Ok(Self {
-            peer,
-            remote: settings.endpoint.ip(),
-            interface,
+        Self {
             device,
             packets,
             sockets: SocketSet::new(Vec::new()),
@@ -492,7 +511,7 @@ impl Actor {
             next_udp: 0,
             tcp: HashMap::new(),
             udp: HashMap::new(),
-        })
+        }
     }
 
     fn local_port(&mut self) -> Result<u16, DialFailure> {
@@ -642,7 +661,76 @@ impl Actor {
         });
     }
 
-    async fn run(mut self, mut commands: mpsc::Receiver<Command>, mut outer: OuterSocket) {
+    fn spawn_masque(tunnel: ConnectIpTunnel) -> Result<mpsc::Sender<Command>, DialFailure> {
+        let stack = Self::new(
+            CONNECT_IP_MTU,
+            std::iter::once(tunnel.local_ip()),
+            random_seed()?,
+        );
+        let (sender, receiver) = mpsc::channel(COMMAND_LIMIT);
+        tokio::spawn(stack.run_masque(receiver, tunnel));
+        Ok(sender)
+    }
+
+    pub(crate) async fn open_masque_tcp(
+        tunnel: ConnectIpTunnel,
+        target: SocketAddr,
+    ) -> Result<BoxStream, DialFailure> {
+        let local = tunnel.local_ip();
+        open_tcp_flow(Self::spawn_masque(tunnel)?, local, target).await
+    }
+
+    pub(crate) async fn open_masque_udp(
+        tunnel: ConnectIpTunnel,
+        target: SocketAddr,
+    ) -> Result<TunnelUdp, DialFailure> {
+        let local = tunnel.local_ip();
+        open_udp_flow(Self::spawn_masque(tunnel)?, local, target, CONNECT_IP_MTU).await
+    }
+
+    async fn run_masque(
+        mut self,
+        mut commands: mpsc::Receiver<Command>,
+        mut tunnel: ConnectIpTunnel,
+    ) {
+        let mut tick = interval(Duration::from_millis(20));
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let ready = Arc::new(Ready(Notify::new()));
+        let waker = Waker::from(Arc::clone(&ready));
+        'actor: loop {
+            tokio::select! {
+                incoming = tunnel.recv() => {
+                    let Ok(packet) = incoming else { break; };
+                    self.device.frame = Some(packet);
+                    self.poll();
+                }
+                command = commands.recv() => {
+                    let Some(command) = command else { break; };
+                    self.command(command);
+                }
+                _ = ready.0.notified() => {}
+                _ = tick.tick() => {}
+            }
+            self.drive_streams(&waker);
+            self.poll();
+            while let Ok(packet) = self.packets.try_recv() {
+                if !matches!(
+                    timeout(Duration::from_secs(3), tunnel.send(&packet)).await,
+                    Ok(Ok(()))
+                ) {
+                    break 'actor;
+                }
+            }
+        }
+    }
+
+    async fn run_wireguard(
+        mut self,
+        mut commands: mpsc::Receiver<Command>,
+        mut peer: Peer,
+        remote: IpAddr,
+        mut outer: OuterSocket,
+    ) {
         let mut wire = vec![0; 65508];
         let mut tick = interval(Duration::from_millis(20));
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -658,33 +746,38 @@ impl Actor {
                 }
                 incoming = outer.recv(&mut wire) => {
                     let Ok(length) = incoming else { break; };
-                    let result = OwnedOutput::from_peer(self.peer.receive(self.remote, &wire[..length]));
-                    if self.emit(result, &outer).await.is_err() { break; }
+                    let result = OwnedOutput::from_peer(peer.receive(remote, &wire[..length]));
+                    if self.emit(result, &mut peer, &outer).await.is_err() { break; }
                     for _ in 0..PACKET_LIMIT {
-                        let result = OwnedOutput::from_peer(self.peer.drain());
+                        let result = OwnedOutput::from_peer(peer.drain());
                         if matches!(result, OwnedOutput::Idle) { break; }
-                        if self.emit(result, &outer).await.is_err() { break 'actor; }
+                        if self.emit(result, &mut peer, &outer).await.is_err() { break 'actor; }
                     }
                 }
                 _ = ready.0.notified() => {}
                 _ = tick.tick(), if !self.tcp.is_empty() || !self.udp.is_empty() => {}
                 _ = maintenance.tick() => {
-                    let result = OwnedOutput::from_peer(self.peer.tick());
-                    if self.emit(result, &outer).await.is_err() { break; }
+                    let result = OwnedOutput::from_peer(peer.tick());
+                    if self.emit(result, &mut peer, &outer).await.is_err() { break; }
                 }
             }
             self.drive_streams(&waker);
             self.poll();
             while let Ok(packet) = self.packets.try_recv() {
-                let result = OwnedOutput::from_peer(self.peer.send(&packet));
-                if self.emit(result, &outer).await.is_err() {
+                let result = OwnedOutput::from_peer(peer.send(&packet));
+                if self.emit(result, &mut peer, &outer).await.is_err() {
                     break 'actor;
                 }
             }
         }
     }
 
-    async fn emit(&mut self, result: OwnedOutput, outer: &OuterSocket) -> io::Result<()> {
+    async fn emit(
+        &mut self,
+        result: OwnedOutput,
+        peer: &mut Peer,
+        outer: &OuterSocket,
+    ) -> io::Result<()> {
         match result {
             OwnedOutput::Idle => (),
             OwnedOutput::Tunnel(packet) => {
@@ -692,7 +785,7 @@ impl Actor {
                 self.poll();
             }
             OwnedOutput::Network(packet) => {
-                for junk in self.peer.take_junk() {
+                for junk in peer.take_junk() {
                     outer.send(junk).await?;
                 }
                 outer.send(packet).await?;

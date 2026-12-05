@@ -590,11 +590,11 @@ impl TxToken for Egress<'_> {
     }
 }
 
-struct IpPacket<'a> {
-    source: IpAddr,
-    destination: IpAddr,
-    protocol: u8,
-    payload: &'a [u8],
+pub(crate) struct IpPacket<'a> {
+    pub(crate) source: IpAddr,
+    pub(crate) destination: IpAddr,
+    pub(crate) protocol: u8,
+    pub(crate) payload: &'a [u8],
 }
 
 fn word(bytes: &[u8], at: usize) -> u16 {
@@ -602,7 +602,7 @@ fn word(bytes: &[u8], at: usize) -> u16 {
 }
 
 impl<'a> IpPacket<'a> {
-    fn parse(bytes: &'a [u8]) -> Option<Self> {
+    pub(crate) fn parse(bytes: &'a [u8]) -> Option<Self> {
         let version = bytes.first()? >> 4;
         let ip = match version {
             4 if bytes.len() >= 20 => {

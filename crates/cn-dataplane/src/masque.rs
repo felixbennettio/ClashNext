@@ -1,4 +1,6 @@
-//! MASQUE CONNECT-UDP over authenticated HTTP/3 (RFC 9297 and RFC 9298).
+//! MASQUE CONNECT-UDP and CONNECT-IP over authenticated HTTP/3.
+mod ip;
+pub(crate) use ip::{ConnectIpTunnel, MTU as CONNECT_IP_MTU};
 
 use crate::{
     outbound::{ConfigError, DialFailure, TargetAddr, TargetHost},
@@ -28,6 +30,8 @@ pub(crate) struct MasqueUpstream {
     server_name: String,
     template: String,
     config: quinn::ClientConfig,
+    connect_ip: bool,
+    udp_enabled: bool,
     auth: Option<HeaderValue>,
 }
 
@@ -50,13 +54,7 @@ impl MasqueUpstream {
         else {
             return Err(error("type", "expected MASQUE settings"));
         };
-        if *connect_ip {
-            return Err(error(
-                "connect-ip",
-                "MASQUE CONNECT-IP is not supported yet",
-            ));
-        }
-        if !node.udp {
+        if !*connect_ip && !node.udp {
             return Err(error("udp", "MASQUE CONNECT-UDP requires UDP"));
         }
         if node.dialer_proxy.is_some() {
@@ -66,12 +64,17 @@ impl MasqueUpstream {
             ));
         }
         let endpoint = parse_node_endpoint(node, "MASQUE")?;
-        let origin = validate_template(endpoint_url).ok_or_else(|| {
-            error(
-                "endpoint-url",
-                "expected an HTTPS URI template with target_host and target_port variables",
-            )
-        })?;
+        let origin = if *connect_ip {
+            ip::expand_uri(endpoint_url, None)
+                .ok_or_else(|| error("endpoint-url", "invalid HTTPS CONNECT-IP URI template"))?
+        } else {
+            validate_template(endpoint_url).ok_or_else(|| {
+                error(
+                    "endpoint-url",
+                    "expected an HTTPS URI template with target_host and target_port variables",
+                )
+            })?
+        };
         let mut server_name = origin
             .host()
             .ok_or_else(|| error("endpoint-url", "missing HTTPS host"))?
@@ -132,23 +135,37 @@ impl MasqueUpstream {
             endpoint,
             server_name,
             template: endpoint_url.clone(),
+            connect_ip: *connect_ip,
+            udp_enabled: node.udp,
             config,
             auth,
         })
     }
 
-    pub(crate) async fn open_udp(&self, target: TargetAddr<'_>) -> Result<MasqueUdp, DialFailure> {
-        timeout(HANDSHAKE_TIMEOUT, self.connect(target))
-            .await
-            .map_err(|_| timed_out())?
+    pub(crate) fn is_connect_ip(&self) -> bool {
+        self.connect_ip
     }
 
-    async fn connect(&self, target: TargetAddr<'_>) -> Result<MasqueUdp, DialFailure> {
+    pub(crate) fn supports_udp(&self) -> bool {
+        self.udp_enabled
+    }
+
+    pub(crate) async fn open_udp(&self, target: TargetAddr<'_>) -> Result<MasqueUdp, DialFailure> {
+        if self.connect_ip {
+            return Err(DialFailure::protocol());
+        }
         let uri = expand_template(&self.template, target).ok_or_else(DialFailure::protocol)?;
+        let channel = timeout(HANDSHAKE_TIMEOUT, self.connect(uri, Protocol::CONNECT_UDP))
+            .await
+            .map_err(|_| timed_out())??;
+        Ok(MasqueUdp(channel))
+    }
+
+    async fn connect(&self, uri: Uri, protocol: Protocol) -> Result<MasqueChannel, DialFailure> {
         let mut request = Request::builder()
             .method(Method::CONNECT)
             .uri(uri)
-            .extension(Protocol::CONNECT_UDP)
+            .extension(protocol)
             .header(CAPSULE_PROTOCOL, "?1");
         if let Some(auth) = &self.auth {
             request = request.header(http::header::PROXY_AUTHORIZATION, auth.clone());
@@ -217,7 +234,7 @@ impl MasqueUpstream {
         let stream_id = stream.id().index();
         let (send, recv) = stream.split();
         pending.0 = None;
-        Ok(MasqueUdp {
+        Ok(MasqueChannel {
             connection,
             stream_id,
             accepts_datagrams,
@@ -251,7 +268,14 @@ impl Drop for Driver {
     }
 }
 
-pub(crate) struct MasqueUdp {
+pub(crate) struct MasqueUdp(MasqueChannel);
+
+enum Incoming {
+    Datagram(Vec<u8>),
+    Capsule(u64, Bytes),
+}
+
+struct MasqueChannel {
     connection: quinn::Connection,
     stream_id: u64,
     accepts_datagrams: bool,
@@ -263,6 +287,20 @@ pub(crate) struct MasqueUdp {
 
 impl MasqueUdp {
     pub(crate) async fn send(&self, payload: &[u8]) -> Result<(), DialFailure> {
+        self.0.send_datagram(payload).await
+    }
+
+    pub(crate) async fn recv(&self) -> Result<Vec<u8>, DialFailure> {
+        loop {
+            if let Incoming::Datagram(packet) = self.0.recv().await? {
+                return Ok(packet);
+            }
+        }
+    }
+}
+
+impl MasqueChannel {
+    async fn send_datagram(&self, payload: &[u8]) -> Result<(), DialFailure> {
         if payload.len() > MAX_UDP_PAYLOAD {
             return Err(DialFailure::protocol());
         }
@@ -281,43 +319,54 @@ impl MasqueUdp {
                     .send_datagram(Bytes::from(datagram))
                     .map_err(|_| DialFailure::general());
             }
-            datagram.clear();
         }
-        datagram.push(0); // DATAGRAM capsule type
-        put_varint((payload.len() + 1) as u64, &mut datagram)?;
-        datagram.push(0); // Context ID for ordinary UDP payloads
-        datagram.extend_from_slice(payload);
+        let mut body = Vec::with_capacity(payload.len() + 1);
+        body.push(0);
+        body.extend_from_slice(payload);
+        self.send_capsule(0, &body).await
+    }
+
+    async fn send_capsule(&self, kind: u64, body: &[u8]) -> Result<(), DialFailure> {
+        let mut frame = Vec::with_capacity(body.len() + 16);
+        put_varint(kind, &mut frame)?;
+        put_varint(body.len() as u64, &mut frame)?;
+        frame.extend_from_slice(body);
         self.send
             .lock()
             .await
-            .send_data(Bytes::from(datagram))
+            .send_data(Bytes::from(frame))
             .await
             .map_err(|_| DialFailure::general())
     }
 
-    pub(crate) async fn recv(&self) -> Result<Vec<u8>, DialFailure> {
-        let mut capsule = self.recv.lock().await;
-        if !self.accepts_datagrams {
-            return capsule.recv().await;
-        }
+    async fn recv(&self) -> Result<Incoming, DialFailure> {
+        let mut reader = self.recv.lock().await;
         loop {
-            let packet = tokio::select! {
-                result = capsule.recv() => return result,
-                result = self.connection.read_datagram() => result.map_err(|_| DialFailure::general())?,
-            };
-            let Some((stream_id, offset)) = get_varint(&packet) else {
-                continue;
-            };
-            if stream_id == self.stream_id {
-                if let Some(payload) = udp_payload(&packet[offset..]) {
-                    return Ok(payload);
+            let (kind, body) = if self.accepts_datagrams {
+                tokio::select! {
+                    biased;
+                    capsule = reader.recv() => capsule?,
+                    datagram = self.connection.read_datagram() => {
+                        let data = datagram.map_err(|_| DialFailure::general())?;
+                        let Some((stream_id, offset)) = get_varint(&data) else { continue; };
+                        if stream_id != self.stream_id { continue; }
+                        (0, data.slice(offset..))
+                    }
                 }
+            } else {
+                reader.recv().await?
+            };
+            if kind != 0 {
+                return Ok(Incoming::Capsule(kind, body));
+            }
+            if let Some(payload) = udp_payload(&body) {
+                return Ok(Incoming::Datagram(payload));
             }
         }
     }
 }
 
-impl Drop for MasqueUdp {
+impl Drop for MasqueChannel {
     fn drop(&mut self) {
         self.connection.close(0u32.into(), b"CONNECT closed");
     }
@@ -330,7 +379,7 @@ struct CapsuleReader {
 }
 
 impl CapsuleReader {
-    async fn recv(&mut self) -> Result<Vec<u8>, DialFailure> {
+    async fn recv(&mut self) -> Result<(u64, Bytes), DialFailure> {
         loop {
             if let Some((kind, kind_len)) = get_varint(&self.buf) {
                 if let Some((len, len_len)) = get_varint(&self.buf[kind_len..]) {
@@ -340,13 +389,8 @@ impl CapsuleReader {
                         .ok_or_else(DialFailure::protocol)?;
                     let header = kind_len + len_len;
                     if self.buf.len() >= header + len {
-                        let frame = self.buf.split_to(header + len);
-                        if kind == 0 {
-                            if let Some(payload) = udp_payload(&frame[header..]) {
-                                return Ok(payload);
-                            }
-                        }
-                        continue;
+                        let frame = self.buf.split_to(header + len).freeze();
+                        return Ok((kind, frame.slice(header..)));
                     }
                 }
             }

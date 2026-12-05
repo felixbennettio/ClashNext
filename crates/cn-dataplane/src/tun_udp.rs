@@ -4,12 +4,12 @@ use crate::{
     outbound::Socks5UdpSession,
     protocols::{BoxStream, TrojanUdpSession},
     runtime::{
-        send_wireguard_datagram, udp_target, ProxyRuntime, ProxyUdpSession, UdpFlow,
+        send_tunnel_datagram, udp_target, ProxyRuntime, ProxyUdpSession, UdpFlow,
         UdpFlowTransport,
     },
     telemetry::FailureKind,
     tun::encode_udp_reply,
-    wg_outbound::WireGuardUdp,
+    wg_outbound::TunnelUdp,
     Host, Request,
 };
 use std::{
@@ -143,10 +143,10 @@ impl Flow<'_> {
                     result = self.read_proxy(&session) => result,
                 }
             }
-            UdpFlowTransport::WireGuard(session) => {
+            UdpFlowTransport::Tunnel(session) => {
                 tokio::select! {
-                    result = self.upload(input, first, UpstreamWriter::WireGuard(&session)) => result,
-                    result = self.read_wireguard(&session) => result,
+                    result = self.upload(input, first, UpstreamWriter::Tunnel(&session)) => result,
+                    result = self.read_tunnel(&session) => result,
                 }
             }
             UdpFlowTransport::Shadowsocks {
@@ -235,7 +235,7 @@ impl Flow<'_> {
                 match sent {
                     Ok(()) => self.runtime.record_udp_flow_traffic(payload.len(), 0),
                     // The configured peer MTU can be smaller than the TUN MTU.
-                    Err(FailureKind::ProtocolError) if matches!(writer, UpstreamWriter::WireGuard(_)) => {}
+                    Err(FailureKind::ProtocolError) if matches!(writer, UpstreamWriter::Tunnel(_)) => {}
                     Err(kind) => return Err(kind),
                 }
             }
@@ -279,7 +279,7 @@ impl Flow<'_> {
         }
     }
 
-    async fn read_wireguard(&self, session: &WireGuardUdp) -> Result<(), FailureKind> {
+    async fn read_tunnel(&self, session: &TunnelUdp) -> Result<(), FailureKind> {
         let mut buffer = vec![0; self.payload_limit + 1];
         loop {
             let n = match session.recv(&mut buffer).await {
@@ -321,7 +321,7 @@ enum UpstreamWriter<'a> {
     Socks5(&'a UdpSocket, &'a [u8]),
     Trojan(&'a mut WriteHalf<BoxStream>, &'a [u8]),
     Proxy(&'a ProxyUdpSession),
-    WireGuard(&'a WireGuardUdp),
+    Tunnel(&'a TunnelUdp),
 }
 
 impl UpstreamWriter<'_> {
@@ -342,7 +342,7 @@ impl UpstreamWriter<'_> {
                     .map_err(|err| err.kind)
             }
             Self::Proxy(session) => session.send(payload).await.map_err(|err| err.kind),
-            Self::WireGuard(session) => send_wireguard_datagram(session, payload)
+            Self::Tunnel(session) => send_tunnel_datagram(session, payload)
                 .await
                 .map_err(|err| err.kind),
         }

@@ -590,6 +590,7 @@ impl RouteAction {
             Self::Trojan(u) => u.supports_udp(),
             Self::Vmess(u) => u.supports_udp(),
             Self::Vless(u) => u.supports_udp(),
+            Self::Hysteria1(u) => u.supports_udp(),
             Self::Hysteria2(u) => u.udp_enabled(),
             Self::Masque(upstream) => upstream.supports_udp(),
             Self::Tuic(u) => u.supports_udp(),
@@ -597,7 +598,7 @@ impl RouteAction {
             Self::AnyTls(u) => u.supports_udp(),
             Self::ShadowTls(_) => false,
             Self::WireGuard(u, _) => u.udp_enabled(),
-            Self::Http(_) | Self::Socks4(_) | Self::Ssh(_) | Self::Hysteria1(_) => false,
+            Self::Http(_) | Self::Socks4(_) | Self::Ssh(_) => false,
         }
     }
 

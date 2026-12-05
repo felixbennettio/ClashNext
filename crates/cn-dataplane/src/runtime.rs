@@ -2,6 +2,7 @@
 
 use crate::{
     anytls::AnyTlsUdp,
+    hysteria1::Hysteria1Udp,
     hysteria2::Hysteria2Udp,
     masque::MasqueUdp,
     juicity::JuicityUdp,
@@ -90,6 +91,7 @@ pub(crate) enum ProxyUdpSession {
     Vless(VlessUdp),
     Vmess(VmessUdp),
     Shadowsocks2022(Shadowsocks2022Udp),
+    Hysteria1(Hysteria1Udp),
     Hysteria2(Hysteria2Udp),
     Masque(MasqueUdp),
     Tuic(TuicUdp),
@@ -103,6 +105,7 @@ impl ProxyUdpSession {
             Self::Vmess(session) => session.send(payload).await,
             Self::Vless(session) => session.send(payload).await,
             Self::Shadowsocks2022(session) => session.send(payload).await,
+            Self::Hysteria1(session) => session.send(payload).await,
             Self::Hysteria2(session) => session.send(payload).await,
             Self::Masque(session) => session.send(payload).await,
             Self::Tuic(session) => session.send(payload).await,
@@ -116,6 +119,7 @@ impl ProxyUdpSession {
             Self::Vmess(session) => session.recv().await,
             Self::Vless(session) => session.recv().await,
             Self::Shadowsocks2022(session) => session.recv().await,
+            Self::Hysteria1(session) => session.recv().await,
             Self::Hysteria2(session) => session.recv().await,
             Self::Masque(session) => session.recv().await,
             Self::Tuic(session) => session.recv().await,
@@ -1095,6 +1099,10 @@ impl ProxyRuntime {
                     let session = upstream.open_udp(target).await?;
                     Ok((UdpFlowTransport::Proxy(ProxyUdpSession::Masque(session)), Vec::new()))
                 }
+                RouteAction::Hysteria1(upstream) if upstream.supports_udp() => {
+                    let session = upstream.open_udp(target).await?;
+                    Ok((UdpFlowTransport::Proxy(ProxyUdpSession::Hysteria1(session)), Vec::new()))
+                }
                 RouteAction::Hysteria2(upstream) if upstream.udp_enabled() => {
                     let session = upstream.open_udp(&target).await?;
                     Ok((UdpFlowTransport::Proxy(ProxyUdpSession::Hysteria2(session)), Vec::new()))
@@ -1476,6 +1484,7 @@ impl ProxyRuntime {
                 RouteAction::WireGuard(..)
                 | RouteAction::Vmess(_)
                 | RouteAction::Vless(_)
+                | RouteAction::Hysteria1(_)
                 | RouteAction::Hysteria2(_)
                 | RouteAction::Masque(_)
                 | RouteAction::Tuic(_)
@@ -1521,7 +1530,6 @@ impl ProxyRuntime {
                 }
                 RouteAction::Http(_)
                 | RouteAction::Socks4(_)
-                | RouteAction::Hysteria1(_)
                 | RouteAction::ShadowTls(_)
                 | RouteAction::Ssh(_) => {
                     last_failure = Reply::CommandNotSupported;

@@ -1,5 +1,8 @@
 //! Hysteria 1 TCP on the protocol v3 QUIC control and request streams.
 
+mod udp;
+pub(crate) use udp::Hysteria1Udp;
+
 use crate::{
     outbound::{ConfigError, DialFailure, TargetAddr, TargetHost},
     protocols::{bind_udp_matching, parse_node_endpoint, BoxStream, UpstreamEndpoint},
@@ -19,7 +22,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
-    sync::Mutex,
+    sync::{Mutex, Semaphore},
     time::timeout,
 };
 use zeroize::Zeroizing;
@@ -36,6 +39,8 @@ pub(crate) struct Hysteria1Upstream {
     config: quinn::ClientConfig,
     hello: Arc<Zeroizing<Vec<u8>>>,
     session: Arc<Mutex<Option<Arc<Session>>>>,
+    udp_enabled: bool,
+    udp_slots: Arc<Semaphore>,
 }
 
 struct Session {
@@ -60,11 +65,8 @@ impl Hysteria1Upstream {
         else {
             return Err(err("type", "expected Hysteria 1 settings"));
         };
-        if node.udp || obfs.is_some() || node.dialer_proxy.is_some() {
-            return Err(err(
-                "type",
-                "Hysteria 1 supports TCP over direct QUIC without XPlus",
-            ));
+        if obfs.is_some() || node.dialer_proxy.is_some() {
+            return Err(err("type", "Hysteria 1 requires direct QUIC without XPlus"));
         }
         if *up_mbps == 0 || *down_mbps == 0 {
             return Err(err("bandwidth", "Hysteria 1 requires nonzero rates"));
@@ -126,8 +128,8 @@ impl Hysteria1Upstream {
         transport
             .max_concurrent_bidi_streams(0u32.into())
             .max_concurrent_uni_streams(0u32.into())
-            .datagram_receive_buffer_size(None)
-            .datagram_send_buffer_size(0);
+            .datagram_receive_buffer_size(node.udp.then_some(128 * 1024))
+            .datagram_send_buffer_size(if node.udp { 128 * 1024 } else { 0 });
         let mut config = quinn::ClientConfig::new(Arc::new(crypto));
         config.transport_config(Arc::new(transport));
         Ok(Self {
@@ -136,6 +138,8 @@ impl Hysteria1Upstream {
             config,
             hello: Arc::new(hello),
             session: Arc::new(Mutex::new(None)),
+            udp_enabled: node.udp,
+            udp_slots: Arc::new(Semaphore::new(32)),
         })
     }
 
@@ -151,6 +155,12 @@ impl Hysteria1Upstream {
         {
             return Ok(session.clone());
         }
+        let session = Arc::new(self.connect_session().await?);
+        *slot = Some(session.clone());
+        Ok(session)
+    }
+
+    async fn connect_session(&self) -> Result<Session, DialFailure> {
         let remote = self
             .endpoint
             .direct_socket_addr()
@@ -185,12 +195,10 @@ impl Hysteria1Upstream {
         }
         discard_message(&mut recv, [response[17], response[18]]).await?;
         let _ = send.finish();
-        let session = Arc::new(Session {
+        Ok(Session {
             connection,
             _endpoint: endpoint,
-        });
-        *slot = Some(session.clone());
-        Ok(session)
+        })
     }
 
     pub(crate) async fn connect(&self, target: TargetAddr<'_>) -> Result<BoxStream, DialFailure> {
@@ -234,13 +242,12 @@ impl Hysteria1Upstream {
     }
 }
 
-fn tcp_request(target: TargetAddr<'_>) -> Result<Vec<u8>, DialFailure> {
-    let ip;
-    let host = match target.host {
-        TargetHost::Ip(address) => {
-            ip = address.to_string();
-            ip.as_str()
-        }
+fn target_host(target: TargetAddr<'_>) -> Result<String, DialFailure> {
+    if target.port == 0 {
+        return Err(DialFailure::protocol());
+    }
+    match target.host {
+        TargetHost::Ip(address) => Ok(address.to_string()),
         TargetHost::Domain(domain)
             if !domain.is_empty()
                 && domain.len() <= 255
@@ -248,13 +255,14 @@ fn tcp_request(target: TargetAddr<'_>) -> Result<Vec<u8>, DialFailure> {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')) =>
         {
-            domain
+            Ok(domain.to_owned())
         }
-        TargetHost::Domain(_) => return Err(DialFailure::protocol()),
-    };
-    if target.port == 0 {
-        return Err(DialFailure::protocol());
+        TargetHost::Domain(_) => Err(DialFailure::protocol()),
     }
+}
+
+fn tcp_request(target: TargetAddr<'_>) -> Result<Vec<u8>, DialFailure> {
+    let host = target_host(target)?;
     let mut frame = Vec::with_capacity(5 + host.len());
     frame.push(0); // TCP
     frame.extend_from_slice(&(host.len() as u16).to_be_bytes());

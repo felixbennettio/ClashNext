@@ -1,4 +1,4 @@
-"""Exercise native Hysteria 1 TCP against the pinned v1.3.5 protocol v3 peer."""
+"""Exercise native Hysteria 1 TCP and UDP against the pinned v1.3.5 peer."""
 
 import base64
 import hashlib
@@ -68,7 +68,7 @@ def run_peer(binary, directory, cert, key):
             "cert": str(cert),
             "key": str(key),
             "auth": {"mode": "password", "config": {"password": PASSWORD}},
-            "disable_udp": True,
+            "disable_udp": False,
         }), encoding="utf-8")
 
     def ready(line):
@@ -79,13 +79,13 @@ def run_peer(binary, directory, cert, key):
     return run([str(binary), "-c", str(config), "server"], ready)
 
 
-def run_cn(binary, directory, server_port, password, ca=None, *, auth_field="auth-str"):
+def run_cn(binary, directory, server_port, password, ca=None, *, auth_field="auth-str", udp=False):
     profile = directory / "hysteria-client.yaml"
     # JSON syntax is accepted in Clash YAML profiles.
     profile.write_text(json.dumps({
         "proxies": [{
             "type": "hysteria", "name": "edge", "server": LOOPBACK, "port": server_port,
-            auth_field: password, "up": "25 Mbps", "down": "50 Mbps", "sni": SNI, "udp": False,
+            auth_field: password, "up": "25 Mbps", "down": "50 Mbps", "sni": SNI, "udp": udp,
         }],
         "rules": ["MATCH,edge"],
     }), encoding="utf-8")
@@ -100,6 +100,30 @@ def exercise_rejected_tcp(listener, echo, reason):
         reply, _, _ = socks_request(stream, 1, target(echo.getsockname()[1]))
         assert reply != 0, f"SOCKS CONNECT succeeded with {reason}"
         assert not select.select([echo], [], [], 1)[0], f"TCP target was dialed with {reason}"
+
+
+def exercise_fragmented_udp(listener):
+    with (socket.create_connection((LOOPBACK, listener), timeout=TIMEOUT) as control,
+          socket.socket(type=socket.SOCK_DGRAM) as client,
+          socket.socket(type=socket.SOCK_DGRAM) as echo,
+          socket.socket(type=socket.SOCK_DGRAM) as wrong_source):
+        echo.bind((LOOPBACK, 0))
+        wrong_source.bind((LOOPBACK, 0))
+        echo.settimeout(TIMEOUT)
+        client.settimeout(TIMEOUT)
+        reply, host, relay = socks_request(control, 3, bytes([1, 0, 0, 0, 0, 0, 0]))
+        assert (reply, host) == (0, socket.inet_aton(LOOPBACK)) and relay > 0
+        client.connect((LOOPBACK, relay))
+        header = bytes(3) + target(echo.getsockname()[1])
+        for payload in (b"hysteria1 udp", bytes(range(250)) * 14):
+            client.send(header + payload)
+            actual, sender = echo.recvfrom(4096)
+            assert actual == payload
+            wrong_source.sendto(b"wrong source port", sender)
+            assert not select.select([client], [], [], 0.15)[0], "accepted an unrelated UDP source"
+            response = payload[::-1]
+            echo.sendto(response, sender)
+            assert client.recv(4096) == header + response
 
 
 def main():
@@ -129,6 +153,10 @@ def main():
                 with run_cn(cn, directory, server_port, password, ca, auth_field=auth_field) as listener:
                     exercise_tcp(listener, tcp_echo)
                 print(f"Hysteria v{VERSION} TCP forwarding with {auth_field}: ok", flush=True)
+
+            with run_cn(cn, directory, server_port, PASSWORD, ca, udp=True) as listener:
+                exercise_fragmented_udp(listener)
+            print(f"Hysteria v{VERSION} UDP forwarding, 3500-byte fragments and source filtering: ok", flush=True)
 
 
 if __name__ == "__main__":

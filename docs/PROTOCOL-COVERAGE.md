@@ -22,6 +22,10 @@ P4.4 补齐 ClashNext 的代理出站。覆盖清单以协议与传输 IR 和目
 
 P4.4d 的 Clash/Mihomo 和 Sing-box gRPC 适配器使用单 Hunk 消息格式，保留支持的服务名与 Clash 自定义请求路径。Xray 的 `TunMulti` 使用多 Hunk 消息格式，属于当前适配器覆盖范围之外的 Xray 扩展。
 
+VLESS XHTTP 已用仓库内对端验证 TLS HTTP/2 上的 `stream-one`、`stream-up`、`packet-up`，以及 REALITY 和独立下载端点的组合。两条连接分别校验对端身份和 `h2` ALPN。明文、HTTP/3、XMUX、自定义填充和扩展传输头仍在当前覆盖范围之外。独立 Xray 对端验证仍待完成。
+
+WebSocket 配置转换保留显式 early data 上限和头字段。原生出站在编译配置时拒绝启用 early data。Sing-box 转换保留已启用的 uTLS 指纹和 `chrome` 默认值，原生 uTLS 握手仍待实现。
+
 在各子阶段内按协议或依赖拆分 PR，合并后核对 `main` 的四条 GitHub Actions 工作流。验收从 `cn proxy` 或统一 TUN 走实际路由，按协议能力检查 TCP、UDP、IPv4/IPv6、认证失败以及配置转换。CI 记录区分字节向量、仓库内对端与独立实现。运行时遵守回环 DIRECT 限制、证书验证和失败后无直连降级的约束。
 
 外部引擎桥随 P4.4f 交付。P4.5 交付签名规则更新、回滚和 `cn doctor`，并在 `cn doctor` 中加入桥接诊断。签名 Apple 系统转发按 Mac、iPhone 的顺序验收。

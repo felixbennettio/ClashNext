@@ -14,7 +14,7 @@ use aes::{
     cipher::{BlockEncrypt, KeyInit},
     Aes128,
 };
-use cn_ir::model::{OutboundNode, OutboundSettings};
+use cn_ir::model::{OutboundNode, OutboundSettings, TransportOpts};
 use md5::{Digest, Md5};
 use ring::{
     aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, CHACHA20_POLY1305},
@@ -107,6 +107,18 @@ impl VmessUpstream {
                 "expected VMess outbound settings",
             ));
         };
+        if matches!(
+            transport,
+            TransportOpts::Xhttp {
+                download: Some(_),
+                ..
+            }
+        ) {
+            return Err(ConfigError::new(
+                format!("{prefix}.xhttp-opts.download-settings"),
+                "XHTTP download overrides are supported only for VLESS",
+            ));
+        }
         if *alter_id != 0 {
             return Err(ConfigError::new(
                 format!("{prefix}.alterId"),

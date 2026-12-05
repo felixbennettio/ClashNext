@@ -609,6 +609,18 @@ impl TrojanUpstream {
                 "expected Trojan outbound settings",
             ));
         };
+        if matches!(
+            transport,
+            TransportOpts::Xhttp {
+                download: Some(_),
+                ..
+            }
+        ) {
+            return Err(ConfigError::new(
+                format!("{prefix}.xhttp-opts.download-settings"),
+                "XHTTP download overrides are supported only for VLESS",
+            ));
+        }
         if password.is_empty() {
             return Err(ConfigError::new(
                 format!("{prefix}.password"),

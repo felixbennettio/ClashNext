@@ -1825,6 +1825,52 @@ rules: ['MATCH,h9']
         );
     }
 
+    #[test]
+    fn native_websocket_rejects_early_data() {
+        let profile = import_clash_yaml(
+            "proxies:\n  - {name: edge, type: vless, server: 127.0.0.1, port: 443, uuid: a1b2c3d4-e5f6-47a8-9b0c-112233445566, tls: true, network: ws, ws-opts: {max-early-data: 512}}\nrules: ['MATCH,edge']",
+        )
+        .unwrap();
+        let err = OutboundTable::from_profile(&profile).unwrap_err();
+        assert_eq!(err.path, "proxies[edge].ws-opts.max-early-data");
+    }
+
+    #[test]
+    fn native_trojan_and_vmess_reject_raw_xhttp_download_overrides() {
+        use cn_ir::model::{OutboundSettings, TransportOpts, XhttpDownloadOpts};
+
+        for settings in [
+            "type: trojan, password: peer-fixture",
+            "type: vmess, uuid: a1b2c3d4-e5f6-47a8-9b0c-112233445566, alterId: 0, cipher: auto",
+        ] {
+            let mut profile = import_clash_yaml(&format!(
+                "proxies:\n  - {{name: edge, {settings}, server: 127.0.0.1, port: 443, tls: true}}\nrules: ['MATCH,edge']"
+            ))
+            .unwrap();
+            let edge = profile
+                .nodes
+                .iter_mut()
+                .find(|node| node.name == "edge")
+                .unwrap();
+            let transport = match &mut edge.settings {
+                OutboundSettings::Trojan { transport, .. }
+                | OutboundSettings::Vmess { transport, .. } => transport,
+                _ => panic!("expected Trojan or VMess"),
+            };
+            *transport = TransportOpts::Xhttp {
+                path: "/upload".into(),
+                host: None,
+                mode: "stream-up".into(),
+                download: Some(Box::new(XhttpDownloadOpts {
+                    path: Some("/download".into()),
+                    ..Default::default()
+                })),
+            };
+            let err = OutboundTable::from_profile(&profile).unwrap_err();
+            assert_eq!(err.path, "proxies[edge].xhttp-opts.download-settings");
+        }
+    }
+
     #[tokio::test]
     async fn websocket_and_httpupgrade_transports_forward_vless_and_trojan_over_tls() {
         timeout(TEST_TIMEOUT, async {

@@ -103,6 +103,8 @@ pub enum TransportOpts {
         headers: BTreeMap<String, String>,
         #[serde(default)]
         max_early_data: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        early_data_header_name: Option<String>,
     },
     Grpc {
         service_name: String,

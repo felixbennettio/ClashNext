@@ -1,10 +1,14 @@
 use super::*;
 use crate::cli_test_support::CliProxy;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use shadowsocks::relay::{
-    tcprelay::ProxyServerStream,
-    udprelay::crypto_io::{decrypt_client_payload, encrypt_server_payload},
+use shadowsocks::{
+    config::{ServerUser, ServerUserManager},
+    relay::{
+        tcprelay::ProxyServerStream,
+        udprelay::crypto_io::{decrypt_client_payload, encrypt_server_payload},
+    },
 };
+use std::sync::Arc;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -22,7 +26,10 @@ const METHODS: [&str; 3] = [
 ];
 
 fn yaml(method: &str, port: u16, key: &[u8]) -> String {
-    let key = STANDARD.encode(key);
+    yaml_with_password(method, port, &STANDARD.encode(key))
+}
+
+fn yaml_with_password(method: &str, port: u16, key: &str) -> String {
     format!("proxies:\n  - {{name: edge, type: ss, server: 127.0.0.1, port: {port}, cipher: {method}, password: '{key}', udp: true}}\nrules: ['MATCH,edge']\n")
 }
 
@@ -85,13 +92,19 @@ async fn native_tcp_sends_padded_request_for_server_first_protocol() {
     }
 }
 
-async fn tcp_peer(peer: TcpListener, method: CipherKind, key: &[u8]) {
+async fn tcp_peer(
+    peer: TcpListener,
+    method: CipherKind,
+    key: &[u8],
+    users: Option<Arc<ServerUserManager>>,
+) {
     let (stream, _) = peer.accept().await.unwrap();
-    let mut stream = ProxyServerStream::from_stream(
+    let mut stream = ProxyServerStream::from_stream_with_user_manager(
         Context::new_shared(ServerType::Server),
         stream,
         method,
         key,
+        users,
     );
     let expected = target_address(TARGET).unwrap();
     assert_eq!(stream.handshake().await.unwrap(), expected);
@@ -102,22 +115,40 @@ async fn tcp_peer(peer: TcpListener, method: CipherKind, key: &[u8]) {
     stream.flush().await.unwrap();
 }
 
-async fn udp_peer(peer: UdpSocket, method: CipherKind, key: &[u8], with_replay: bool) {
+async fn udp_peer(
+    peer: UdpSocket,
+    method: CipherKind,
+    key: &[u8],
+    with_replay: bool,
+    identity: Option<(&ServerUserManager, &str)>,
+) {
     let context = Context::new(ServerType::Server);
     let expected = target_address(TARGET).unwrap();
     let mut input = [0u8; 8192];
     let (n, client) = peer.recv_from(&mut input).await.unwrap();
-    let (len, addr, control) =
-        decrypt_client_payload(&context, method, key, &mut input[..n], None).unwrap();
+    let (len, addr, control) = decrypt_client_payload(
+        &context,
+        method,
+        key,
+        &mut input[..n],
+        identity.map(|(users, _)| users),
+    )
+    .unwrap();
     assert_eq!(addr, expected);
     assert_eq!(&input[..len], b"udp ping");
     let mut control = control.unwrap();
+    let response_user = control.user.clone();
+    assert_eq!(
+        response_user.as_deref().map(ServerUser::name),
+        identity.map(|(_, name)| name)
+    );
+    let response_key = response_user.as_deref().map(ServerUser::key).unwrap_or(key);
     control.server_session_id = 42;
     let mut packet = BytesMut::new();
     encrypt_server_payload(
         &context,
         method,
-        key,
+        response_key,
         &expected,
         &control,
         b"udp pong",
@@ -131,7 +162,7 @@ async fn udp_peer(peer: UdpSocket, method: CipherKind, key: &[u8], with_replay: 
         encrypt_server_payload(
             &context,
             method,
-            key,
+            response_key,
             &expected,
             &control,
             b"next",
@@ -154,15 +185,18 @@ async fn native_udp_drops_replayed_authenticated_packets() {
                 &key,
             ))
             .unwrap();
-            let upstream =
-                Shadowsocks2022Upstream::from_node(profile.find_node("edge").unwrap(), &rustls::RootCertStore::empty()).unwrap();
+            let upstream = Shadowsocks2022Upstream::from_node(
+                profile.find_node("edge").unwrap(),
+                &rustls::RootCertStore::empty(),
+            )
+            .unwrap();
             let flow = upstream.open_udp(TARGET).await.unwrap();
             let client = async {
                 flow.send(b"udp ping").await.unwrap();
                 assert_eq!(flow.recv().await.unwrap(), b"udp pong");
                 assert_eq!(flow.recv().await.unwrap(), b"next");
             };
-            tokio::join!(udp_peer(peer, method, &key, true), client);
+            tokio::join!(udp_peer(peer, method, &key, true, None), client);
         })
         .await
         .unwrap();
@@ -206,12 +240,56 @@ async fn cli_proxy_forwards_ss2022_tcp_and_udp() {
                 proxy.check_udp("echo.test", 53).await;
             };
             tokio::join!(
-                tcp_peer(tcp, method, &key),
-                udp_peer(udp, method, &key, false),
+                tcp_peer(tcp, method, &key, None),
+                udp_peer(udp, method, &key, false, None),
                 client
             );
         })
         .await
         .unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the built cn binary (desktop CLI workflow)"]
+async fn cli_proxy_forwards_ss2022_aes_multi_user() {
+    for name in &METHODS[..2] {
+        let method = cipher_kind(name).unwrap();
+        let server_key = vec![29; method.key_len()];
+        let keys = [
+            ("first", vec![30; method.key_len()]),
+            ("second", vec![31; method.key_len()]),
+        ];
+        let mut users = ServerUserManager::new();
+        for (name, key) in &keys {
+            users.add_user(ServerUser::new(*name, key.clone()));
+        }
+        let users = Arc::new(users);
+        for (user, key) in keys {
+            timeout(Duration::from_secs(20), async {
+                let (local, tcp, udp) = bind_tcp_and_udp().await.unwrap();
+                let password =
+                    format!("{}:{}", STANDARD.encode(&server_key), STANDARD.encode(&key));
+                let profile = yaml_with_password(name, local.port(), &password);
+                let proxy = CliProxy::start(&profile, None).await;
+                let client = async {
+                    proxy.check_tcp("echo.test", 53).await;
+                    proxy.check_udp("echo.test", 53).await;
+                };
+                tokio::join!(
+                    tcp_peer(tcp, method, &server_key, Some(Arc::clone(&users))),
+                    udp_peer(
+                        udp,
+                        method,
+                        &server_key,
+                        false,
+                        Some((users.as_ref(), user))
+                    ),
+                    client,
+                );
+            })
+            .await
+            .expect("SS-2022 AES multi-user CLI peer deadline");
+        }
     }
 }

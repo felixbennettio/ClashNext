@@ -61,25 +61,8 @@ async fn cli_proxy_forwards_vless_udp_and_xudp() {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let peer = async {
-                let (mut wire, _) = listener.accept().await.unwrap();
-                let mut expected = vec![0];
-                expected.extend_from_slice(uuid::Uuid::parse_str(ID).unwrap().as_bytes());
-                if xudp {
-                    expected.extend_from_slice(&[0, 3, 0, (5 + TARGET.len()) as u8, 0, 0, NEW, DATA, UDP_NETWORK]);
-                } else {
-                    expected.extend_from_slice(&[0, 2]);
-                }
-                expected.extend_from_slice(TARGET);
-                expected.extend_from_slice(b"\0\x08udp ping");
-                let mut received = vec![0; expected.len()];
-                wire.read_exact(&mut received).await.unwrap();
-                assert_eq!(received, expected);
-                if xudp {
-                    wire.write_all(b"\0\0\0\x04\0\0\x02\x01").await.unwrap();
-                } else {
-                    wire.write_all(b"\0\0").await.unwrap();
-                }
-                wire.write_all(b"\0\x08udp pong").await.unwrap();
+                let (wire, _) = listener.accept().await.unwrap();
+                check_udp_peer(wire, xudp).await;
             };
             let client = async {
                 let proxy = if xudp {
@@ -97,6 +80,71 @@ async fn cli_proxy_forwards_vless_udp_and_xudp() {
             tokio::join!(peer, client);
         }).await.unwrap();
     }
+}
+
+async fn check_udp_peer(
+    mut wire: impl tokio_io::AsyncRead + tokio_io::AsyncWrite + Unpin,
+    xudp: bool,
+) {
+    let mut expected = vec![0];
+    expected.extend_from_slice(uuid::Uuid::parse_str(ID).unwrap().as_bytes());
+    if xudp {
+        expected.extend_from_slice(&[
+            0,
+            3,
+            0,
+            (5 + TARGET.len()) as u8,
+            0,
+            0,
+            NEW,
+            DATA,
+            UDP_NETWORK,
+        ]);
+    } else {
+        expected.extend_from_slice(&[0, 2]);
+    }
+    expected.extend_from_slice(TARGET);
+    expected.extend_from_slice(b"\0\x08udp ping");
+    let mut received = vec![0; expected.len()];
+    wire.read_exact(&mut received).await.unwrap();
+    assert_eq!(received, expected);
+    if xudp {
+        wire.write_all(b"\0\0\0\x04\0\0\x02\x01").await.unwrap();
+    } else {
+        wire.write_all(b"\0\0").await.unwrap();
+    }
+    wire.write_all(b"\0\x08udp pong").await.unwrap();
+    wire.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires the built cn binary (desktop CLI workflow)"]
+async fn cli_proxy_forwards_vless_xudp_over_grpc() {
+    const SNI: &str = "vless-xudp-grpc.peer.test";
+    const SERVICE: &str = "VlessXudp";
+
+    timeout(Duration::from_secs(20), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let chain = cn_dns::test_pki::issue_localhost_chain(SNI, [105; 32], [106; 32]);
+        let mut tls = chain.server_config().as_ref().clone();
+        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(tls));
+        let yaml = format!(
+            "proxies:\n  - {{name: edge, type: vless, server: 127.0.0.1, port: {port}, uuid: {ID}, tls: true, servername: {SNI}, udp: true, packet-encoding: xudp, network: grpc, grpc-opts: {{grpc-service-name: {SERVICE}}}}}\nrules: ['MATCH,edge']\n"
+        );
+        let proxy = CliProxy::start(&yaml, Some(&chain.ca_der)).await;
+        let peer = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(socket).await.unwrap();
+            assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+            let tunnel = crate::grpc::tests::accept_test_tunnel(tls, SNI, SERVICE).await;
+            check_udp_peer(tunnel, true).await;
+        };
+        tokio::join!(peer, proxy.check_udp("echo.test", 53));
+    })
+    .await
+    .expect("VLESS XUDP over gRPC CLI peer deadline");
 }
 
 #[tokio::test]

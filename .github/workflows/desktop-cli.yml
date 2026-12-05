@@ -32,16 +32,18 @@ jobs:
             export CLASHNEXT_TEST_CN="$CLASHNEXT_TEST_CN.exe"
           fi
           cargo +stable test -p cn-dataplane --lib cli_proxy_forwards -- --ignored
-          python -m pip install paramiko==4.0.0
+          python -m pip install paramiko==4.0.0 psutil==7.0.0
           python -I .github/scripts/ssh_proxy.py
           python -I .github/scripts/vmess_singbox_peer.py
           xray_status=0
           shadowtls_status=0
           juicity_status=0
+          hysteria1_status=0
           python -I .github/scripts/vless_xray_peer.py || xray_status=$?
           python -I .github/scripts/shadowtls_singbox_peer.py || shadowtls_status=$?
           python -I .github/scripts/juicity_peer.py || juicity_status=$?
-          test "$xray_status" -eq 0 && test "$shadowtls_status" -eq 0 && test "$juicity_status" -eq 0
+          python -I .github/scripts/hysteria1_peer.py || hysteria1_status=$?
+          test "$xray_status" -eq 0 && test "$shadowtls_status" -eq 0 && test "$juicity_status" -eq 0 && test "$hysteria1_status" -eq 0
       - name: Check edition boundary and run Mihomo bridge peer
         shell: bash
         run: |

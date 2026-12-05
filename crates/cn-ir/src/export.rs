@@ -341,6 +341,7 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
         || matches!(
             node.settings,
             OutboundSettings::Trojan { .. } | OutboundSettings::Hysteria2 { .. }
+                | OutboundSettings::Hysteria { .. }
         );
     let supports_tls = match &node.settings {
         OutboundSettings::Http { username, password } => {
@@ -550,6 +551,24 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
             }
             true
         }
+        OutboundSettings::Hysteria { auth_str, auth_base64, obfs, up_mbps, down_mbps } => {
+            put(&mut m, "type", "hysteria");
+            if let Some(encoded) = auth_base64 {
+                if !auth_str.is_empty() {
+                    return Err(ExportError::new(&prefix, "choose one Hysteria 1 authentication field"));
+                }
+                put(&mut m, "auth", encoded.clone());
+            } else if !auth_str.is_empty() {
+                put(&mut m, "auth-str", auth_str.clone());
+            }
+            if let Some(obfs) = obfs {
+                put(&mut m, "obfs", obfs.clone());
+            }
+            put(&mut m, "up", format!("{up_mbps} Mbps"));
+            put(&mut m, "down", format!("{down_mbps} Mbps"));
+            true
+        }
+
         OutboundSettings::Hysteria2 {
             password,
             obfs_salamander,

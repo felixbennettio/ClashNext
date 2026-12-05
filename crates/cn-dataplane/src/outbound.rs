@@ -4,6 +4,7 @@
 use crate::{
     anytls::AnyTlsUpstream,
     shadowtls::ShadowTls,
+    hysteria1::Hysteria1Upstream,
     hysteria2::Hysteria2Upstream,
     masque::MasqueUpstream,
     juicity::JuicityUpstream,
@@ -541,6 +542,7 @@ pub(crate) enum RouteAction {
     Shadowsocks2022(Shadowsocks2022Upstream),
     Vless(VlessUpstream),
     Vmess(VmessUpstream),
+    Hysteria1(Hysteria1Upstream),
     Hysteria2(Hysteria2Upstream),
     Masque(MasqueUpstream),
     Tuic(TuicUpstream),
@@ -563,6 +565,7 @@ impl RouteAction {
             Self::Shadowsocks2022(u) => Some(u.upstream_endpoint()),
             Self::Vless(u) => Some(u.upstream_endpoint()),
             Self::Vmess(u) => Some(u.upstream_endpoint()),
+            Self::Hysteria1(u) => Some(u.upstream_endpoint()),
             Self::Hysteria2(u) => Some(u.upstream_endpoint()),
             Self::Masque(u) => Some(u.upstream_endpoint()),
             Self::Tuic(u) => Some(u.upstream_endpoint()),
@@ -594,7 +597,7 @@ impl RouteAction {
             Self::AnyTls(u) => u.supports_udp(),
             Self::ShadowTls(_) => false,
             Self::WireGuard(u, _) => u.udp_enabled(),
-            Self::Http(_) | Self::Socks4(_) | Self::Ssh(_) => false,
+            Self::Http(_) | Self::Socks4(_) | Self::Ssh(_) | Self::Hysteria1(_) => false,
         }
     }
 
@@ -627,6 +630,7 @@ impl fmt::Debug for RouteAction {
                 .finish(),
             Self::Vless(u) => f.debug_tuple("Vless").field(u.upstream_endpoint()).finish(),
             Self::Vmess(u) => f.debug_tuple("Vmess").field(u.upstream_endpoint()).finish(),
+            Self::Hysteria1(u) => f.debug_tuple("Hysteria1").field(u.upstream_endpoint()).finish(),
             Self::Hysteria2(u) => f
                 .debug_tuple("Hysteria2")
                 .field(u.upstream_endpoint())
@@ -1145,6 +1149,7 @@ impl OutboundTable {
                 RouteAction::Shadowsocks2022(_) => "Shadowsocks2022",
                 RouteAction::Vless(_) => "Vless",
                 RouteAction::Vmess(_) => "Vmess",
+                RouteAction::Hysteria1(_) => "Hysteria1",
                 RouteAction::Hysteria2(_) => "Hysteria2",
                 RouteAction::Masque(_) => "MASQUE",
                 RouteAction::Tuic(_) => "TUIC",
@@ -1594,6 +1599,9 @@ fn compile_node(node: &OutboundNode, roots: &RootCertStore) -> Result<RouteActio
             Ok(RouteAction::Vmess(VmessUpstream::from_node(node, roots)?))
         }
         OutboundSettings::Masque { .. } => Ok(RouteAction::Masque(MasqueUpstream::from_node(node, roots)?)),
+        OutboundSettings::Hysteria { .. } => Ok(RouteAction::Hysteria1(
+            Hysteria1Upstream::from_node(node, roots)?,
+        )),
         OutboundSettings::Hysteria2 { .. } => Ok(RouteAction::Hysteria2(
             Hysteria2Upstream::from_node(node, roots)?,
         )),

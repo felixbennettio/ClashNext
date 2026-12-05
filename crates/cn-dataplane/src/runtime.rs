@@ -746,6 +746,10 @@ impl ProxyRuntime {
                     let stream = upstream.connect_tcp(remote, outer).await?;
                     return Ok((stream, None, Vec::new()));
                 }
+                if let RouteAction::Hysteria1(upstream) = action {
+                    let stream = upstream.connect(target).await?;
+                    return Ok((stream, None, Vec::new()));
+                }
                 if let RouteAction::Hysteria2(upstream) = action {
                     let stream = upstream.connect(&target).await?;
                     return Ok((stream, None, Vec::new()));
@@ -801,6 +805,7 @@ impl ProxyRuntime {
                     | RouteAction::AnyTls(_)
                     | RouteAction::ShadowTls(_)
                     | RouteAction::Masque(_)
+                    | RouteAction::Hysteria1(_)
                     | RouteAction::Hysteria2(_) => {
                         unreachable!()
                     }
@@ -1516,6 +1521,7 @@ impl ProxyRuntime {
                 }
                 RouteAction::Http(_)
                 | RouteAction::Socks4(_)
+                | RouteAction::Hysteria1(_)
                 | RouteAction::ShadowTls(_)
                 | RouteAction::Ssh(_) => {
                     last_failure = Reply::CommandNotSupported;

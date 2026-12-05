@@ -1,6 +1,5 @@
 """Exercise cn's Mihomo bridge against a loopback SSR origin/plain TCP peer."""
 
-import base64
 import gzip
 import hashlib
 import io
@@ -23,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
+import psutil
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
 
 try:
@@ -126,37 +126,18 @@ def listen_tcp(stream):
 
 def mihomo_pids(binary, parent=None):
     """Identify fixture children by executable path, optionally restricted to cn's PID."""
-    if sys.platform == "win32":
-        path = str(binary).replace("'", "''")
-        condition = f"Name='{binary.name}'"
-        if parent is not None:
-            condition += f" AND ParentProcessId={parent}"
-        command = (
-            "$ErrorActionPreference = 'Stop'; "
-            f'Get-CimInstance Win32_Process -Filter "{condition}" | '
-            f"Where-Object {{ $_.ExecutablePath -eq '{path}' }} | "
-            "ForEach-Object { $_.ProcessId }"
-        )
-        encoded = base64.b64encode(command.encode("utf-16-le")).decode("ascii")
-        result = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-            capture_output=True, text=True, check=True, timeout=TIMEOUT,
-        )
-        return {int(pid) for pid in result.stdout.split()}
-
+    psutil.process_iter.cache_clear()
     pids = set()
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdecimal():
-            continue
+    for process in psutil.process_iter(["name", "ppid"]):
         try:
-            if parent is not None:
-                state = (entry / "stat").read_bytes().rsplit(b")", 1)[1].split()
-                if int(state[1]) != parent:
-                    continue
-            if (entry / "exe").readlink() == binary:
-                pids.add(int(entry.name))
-        except OSError:
-            # Other processes may exit or be inaccessible during the snapshot.
+            name = process.info["name"] or ""
+            if name.lower() != binary.name.lower():
+                continue
+            if parent is not None and process.info["ppid"] != parent:
+                continue
+            if Path(process.exe()) == binary:
+                pids.add(process.pid)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
     return pids
 

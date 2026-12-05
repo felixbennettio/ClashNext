@@ -18,6 +18,7 @@ mod cli_test_support;
 pub mod controller;
 mod grpc;
 mod http2;
+mod hysteria1;
 mod hysteria2;
 mod masque;
 pub mod outbound;

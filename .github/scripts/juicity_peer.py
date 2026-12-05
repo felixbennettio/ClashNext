@@ -30,6 +30,7 @@ cn_port = helpers["cn_port"]
 exercise_tcp = helpers["exercise_tcp"]
 exercise_udp = helpers["exercise_udp"]
 socks_request = helpers["socks_request"]
+read_exact = helpers["read_exact"]
 target = helpers["target"]
 
 VERSION = "0.5.0"

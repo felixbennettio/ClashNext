@@ -68,14 +68,14 @@ def serve(listener, host_key, peer, expect_forwarding, client_done):
             assert channel is None
             return
         assert channel is not None
-        with channel:
-            channel.settimeout(TIMEOUT)
-            assert read_exact(channel, 8) == b"tcp ping"
-            assert channel.recv(1) == b""
-            channel.sendall(b"tcp pong")
-            channel.shutdown_write()
-            # Keep the SSH transport open until the SOCKS client reads the response.
-            assert client_done.wait(TIMEOUT), "client did not finish reading"
+        channel.settimeout(TIMEOUT)
+        assert read_exact(channel, 8) == b"tcp ping"
+        assert channel.recv(1) == b""
+        channel.sendall(b"tcp pong")
+        channel.shutdown_write()
+        # Keep the transport open until the SOCKS client reads the response.
+        # Transport teardown owns the channel after the client closes.
+        assert client_done.wait(TIMEOUT), "client did not finish reading"
 
 
 def exercise_proxy(port, expected_reply):

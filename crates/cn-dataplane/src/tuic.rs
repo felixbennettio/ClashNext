@@ -420,7 +420,11 @@ impl Session {
                         _ = control.closed() => break,
                         _ = ticks.tick() => {
                             if weak.strong_count() > 1 {
-                                let _ = control.send_datagram(heartbeat.clone());
+                                if version == LEGACY_VERSION {
+                                    let _ = timeout(COMMAND_TIMEOUT, send_uni(&control, &heartbeat)).await;
+                                } else {
+                                    let _ = control.send_datagram(heartbeat.clone());
+                                }
                             }
                         }
                         command = commands.recv() => {

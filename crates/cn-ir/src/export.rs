@@ -611,8 +611,8 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
         } => {
             put(&mut m, "type", "tuic");
             if *version == 4 {
-                if uuid.is_some() || password.is_some() || node.udp {
-                    return Err(ExportError::new(format!("{prefix}.token"), "TUIC v4 requires token authentication and TCP only"));
+                if uuid.is_some() || password.is_some() {
+                    return Err(ExportError::new(format!("{prefix}.token"), "TUIC v4 requires token authentication"));
                 }
                 let token = token.as_deref()
                     .filter(|value| !value.trim().is_empty() && value.len() <= 4096)
@@ -630,8 +630,8 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
             if *zero_rtt {
                 put(&mut m, "reduce-rtt", true);
             }
-            if !node.udp {
-                put(&mut m, "udp", false);
+            if *version == 4 || !node.udp {
+                put(&mut m, "udp", node.udp);
             }
             true
         }

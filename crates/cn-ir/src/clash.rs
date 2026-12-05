@@ -614,9 +614,6 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
     let tuic_v4 = matches!(&settings, OutboundSettings::Tuic { version: 4, .. });
     let udp = f.optional("udp")?.unwrap_or(!tuic_v4
         && matches!(kind.as_str(), "hysteria2" | "tuic" | "masque" | "juicity"));
-    if tuic_v4 && udp {
-        return Err(error(format!("{}.udp", f.path), "TUIC v4 supports only TCP"));
-    }
     if kind == "ssh" && udp {
         return Err(error(format!("{}.udp", f.path), "SSH supports only TCP"));
     }

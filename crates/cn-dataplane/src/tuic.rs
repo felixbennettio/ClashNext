@@ -1,4 +1,4 @@
-//! TUIC v4 TCP and TUIC v5 TCP/UDP over QUIC with verified TLS.
+//! TUIC v4 and v5 over QUIC with verified TLS and bounded UDP associations.
 
 use crate::{
     outbound::{ConfigError, DialFailure, TargetAddr, TargetHost},
@@ -132,9 +132,6 @@ impl TuicUpstream {
         let endpoint = parse_node_endpoint(node, "TUIC")?;
         let auth = match *version {
             LEGACY_VERSION if uuid.is_none() && password.is_none() => {
-                if node.udp {
-                    return Err(err("udp", "TUIC v4 supports only TCP"));
-                }
                 let token = token
                     .as_deref()
                     .filter(|value| !value.trim().is_empty() && value.len() <= 4096)
@@ -395,6 +392,7 @@ struct Flows {
 struct Session {
     connection: Connection,
     _endpoint: Endpoint,
+    version: u8,
     flows: Arc<Mutex<Flows>>,
     tasks: Vec<JoinHandle<()>>,
     dissociate: mpsc::Sender<u16>,
@@ -429,8 +427,14 @@ impl Session {
                         }
                         command = commands.recv() => {
                             let Some(id) = command else { break };
-                            let id = id.to_be_bytes();
-                            let _ = timeout(COMMAND_TIMEOUT, send_uni(&control, &[VERSION, DISSOCIATE, id[0], id[1]])).await;
+                            let mut frame = BytesMut::with_capacity(6);
+                            frame.extend_from_slice(&[version, DISSOCIATE]);
+                            if version == LEGACY_VERSION {
+                                frame.put_u32(u32::from(id));
+                            } else {
+                                frame.put_u16(id);
+                            }
+                            let _ = timeout(COMMAND_TIMEOUT, send_uni(&control, &frame)).await;
                         }
                     }
                 }
@@ -439,6 +443,7 @@ impl Session {
             if let Some(mode) = udp {
                 tasks.push(tokio::spawn(receive_packets(
                     connection.clone(),
+                    version,
                     mode,
                     flows.clone(),
                 )));
@@ -446,6 +451,7 @@ impl Session {
             Self {
                 connection,
                 _endpoint: endpoint,
+                version,
                 flows,
                 tasks,
                 dissociate,
@@ -463,7 +469,12 @@ impl Drop for Session {
     }
 }
 
-async fn receive_packets(connection: Connection, mode: UdpMode, flows: Arc<Mutex<Flows>>) {
+async fn receive_packets(
+    connection: Connection,
+    version: u8,
+    mode: UdpMode,
+    flows: Arc<Mutex<Flows>>,
+) {
     loop {
         let frame = match mode {
             UdpMode::Datagram => match connection.read_datagram().await {
@@ -485,7 +496,12 @@ async fn receive_packets(connection: Connection, mode: UdpMode, flows: Arc<Mutex
                 }
             }
         };
-        if let Some(fragment) = Fragment::decode(frame) {
+        let fragment = if version == LEGACY_VERSION {
+            Fragment::decode_v4(frame)
+        } else {
+            Fragment::decode(frame)
+        };
+        if let Some(fragment) = fragment {
             if let Some(tx) = flows.lock().live.get(&fragment.association) {
                 let _ = tx.try_send(fragment);
             }
@@ -634,6 +650,28 @@ struct Fragment {
 }
 
 impl Fragment {
+    fn decode_v4(frame: Bytes) -> Option<Self> {
+        if frame.get(..2)? != [LEGACY_VERSION, PACKET] {
+            return None;
+        }
+        let id = u32::from_be_bytes(frame.get(2..6)?.try_into().ok()?);
+        let association = u16::try_from(id).ok()?;
+        let size = usize::from(u16::from_be_bytes(frame.get(6..8)?.try_into().ok()?));
+        let (source, consumed) = Address::decode(frame.get(8..)?)?;
+        let start = 8 + consumed;
+        if size > MAX_UDP_PAYLOAD || frame.len() != start + size {
+            return None;
+        }
+        Some(Self {
+            association,
+            id: 0,
+            total: 1,
+            index: 0,
+            source: Some(source?),
+            data: frame.slice(start..),
+        })
+    }
+
     fn decode(frame: Bytes) -> Option<Self> {
         if frame.get(..2)? != [VERSION, PACKET] {
             return None;
@@ -684,6 +722,33 @@ impl TuicUdp {
         let mut address = BytesMut::new();
         self.destination.encode(&mut address);
         let connection = &self.session.connection;
+        if self.session.version == LEGACY_VERSION {
+            let size = 8 + address.len() + payload.len();
+            if self.mode == UdpMode::Datagram
+                && connection
+                    .max_datagram_size()
+                    .is_none_or(|limit| size > limit.min(1150))
+            {
+                return Err(DialFailure::protocol());
+            }
+            let mut frame = BytesMut::with_capacity(size);
+            frame.extend_from_slice(&[LEGACY_VERSION, PACKET]);
+            frame.put_u32(u32::from(self.association));
+            frame.put_u16(payload.len() as u16);
+            frame.extend_from_slice(&address);
+            frame.extend_from_slice(payload);
+            return timeout(COMMAND_TIMEOUT, async {
+                match self.mode {
+                    UdpMode::Datagram => connection
+                        .send_datagram_wait(frame.freeze())
+                        .await
+                        .map_err(|_| DialFailure::general()),
+                    UdpMode::Stream => send_uni(connection, &frame).await,
+                }
+            })
+            .await
+            .map_err(|_| timed_out())?;
+        }
         let chunk_size = match self.mode {
             UdpMode::Datagram => connection
                 .max_datagram_size()

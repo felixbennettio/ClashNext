@@ -3,27 +3,22 @@
 use crate::{
     outbound::{ConfigError, DialFailure, TargetAddr, TargetHost},
     protocols::{bind_udp_matching, parse_node_endpoint, BoxStream, UpstreamEndpoint},
+    quic_obfs::{self, PacketMask},
     telemetry::FailureKind,
     Reply,
 };
-use blake2::{digest::consts::U32, Blake2b, Digest};
 use bytes::{BufMut, Bytes};
 use cn_ir::model::{OutboundNode, OutboundSettings};
 use http::{header::HeaderValue, Request};
 use parking_lot::Mutex;
-use quinn::{
-    crypto::rustls::QuicClientConfig,
-    udp::{RecvMeta, Transmit},
-    AsyncUdpSocket, Endpoint, EndpointConfig, Runtime, TokioRuntime, UdpPoller,
-};
+use quinn::{crypto::rustls::QuicClientConfig, Endpoint};
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls::{pki_types::ServerName, RootCertStore};
 use std::{
     collections::HashMap,
-    fmt,
     future::poll_fn,
-    io::{self, IoSliceMut},
-    net::{SocketAddr, UdpSocket},
+    io,
+    net::SocketAddr,
     pin::Pin,
     sync::{
         atomic::{AtomicU16, Ordering},
@@ -52,7 +47,6 @@ const UDP_DATAGRAM_BUDGET: usize = 1150;
 const MAX_PARTIAL_PACKETS: usize = 4;
 const FRAGMENT_TTL: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const SALT_LEN: usize = 8;
 
 #[derive(Clone)]
 pub struct Hysteria2Upstream {
@@ -200,8 +194,11 @@ impl Hysteria2Upstream {
 
     async fn establish(&self) -> Result<Session, DialFailure> {
         let remote = self.direct_endpoint().ok_or_else(DialFailure::protocol)?;
-        let endpoint = make_endpoint(bind_udp_matching(remote), self.salamander.clone())
-            .map_err(|_| DialFailure::general())?;
+        let endpoint = quic_obfs::endpoint(
+            bind_udp_matching(remote),
+            self.salamander.clone().map(PacketMask::Salamander),
+        )
+        .map_err(|_| DialFailure::general())?;
         let connection = endpoint
             .connect_with(self.config.clone(), remote, &self.server_name)
             .map_err(|_| DialFailure::general())?
@@ -736,119 +733,6 @@ impl UdpReceiver {
         }
         Some(payload)
     }
-}
-
-fn make_endpoint(bind: SocketAddr, salamander: Option<Arc<[u8]>>) -> io::Result<Endpoint> {
-    let runtime = Arc::new(TokioRuntime);
-    let socket = UdpSocket::bind(bind)?;
-    socket.set_nonblocking(true)?;
-    let socket = runtime.wrap_udp_socket(socket)?;
-    let socket = match salamander {
-        Some(key) => Arc::new(SalamanderSocket { inner: socket, key }) as Arc<dyn AsyncUdpSocket>,
-        None => socket,
-    };
-    Endpoint::new_with_abstract_socket(EndpointConfig::default(), None, socket, runtime)
-}
-
-struct SalamanderSocket {
-    inner: Arc<dyn AsyncUdpSocket>,
-    key: Arc<[u8]>,
-}
-
-impl fmt::Debug for SalamanderSocket {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SalamanderSocket").finish_non_exhaustive()
-    }
-}
-
-impl AsyncUdpSocket for SalamanderSocket {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        self.inner.clone().create_io_poller()
-    }
-
-    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-        let mut salt = [0; SALT_LEN];
-        SystemRandom::new()
-            .fill(&mut salt)
-            .map_err(|_| io::Error::other("Salamander salt generation failed"))?;
-        let key = salamander_key(&self.key, &salt);
-        let mut packet = Vec::with_capacity(SALT_LEN + transmit.contents.len());
-        packet.extend_from_slice(&salt);
-        packet.extend(
-            transmit
-                .contents
-                .iter()
-                .zip(key.iter().cycle())
-                .map(|(&b, &k)| b ^ k),
-        );
-        self.inner.try_send(&Transmit {
-            contents: &packet,
-            segment_size: None,
-            ..*transmit
-        })
-    }
-
-    fn poll_recv(
-        &self,
-        cx: &mut Context<'_>,
-        bufs: &mut [IoSliceMut<'_>],
-        meta: &mut [RecvMeta],
-    ) -> Poll<io::Result<usize>> {
-        let n = std::task::ready!(self.inner.poll_recv(cx, bufs, meta))?;
-        for (buf, meta) in bufs.iter_mut().zip(&mut meta[..n]) {
-            let stride = meta.stride;
-            if stride <= SALT_LEN || meta.len <= SALT_LEN || meta.len > buf.len() {
-                meta.len = 0;
-                meta.stride = 1;
-                continue;
-            }
-            let mut written = 0;
-            // The underlying socket may receive multiple UDP segments in one GRO buffer.
-            for offset in (0..meta.len).step_by(stride) {
-                let end = (offset + stride).min(meta.len);
-                if end - offset <= SALT_LEN {
-                    break;
-                }
-                let key = salamander_key(&self.key, &buf[offset..offset + SALT_LEN]);
-                let len = end - offset - SALT_LEN;
-                buf.copy_within(offset + SALT_LEN..end, written);
-                for (byte, key) in buf[written..written + len]
-                    .iter_mut()
-                    .zip(key.iter().cycle())
-                {
-                    *byte ^= key;
-                }
-                written += len;
-            }
-            meta.len = written;
-            meta.stride = stride - SALT_LEN;
-        }
-        Poll::Ready(Ok(n))
-    }
-
-    fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.inner.local_addr()
-    }
-
-    // Each wire datagram needs its own salt, so UDP transmit segmentation is disabled.
-    fn max_transmit_segments(&self) -> usize {
-        1
-    }
-
-    fn max_receive_segments(&self) -> usize {
-        self.inner.max_receive_segments()
-    }
-
-    fn may_fragment(&self) -> bool {
-        self.inner.may_fragment()
-    }
-}
-
-fn salamander_key(password: &[u8], salt: &[u8]) -> [u8; 32] {
-    let mut hash = Blake2b::<U32>::new();
-    hash.update(password);
-    hash.update(salt);
-    hash.finalize().into()
 }
 
 #[cfg(test)]

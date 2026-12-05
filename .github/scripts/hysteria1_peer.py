@@ -59,7 +59,7 @@ def issue_certificates(directory):
     return ca.rename(directory / "fixture_root.der"), cert, key
 
 
-def run_peer(binary, directory, cert, key):
+def run_peer(binary, directory, cert, key, *, obfs=""):
     config = directory / "hysteria-server.json"
     with bind_peer_udp(0) as port:
         address = f"{LOOPBACK}:{port}"
@@ -69,6 +69,7 @@ def run_peer(binary, directory, cert, key):
             "key": str(key),
             "auth": {"mode": "password", "config": {"password": PASSWORD}},
             "disable_udp": False,
+            "obfs": obfs,
         }), encoding="utf-8")
 
     def ready(line):
@@ -79,13 +80,14 @@ def run_peer(binary, directory, cert, key):
     return run([str(binary), "-c", str(config), "server"], ready)
 
 
-def run_cn(binary, directory, server_port, password, ca=None, *, auth_field="auth-str", udp=False):
+def run_cn(binary, directory, server_port, password, ca=None, *, auth_field="auth-str", udp=False, obfs=""):
     profile = directory / "hysteria-client.yaml"
     # JSON syntax is accepted in Clash YAML profiles.
     profile.write_text(json.dumps({
         "proxies": [{
             "type": "hysteria", "name": "edge", "server": LOOPBACK, "port": server_port,
             auth_field: password, "up": "25 Mbps", "down": "50 Mbps", "sni": SNI, "udp": udp,
+            "obfs": obfs,
         }],
         "rules": ["MATCH,edge"],
     }), encoding="utf-8")
@@ -157,6 +159,16 @@ def main():
             with run_cn(cn, directory, server_port, PASSWORD, ca, udp=True) as listener:
                 exercise_fragmented_udp(listener)
             print(f"Hysteria v{VERSION} UDP forwarding, 3500-byte fragments and source filtering: ok", flush=True)
+
+        obfs = "hysteria1-xplus-fixture"
+        with run_peer(peer, directory, cert, key, obfs=obfs) as server_port:
+            with run_cn(cn, directory, server_port, PASSWORD, ca, udp=True, obfs=obfs) as listener:
+                exercise_tcp(listener, tcp_echo)
+                exercise_fragmented_udp(listener)
+            print(f"Hysteria v{VERSION} XPlus TCP and fragmented UDP forwarding: ok", flush=True)
+            with run_cn(cn, directory, server_port, PASSWORD, ca, obfs="wrong-fixture-key") as listener:
+                exercise_rejected_tcp(listener, tcp_echo, "the wrong XPlus key")
+            print(f"Hysteria v{VERSION} wrong XPlus key blocks the TCP target: ok", flush=True)
 
 
 if __name__ == "__main__":

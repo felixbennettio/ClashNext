@@ -599,7 +599,7 @@ impl OutboundNode {
             OutboundSettings::Masque { connect_ip, .. } if *connect_ip || self.udp => EngineTier::RustNative,
             OutboundSettings::Shadowsocks { plugin: None, .. } => EngineTier::RustNative,
             OutboundSettings::ShadowTls { version: 3, .. } if !self.udp => EngineTier::RustNative,
-            OutboundSettings::Hysteria { obfs: None, .. } if self.dialer_proxy.is_none() => EngineTier::RustNative,
+            OutboundSettings::Hysteria { .. } if self.dialer_proxy.is_none() => EngineTier::RustNative,
             OutboundSettings::Shadowsocks {
                 plugin: Some(plugin),
                 plugin_opts,

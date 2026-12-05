@@ -7,6 +7,7 @@ pub(crate) use udp::Hysteria1Udp;
 use crate::{
     outbound::{ConfigError, DialFailure, TargetAddr, TargetHost},
     protocols::{bind_udp_matching, parse_node_endpoint, BoxStream, UpstreamEndpoint},
+    quic_obfs::{self, PacketMask},
     telemetry::FailureKind,
     Reply,
 };
@@ -42,6 +43,7 @@ pub(crate) struct Hysteria1Upstream {
     session: Arc<Mutex<Option<Arc<Session>>>>,
     udp_enabled: bool,
     udp_slots: Arc<Semaphore>,
+    packet_mask: Option<PacketMask>,
 }
 
 struct Session {
@@ -66,9 +68,16 @@ impl Hysteria1Upstream {
         else {
             return Err(err("type", "expected Hysteria 1 settings"));
         };
-        if obfs.is_some() || node.dialer_proxy.is_some() {
-            return Err(err("type", "Hysteria 1 requires direct QUIC without XPlus"));
+        if node.dialer_proxy.is_some() {
+            return Err(err("dialer-proxy", "Hysteria 1 requires direct QUIC"));
         }
+        let packet_mask = match obfs.as_deref() {
+            None | Some("") => None,
+            Some(key) if key.len() <= MAX_AUTH => Some(PacketMask::XPlus(Arc::new(
+                Zeroizing::new(key.as_bytes().to_vec()),
+            ))),
+            Some(_) => return Err(err("obfs", "Hysteria 1 XPlus key exceeds 4096 bytes")),
+        };
         if *up_mbps == 0 || *down_mbps == 0 {
             return Err(err("bandwidth", "Hysteria 1 requires nonzero rates"));
         }
@@ -146,6 +155,7 @@ impl Hysteria1Upstream {
             session: Arc::new(Mutex::new(None)),
             udp_enabled: node.udp,
             udp_slots: Arc::new(Semaphore::new(32)),
+            packet_mask,
         })
     }
 
@@ -171,8 +181,8 @@ impl Hysteria1Upstream {
             .endpoint
             .direct_socket_addr()
             .ok_or_else(DialFailure::protocol)?;
-        let endpoint =
-            Endpoint::client(bind_udp_matching(remote)).map_err(|_| DialFailure::general())?;
+        let endpoint = quic_obfs::endpoint(bind_udp_matching(remote), self.packet_mask.clone())
+            .map_err(|_| DialFailure::general())?;
         let connection = endpoint
             .connect_with(self.config.clone(), remote, &self.server_name)
             .map_err(|_| DialFailure::general())?

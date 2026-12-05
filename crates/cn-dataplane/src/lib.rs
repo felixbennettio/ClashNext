@@ -25,6 +25,7 @@ pub mod outbound;
 pub mod packet;
 pub mod prober;
 pub mod protocols;
+mod quic_obfs;
 mod reality;
 pub mod runtime;
 pub mod sniff;

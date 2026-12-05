@@ -93,11 +93,13 @@ pub struct Socks5Credentials {
     password: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Socks5Upstream {
     endpoint: UpstreamEndpoint,
     auth: Option<Socks5Credentials>,
     udp_enabled: bool,
+    #[cfg(feature = "direct_edition")]
+    bridge_alive: Option<tokio::sync::watch::Receiver<()>>,
 }
 
 pub(crate) struct Socks5UdpSession {
@@ -227,14 +229,49 @@ impl Socks5Upstream {
             endpoint,
             auth,
             udp_enabled: node.udp,
+            #[cfg(feature = "direct_edition")]
+            bridge_alive: None,
         })
+    }
+
+    #[cfg(feature = "direct_edition")]
+    pub(crate) fn bridged(
+        address: SocketAddr,
+        username: String,
+        password: String,
+        alive: tokio::sync::watch::Receiver<()>,
+    ) -> Self {
+        Self {
+            endpoint: UpstreamEndpoint::Direct(address),
+            auth: Some(Socks5Credentials { username, password }),
+            udp_enabled: false,
+            bridge_alive: Some(alive),
+        }
+    }
+
+    #[cfg(feature = "direct_edition")]
+    pub(crate) async fn probe_bridge(&self, address: SocketAddr) -> Result<(), DialFailure> {
+        let mut stream = TcpStream::connect(address)
+            .await
+            .map_err(|_| DialFailure::general())?;
+        self.negotiate_auth(&mut stream).await
     }
 
     async fn negotiate_auth<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
         &self,
         stream: &mut S,
     ) -> Result<(), DialFailure> {
-        let greeting: &[u8] = if self.auth.is_some() {
+        #[cfg(feature = "direct_edition")]
+        let strict_auth = match &self.bridge_alive {
+            Some(alive) if alive.has_changed().is_err() => return Err(DialFailure::general()),
+            Some(_) => true,
+            None => false,
+        };
+        #[cfg(not(feature = "direct_edition"))]
+        let strict_auth = false;
+        let greeting: &[u8] = if strict_auth {
+            &[VERSION, 1, USER_PASS_AUTH]
+        } else if self.auth.is_some() {
             &[VERSION, 2, NO_AUTH, USER_PASS_AUTH]
         } else {
             &[VERSION, 1, NO_AUTH]
@@ -256,7 +293,7 @@ impl Socks5Upstream {
             });
         }
         match (choice[1], &self.auth) {
-            (NO_AUTH, _) => Ok(()),
+            (NO_AUTH, _) if !strict_auth => Ok(()),
             (USER_PASS_AUTH, Some(creds)) => {
                 let mut auth_frame =
                     Vec::with_capacity(3 + creds.username.len() + creds.password.len());
@@ -274,6 +311,14 @@ impl Socks5Upstream {
                     .read_exact(&mut status)
                     .await
                     .map_err(|_| DialFailure::general())?;
+                #[cfg(feature = "direct_edition")]
+                if self
+                    .bridge_alive
+                    .as_ref()
+                    .is_some_and(|alive| alive.has_changed().is_err())
+                {
+                    return Err(DialFailure::general());
+                }
                 if status[0] != AUTH_VERSION || status[1] != 0 {
                     return Err(DialFailure {
                         reply: Reply::NotAllowed,
@@ -692,6 +737,8 @@ impl CompiledGroup {
 pub struct OutboundTable {
     nodes: HashMap<String, RouteAction>,
     groups: HashMap<String, CompiledGroup>,
+    #[cfg(feature = "direct_edition")]
+    bridge_routes: HashMap<String, Socks5Upstream>,
 }
 
 impl OutboundTable {
@@ -703,6 +750,8 @@ impl OutboundTable {
         Self {
             nodes,
             groups: HashMap::new(),
+            #[cfg(feature = "direct_edition")]
+            bridge_routes: HashMap::new(),
         }
     }
 
@@ -718,65 +767,63 @@ impl OutboundTable {
         profile: &IrProfile,
         roots: &RootCertStore,
     ) -> Result<Self, ConfigError> {
-        if profile.mode != RoutingMode::Rule {
-            return Err(ConfigError::new(
-                "profile.mode",
-                "proxy requires rule mode",
-            ));
-        }
-        let mut table = Self::direct_only();
-        let mut visiting = HashSet::new();
-        for (index, rule) in profile.rules.iter().enumerate() {
-            table.compile_target(
-                profile,
-                roots,
-                &rule.target,
-                &format!("rules[{index}].target"),
-                &mut visiting,
-                0,
-                0,
-            )?;
-        }
-        table.verify_chain_bounds()?;
-        Ok(table)
+        Self::direct_only().compile_profile(profile, roots, false)
     }
 
-    /// Compiles every outbound node and group declared in `profile` so a separate
-    /// memory-mapped `CNRB` rule table can route to any declared node or group even
-    /// when `profile.rules` is empty.
+    /// Compiles all declared outbounds so external CNRB rules can route to them.
     pub fn from_all_outbounds_with_roots(
         profile: &IrProfile,
         roots: &RootCertStore,
     ) -> Result<Self, ConfigError> {
-        if profile.mode != RoutingMode::Rule {
-            return Err(ConfigError::new(
-                "profile.mode",
-                "proxy requires rule mode",
-            ));
-        }
+        Self::direct_only().compile_profile(profile, roots, true)
+    }
+
+    #[cfg(feature = "direct_edition")]
+    pub(crate) fn with_bridge_routes(
+        profile: &IrProfile,
+        roots: &RootCertStore,
+        all_outbounds: bool,
+        routes: HashMap<String, Socks5Upstream>,
+    ) -> Result<Self, ConfigError> {
         let mut table = Self::direct_only();
-        let mut visiting = HashSet::new();
-        for (index, node) in profile.nodes.iter().enumerate() {
-            table.compile_target(
-                profile,
-                roots,
-                &node.name,
-                &format!("proxies[{index}]"),
-                &mut visiting,
-                0,
-                0,
-            )?;
+        table.bridge_routes = routes;
+        table.compile_profile(profile, roots, all_outbounds)
+    }
+
+    fn compile_profile(
+        self,
+        profile: &IrProfile,
+        roots: &RootCertStore,
+        all_outbounds: bool,
+    ) -> Result<Self, ConfigError> {
+        if profile.mode != RoutingMode::Rule {
+            return Err(ConfigError::new("profile.mode", "proxy requires rule mode"));
         }
-        for (index, group) in profile.groups.iter().enumerate() {
-            table.compile_target(
-                profile,
-                roots,
-                &group.name,
-                &format!("proxy-groups[{index}]"),
-                &mut visiting,
-                0,
-                0,
-            )?;
+        let mut table = self;
+        let mut visiting = HashSet::new();
+        if all_outbounds {
+            for (index, node) in profile.nodes.iter().enumerate() {
+                table.compile_target(
+                    profile,
+                    roots,
+                    &node.name,
+                    &format!("proxies[{index}]"),
+                    &mut visiting,
+                    0,
+                    0,
+                )?;
+            }
+            for (index, group) in profile.groups.iter().enumerate() {
+                table.compile_target(
+                    profile,
+                    roots,
+                    &group.name,
+                    &format!("proxy-groups[{index}]"),
+                    &mut visiting,
+                    0,
+                    0,
+                )?;
+            }
         }
         for (index, rule) in profile.rules.iter().enumerate() {
             table.compile_target(
@@ -790,6 +837,8 @@ impl OutboundTable {
             )?;
         }
         table.verify_chain_bounds()?;
+        #[cfg(feature = "direct_edition")]
+        table.bridge_routes.clear();
         Ok(table)
     }
 
@@ -842,6 +891,12 @@ impl OutboundTable {
             self.groups.insert(target.to_owned(), compiled);
             Ok(())
         } else if let Some(node) = profile.find_node(target) {
+            #[cfg(feature = "direct_edition")]
+            let action = match self.bridge_routes.remove(target) {
+                Some(bridge) => RouteAction::Socks5(bridge),
+                None => compile_node(node, roots)?,
+            };
+            #[cfg(not(feature = "direct_edition"))]
             let action = compile_node(node, roots)?;
             if let Some((via, _)) = action
                 .upstream_endpoint()

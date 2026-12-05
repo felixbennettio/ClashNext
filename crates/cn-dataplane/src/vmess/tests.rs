@@ -203,13 +203,13 @@ async fn peer_request(
     )
 }
 
-fn peer_response(request: SessionKeys, marker: u8) -> (SessionKeys, Vec<u8>) {
+fn peer_response(request: SessionKeys, marker: u8, option: u8) -> (SessionKeys, Vec<u8>) {
     let response = SessionKeys {
         key: Sha256::digest(request.key)[..16].try_into().unwrap(),
         iv: Sha256::digest(request.iv)[..16].try_into().unwrap(),
     };
     let mut len = vec![0, 4];
-    let mut head = vec![marker, 0, 0, 0];
+    let mut head = vec![marker, option, 0, 0];
     for (bytes, key, iv) in [
         (
             &mut len,
@@ -275,7 +275,7 @@ async fn paired_tcp_all_modes_with_backpressure_and_half_close() {
                 uploaded.extend_from_slice(&chunk);
             }
             assert_eq!(uploaded, payload);
-            let (response, header) = peer_response(request, marker);
+            let (response, header) = peer_response(request, marker, 0);
             for part in header.chunks(3) {
                 peer.write_all(part).await.unwrap();
                 tokio::task::yield_now().await;
@@ -310,7 +310,7 @@ async fn paired_udp_preserves_packets_with_concurrent_send_and_recv() {
     let server = async {
         let security = Security::ChaCha;
         let (request, marker) = peer_request(&mut peer, 2, security).await;
-        let (response, header) = peer_response(request, marker);
+        let (response, header) = peer_response(request, marker, security.options());
         let mut rx = ChunkCodec::new(request, security).unwrap();
         assert_eq!(peer_read_chunk(&mut peer, &mut rx).await, b"one");
         peer.write_all(&header).await.unwrap();
@@ -472,7 +472,7 @@ async fn cli_proxy_forwards_vmess_tcp_and_udp() {
                         _ => Box::new(socket),
                     };
                     let (request, marker) = peer_request(&mut stream, command, security).await;
-                    let (response, header) = peer_response(request, marker);
+                    let (response, header) = peer_response(request, marker, 0);
                     let mut upload = ChunkCodec::new(request, security).unwrap();
                     let mut download = ChunkCodec::new(response, security).unwrap();
                     assert_eq!(peer_read_chunk(&mut stream, &mut upload).await, ping);

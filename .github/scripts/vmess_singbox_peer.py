@@ -9,6 +9,7 @@ import queue
 import re
 import select
 import socket
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -147,6 +148,44 @@ def list_pending(output):
             yield output.get_nowait()
         except queue.Empty:
             return
+
+
+@contextmanager
+def fallback_tls(cert, key):
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.minimum_version = ssl.TLSVersion.TLSv1_3
+    tls.set_alpn_protocols(["h2"])
+    tls.load_cert_chain(cert, key)
+    with socket.socket() as listener:
+        listener.bind((LOOPBACK, 0))
+        listener.listen(8)
+        listener.settimeout(0.2)
+        stopped = threading.Event()
+
+        def serve():
+            while not stopped.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                with conn:
+                    try:
+                        conn.settimeout(2)
+                        with tls.wrap_socket(conn, server_side=True) as secure:
+                            secure.recv(1024)
+                    except OSError:
+                        # The proxy can close its TLS handshake connection after authentication.
+                        pass
+
+        thread = threading.Thread(target=serve)
+        thread.start()
+        try:
+            yield listener.getsockname()[1]
+        finally:
+            stopped.set()
+            thread.join(timeout=5)
+            assert not thread.is_alive(), "TLS fallback shutdown timed out"
+
 
 
 def peer_port(line):

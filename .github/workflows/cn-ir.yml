@@ -23,6 +23,7 @@ jobs:
           # ICU 2.0 allows transitive releases that require Rust 1.83.
           cargo +stable update -p idna_adapter --precise 1.2.0
           cargo +1.82.0 check --workspace --locked
+          cargo +1.82.0 check -p cn --features direct_edition --locked
   apple-core:
     name: Apple / ${{ matrix.target }}
     runs-on: macos-15

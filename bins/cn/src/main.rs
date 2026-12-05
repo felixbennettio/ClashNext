@@ -175,6 +175,10 @@ struct Proxy {
     /// Optional additional DER root CA certificate for `tls://` / `https://` upstreams.
     #[arg(long)]
     tls_ca_cert: Option<PathBuf>,
+    /// Explicit path to the Mihomo executable for legacy SSR TCP routes.
+    #[cfg(feature = "direct_edition")]
+    #[arg(long, conflicts_with_all = ["control", "http_controller"])]
+    bridge_mihomo: Option<PathBuf>,
 }
 #[derive(Subcommand)]
 enum SyncAction {
@@ -478,25 +482,6 @@ fn run() -> Result<Option<Value>, String> {
                 }
             }
             let roots = load_root_store(args.tls_ca_cert.as_deref())?;
-            let runtime = match &args.cnrb {
-                Some(cnrb_path) => ProxyRuntime::from_profile_and_cnrb_mmap_with_roots(
-                    &ir,
-                    cnrb_path,
-                    true,
-                    roots.clone(),
-                ),
-                None => ProxyRuntime::from_profile_with_roots(&ir, roots.clone()),
-            }
-            .map_err(|e| e.to_string())?;
-            runtime.set_sniff_enabled(args.sniff);
-            let shared_dns = if args.enable_dns {
-                let dns = SharedDns::from_config_with_roots(&ir.dns, roots)
-                    .map_err(|e| e.to_string())?;
-                runtime.attach_dns(Some(dns.clone()));
-                Some(dns)
-            } else {
-                None
-            };
             let effective_secret = args
                 .controller_secret
                 .clone()
@@ -512,129 +497,203 @@ fn run() -> Result<Option<Value>, String> {
                 .build()
                 .map_err(|e| e.to_string())?
                 .block_on(async {
-                    let server =
-                        Socks5Server::bind_runtime(listen, Arc::clone(&runtime), Limits::default())
-                            .await?;
-                    let proxy_bound = server.local_addr()?;
-                    let control_listener = match args.control {
-                        Some(ctrl) => {
-                            if ctrl == proxy_bound {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidInput,
-                                    "control listener conflicts with proxy listener",
-                                ));
-                            }
-                            let bound = TcpListener::bind(ctrl).await?;
-                            Some(bound)
+                    let native_runtime = || {
+                        match &args.cnrb {
+                            Some(path) => ProxyRuntime::from_profile_and_cnrb_mmap_with_roots(
+                                &ir,
+                                path,
+                                true,
+                                roots.clone(),
+                            ),
+                            None => ProxyRuntime::from_profile_with_roots(&ir, roots.clone()),
                         }
-                        None => None,
+                        .map_err(io::Error::other)
                     };
-                    let http_ctrl_server = match args.http_controller {
-                        Some(http_addr) => {
-                            if http_addr == proxy_bound
-                                || control_listener
-                                    .as_ref()
-                                    .and_then(|c| c.local_addr().ok())
-                                    == Some(http_addr)
-                            {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidInput,
-                                    "HTTP controller conflicts with proxy or control listener",
-                                ));
-                            }
-                            let srv = HttpControllerServer::bind(
-                                http_addr,
-                                Arc::clone(&runtime),
-                                ControllerConfig {
-                                    secret: effective_secret,
-                                    default_profile_path: Some(args.profile.clone()),
-                                    default_format: default_fmt_str,
-                                },
+                    #[cfg(feature = "direct_edition")]
+                    let mut stop = args
+                        .bridge_mihomo
+                        .as_ref()
+                        .map(|_| bridge_shutdown())
+                        .transpose()?;
+                    #[cfg(feature = "direct_edition")]
+                    let (runtime, bridge) = if let Some(path) = &args.bridge_mihomo {
+                        let (runtime, bridge) =
+                            cn_dataplane::bridge::BridgeSupervisor::start_mihomo(
+                                &ir,
+                                path,
+                                args.cnrb.as_deref(),
+                                roots.clone(),
                             )
-                            .await?;
-                            Some(srv)
-                        }
-                        None => None,
+                            .await
+                            .map_err(io::Error::other)?;
+                        (runtime, Some(bridge))
+                    } else {
+                        (native_runtime()?, None)
                     };
-                    let dns_pair = match &shared_dns {
-                        Some(dns) => {
-                            let (udp, tcp) = dns.bind_pair().await?;
-                            let dns_addr = udp.local_addr()?;
-                            if dns_addr == proxy_bound
-                                || control_listener
-                                    .as_ref()
-                                    .and_then(|c| c.local_addr().ok())
-                                    == Some(dns_addr)
-                                || http_ctrl_server
-                                    .as_ref()
-                                    .and_then(|h| h.local_addr().ok())
-                                    == Some(dns_addr)
-                            {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidInput,
-                                    "DNS listener conflicts with proxy or controller listener",
-                                ));
+                    #[cfg(not(feature = "direct_edition"))]
+                    let runtime = native_runtime()?;
+
+                    let result = async {
+                        runtime.set_sniff_enabled(args.sniff);
+                        let shared_dns = if args.enable_dns {
+                            let dns = SharedDns::from_config_with_roots(&ir.dns, roots)
+                                .map_err(io::Error::other)?;
+                            runtime.attach_dns(Some(dns.clone()));
+                            Some(dns)
+                        } else {
+                            None
+                        };
+                        let server = Socks5Server::bind_runtime(
+                            listen,
+                            Arc::clone(&runtime),
+                            Limits::default(),
+                        )
+                        .await?;
+                        let proxy_bound = server.local_addr()?;
+                        let control_listener = match args.control {
+                            Some(ctrl) => {
+                                if ctrl == proxy_bound {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidInput,
+                                        "control listener conflicts with proxy listener",
+                                    ));
+                                }
+                                let bound = TcpListener::bind(ctrl).await?;
+                                Some(bound)
                             }
-                            Some((udp, tcp, dns_addr))
+                            None => None,
+                        };
+                        let http_ctrl_server = match args.http_controller {
+                            Some(http_addr) => {
+                                if http_addr == proxy_bound
+                                    || control_listener.as_ref().and_then(|c| c.local_addr().ok())
+                                        == Some(http_addr)
+                                {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidInput,
+                                        "HTTP controller conflicts with proxy or control listener",
+                                    ));
+                                }
+                                let srv = HttpControllerServer::bind(
+                                    http_addr,
+                                    Arc::clone(&runtime),
+                                    ControllerConfig {
+                                        secret: effective_secret,
+                                        default_profile_path: Some(args.profile.clone()),
+                                        default_format: default_fmt_str,
+                                    },
+                                )
+                                .await?;
+                                Some(srv)
+                            }
+                            None => None,
+                        };
+                        let dns_pair = match &shared_dns {
+                            Some(dns) => {
+                                let (udp, tcp) = dns.bind_pair().await?;
+                                let dns_addr = udp.local_addr()?;
+                                if dns_addr == proxy_bound
+                                    || control_listener.as_ref().and_then(|c| c.local_addr().ok())
+                                        == Some(dns_addr)
+                                    || http_ctrl_server.as_ref().and_then(|h| h.local_addr().ok())
+                                        == Some(dns_addr)
+                                {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidInput,
+                                        "DNS listener conflicts with proxy or controller listener",
+                                    ));
+                                }
+                                Some((udp, tcp, dns_addr))
+                            }
+                            None => None,
+                        };
+                        let mut ready = serde_json::Map::new();
+                        ready.insert(
+                            "listening".to_string(),
+                            Value::String(proxy_bound.to_string()),
+                        );
+                        if let Some(ctrl) = &control_listener {
+                            ready.insert(
+                                "control".to_string(),
+                                Value::String(ctrl.local_addr()?.to_string()),
+                            );
                         }
-                        None => None,
-                    };
-                    let mut ready = serde_json::Map::new();
-                    ready.insert(
-                        "listening".to_string(),
-                        Value::String(proxy_bound.to_string()),
-                    );
-                    if let Some(ctrl) = &control_listener {
-                        ready.insert(
-                            "control".to_string(),
-                            Value::String(ctrl.local_addr()?.to_string()),
-                        );
+                        if let Some(http_srv) = &http_ctrl_server {
+                            ready.insert(
+                                "http_controller".to_string(),
+                                Value::String(http_srv.local_addr()?.to_string()),
+                            );
+                        }
+                        if let Some((_, _, dns_addr)) = &dns_pair {
+                            ready.insert(
+                                "dns_listening".to_string(),
+                                Value::String(dns_addr.to_string()),
+                            );
+                        }
+                        println!("{}", Value::Object(ready));
+                        io::stdout().flush()?;
+                        if let Some(ctrl) = control_listener {
+                            let ctrl_runtime = Arc::clone(&runtime);
+                            let profile_path = args.profile.clone();
+                            let format = args.format;
+                            tokio::spawn(async move {
+                                let _ =
+                                    serve_control(ctrl, ctrl_runtime, profile_path, format).await;
+                            });
+                        }
+                        if let Some(http_srv) = http_ctrl_server {
+                            tokio::spawn(async move {
+                                let _ = http_srv.serve(std::future::pending()).await;
+                            });
+                        }
+                        if args.health_check_interval_secs > 0 {
+                            runtime.spawn_health_prober(
+                                Duration::from_secs(args.health_check_interval_secs),
+                                args.health_check_url.clone(),
+                            );
+                        }
+                        if let (Some(dns), Some((udp, tcp, _))) = (shared_dns, dns_pair) {
+                            tokio::spawn(async move {
+                                let _ = dns.serve(udp, tcp).await;
+                            });
+                        }
+                        #[cfg(feature = "direct_edition")]
+                        if let Some(shutdown) = stop.take() {
+                            return server.serve(shutdown).await;
+                        }
+                        server.serve(std::future::pending()).await
                     }
-                    if let Some(http_srv) = &http_ctrl_server {
-                        ready.insert(
-                            "http_controller".to_string(),
-                            Value::String(http_srv.local_addr()?.to_string()),
-                        );
+                    .await;
+                    #[cfg(feature = "direct_edition")]
+                    if let Some(bridge) = bridge {
+                        bridge.shutdown().await;
                     }
-                    if let Some((_, _, dns_addr)) = &dns_pair {
-                        ready.insert(
-                            "dns_listening".to_string(),
-                            Value::String(dns_addr.to_string()),
-                        );
-                    }
-                    println!("{}", Value::Object(ready));
-                    io::stdout().flush()?;
-                    if let Some(ctrl) = control_listener {
-                        let ctrl_runtime = Arc::clone(&runtime);
-                        let profile_path = args.profile.clone();
-                        let format = args.format;
-                        tokio::spawn(async move {
-                            let _ = serve_control(ctrl, ctrl_runtime, profile_path, format).await;
-                        });
-                    }
-                    if let Some(http_srv) = http_ctrl_server {
-                        tokio::spawn(async move {
-                            let _ = http_srv.serve(std::future::pending()).await;
-                        });
-                    }
-                    if args.health_check_interval_secs > 0 {
-                        runtime.spawn_health_prober(
-                            Duration::from_secs(args.health_check_interval_secs),
-                            args.health_check_url.clone(),
-                        );
-                    }
-                    if let (Some(dns), Some((udp, tcp, _))) = (shared_dns, dns_pair) {
-                        tokio::spawn(async move {
-                            let _ = dns.serve(udp, tcp).await;
-                        });
-                    }
-                    server.serve(std::future::pending()).await
+                    result
                 })
                 .map_err(|e| e.to_string())?;
             Ok(None)
         }
         Command::Sync(action) => run_sync(action),
     }
+}
+
+#[cfg(all(feature = "direct_edition", unix))]
+fn bridge_shutdown() -> io::Result<impl std::future::Future<Output = ()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
+    })
+}
+
+#[cfg(all(feature = "direct_edition", windows))]
+fn bridge_shutdown() -> io::Result<impl std::future::Future<Output = ()>> {
+    let mut interrupt = tokio::signal::windows::ctrl_c()?;
+    let mut terminate = tokio::signal::windows::ctrl_break()?;
+    Ok(async move {
+        tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
+    })
 }
 
 fn read_password_file(path: &Path) -> Result<Vec<u8>, String> {

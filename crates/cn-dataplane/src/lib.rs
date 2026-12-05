@@ -11,6 +11,8 @@
 //! configured as a group member.
 
 mod anytls;
+#[cfg(feature = "direct_edition")]
+pub mod bridge;
 #[cfg(test)]
 mod cli_test_support;
 pub mod controller;

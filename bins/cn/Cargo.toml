@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+direct_edition = ["cn-dataplane/direct_edition", "tokio/signal"]
+
 [dependencies]
 clap.workspace = true
 cn-dataplane.workspace = true

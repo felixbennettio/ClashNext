@@ -15,7 +15,7 @@ use ring::{
     digest::{digest, SHA1_FOR_LEGACY_USE_ONLY},
     rand::{SecureRandom, SystemRandom},
 };
-use std::io;
+use std::{fmt, io};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::mpsc,
@@ -33,10 +33,15 @@ pub(crate) struct WsClientConfig {
     extra_headers: Vec<(String, String)>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct HttpUpgradeConfig {
-    path: String,
-    host: String,
+    request: String,
+}
+
+impl fmt::Debug for HttpUpgradeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpUpgradeConfig").finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -176,7 +181,7 @@ impl CompiledStreamTransport {
                     mode,
                 )?))
             }
-            TransportOpts::HttpUpgrade { path, host } => {
+            TransportOpts::HttpUpgrade { path, host, headers } => {
                 validate_request_path(path, &format!("{prefix}.http-upgrade.path"))?;
                 let effective_host = match host {
                     Some(h) if !h.trim().is_empty() => {
@@ -191,10 +196,38 @@ impl CompiledStreamTransport {
                     }
                     _ => default_host,
                 };
-                Ok(Self::HttpUpgrade(HttpUpgradeConfig {
-                    path: path.clone(),
-                    host: effective_host,
-                }))
+                let mut request = format!(
+                    "GET {path} HTTP/1.1\r\nHost: {effective_host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+                );
+                let headers_path = format!("{prefix}.http-upgrade.headers");
+                for (name, values) in headers {
+                    let name = http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+                        ConfigError::new(&headers_path, "invalid HTTPUpgrade header name")
+                    })?;
+                    if matches!(
+                        name.as_str(),
+                        "host" | "upgrade" | "connection" | "content-length" | "transfer-encoding" | "sec-websocket-key"
+                    ) {
+                        return Err(ConfigError::new(&headers_path, "reserved HTTPUpgrade header"));
+                    }
+                    for value in values {
+                        http::HeaderValue::from_str(value).map_err(|_| {
+                            ConfigError::new(&headers_path, "invalid HTTPUpgrade header value")
+                        })?;
+                        if request.len() + name.as_str().len() + value.len() + 6 > MAX_UPGRADE_HEADER_BYTES {
+                            return Err(ConfigError::new(&headers_path, "HTTPUpgrade request headers exceed the size limit"));
+                        }
+                        request.push_str(name.as_str());
+                        request.push_str(": ");
+                        request.push_str(value);
+                        request.push_str("\r\n");
+                    }
+                }
+                request.push_str("\r\n");
+                if request.len() > MAX_UPGRADE_HEADER_BYTES {
+                    return Err(ConfigError::new(&headers_path, "HTTPUpgrade request headers exceed the size limit"));
+                }
+                Ok(Self::HttpUpgrade(HttpUpgradeConfig { request }))
             }
             _ => Err(ConfigError::new(
                 format!("{prefix}.network"),
@@ -324,12 +357,8 @@ async fn negotiate_http_upgrade(
     mut stream: BoxStream,
     cfg: &HttpUpgradeConfig,
 ) -> Result<BoxStream, DialFailure> {
-    let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
-        cfg.path, cfg.host
-    );
     stream
-        .write_all(req.as_bytes())
+        .write_all(cfg.request.as_bytes())
         .await
         .map_err(|_| DialFailure {
             reply: Reply::GeneralFailure,
@@ -342,6 +371,21 @@ async fn negotiate_http_upgrade(
 
     let (head, leftover) = read_upgrade_response(&mut stream).await?;
     verify_101_status(&head)?;
+    let mut connection_upgrade = false;
+    let mut upgrade_websocket = false;
+    for (name, value) in head.lines().skip(1).filter_map(|line| line.split_once(':')) {
+        if name.eq_ignore_ascii_case("connection") {
+            connection_upgrade |= value.split(',').any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
+        } else if name.eq_ignore_ascii_case("upgrade") {
+            upgrade_websocket |= value.trim().eq_ignore_ascii_case("websocket");
+        }
+    }
+    if !connection_upgrade || !upgrade_websocket {
+        return Err(DialFailure {
+            reply: Reply::GeneralFailure,
+            kind: FailureKind::ProtocolError,
+        });
+    }
     if leftover.is_empty() {
         Ok(stream)
     } else {
@@ -630,3 +674,6 @@ where
     };
     Ok((path, host, spawn_ws_duplex(boxed, false)))
 }
+
+#[cfg(test)]
+mod tests;

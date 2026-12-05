@@ -114,6 +114,8 @@ pub enum TransportOpts {
         path: String,
         #[serde(default)]
         host: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<String, Vec<String>>,
     },
     Xhttp {
         path: String,

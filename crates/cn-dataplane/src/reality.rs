@@ -28,7 +28,14 @@ use std::{
 };
 use tokio::time::timeout;
 use tokio_rustls_reality::TlsConnector;
-use x509_cert::{der::Decode, Certificate};
+use x509_cert::{
+    certificate::Version,
+    der::{
+        asn1::{AnyRef, BitStringRef, ObjectIdentifier, UintRef},
+        Decode, Reader, Tag, TagMode, TagNumber, Tagged,
+    },
+    spki::{AlgorithmIdentifierRef, SubjectPublicKeyInfoRef},
+};
 use zeroize::Zeroizing;
 
 #[derive(Clone)]
@@ -267,6 +274,46 @@ impl fmt::Debug for RealityVerifier {
     }
 }
 
+fn reality_certificate_proof(cert: &[u8]) -> x509_cert::der::Result<(&[u8], &[u8])> {
+    AnyRef::from_der(cert)?.sequence(|cert| {
+        let (algorithm, spki) = cert.decode::<AnyRef<'_>>()?.sequence(|tbs| {
+            let _ = tbs.context_specific::<Version>(TagNumber::N0, TagMode::Explicit)?;
+            let _ = tbs.decode::<UintRef<'_>>()?;
+            let algorithm = tbs.decode::<AlgorithmIdentifierRef<'_>>()?;
+            // REALITY authenticates the ephemeral key via HMAC. Xray's certificate
+            // uses year 0001, which the generic DER date type cannot represent.
+            for _ in 0..3 {
+                let field = tbs.decode::<AnyRef<'_>>()?;
+                field.tag().assert_eq(Tag::Sequence)?;
+            }
+            let spki = tbs.decode::<SubjectPublicKeyInfoRef<'_>>()?;
+            while !tbs.is_finished() {
+                let _ = tbs.decode::<AnyRef<'_>>()?;
+            }
+            Ok((algorithm, spki))
+        })?;
+        let signature_algorithm = cert.decode::<AlgorithmIdentifierRef<'_>>()?;
+        let signature = cert.decode::<BitStringRef<'_>>()?;
+        let ed25519 = ObjectIdentifier::new_unwrap("1.3.101.112");
+        let ed25519 = x509_cert::spki::AlgorithmIdentifier {
+            oid: ed25519,
+            parameters: None,
+        };
+        if spki.algorithm != ed25519 || algorithm != ed25519 || signature_algorithm != ed25519 {
+            return Err(Tag::Sequence.value_error());
+        }
+        let public_key = spki
+            .subject_public_key
+            .as_bytes()
+            .filter(|key| key.len() == 32)
+            .ok_or_else(|| Tag::BitString.value_error())?;
+        let signature = signature
+            .as_bytes()
+            .ok_or_else(|| Tag::BitString.value_error())?;
+        Ok((public_key, signature))
+    })
+}
+
 impl ServerCertVerifier for RealityVerifier {
     fn verify_server_cert(
         &self,
@@ -277,22 +324,8 @@ impl ServerCertVerifier for RealityVerifier {
         _now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
         let invalid = Error::InvalidCertificate(CertificateError::BadSignature);
-        let cert = Certificate::from_der(end_entity.as_ref()).map_err(|_| invalid.clone())?;
-        let spki = cert.tbs_certificate.subject_public_key_info;
-        let ed25519 = x509_cert::der::asn1::ObjectIdentifier::new_unwrap("1.3.101.112");
-        if spki.algorithm.oid != ed25519
-            || spki.algorithm.parameters.is_some()
-            || cert.signature_algorithm.oid != ed25519
-            || cert.signature_algorithm.parameters.is_some()
-        {
-            return Err(invalid);
-        }
-        let public_key = spki
-            .subject_public_key
-            .as_bytes()
-            .filter(|key| key.len() == 32)
-            .ok_or_else(|| invalid.clone())?;
-        let signature = cert.signature.as_bytes().ok_or_else(|| invalid.clone())?;
+        let (public_key, signature) =
+            reality_certificate_proof(end_entity.as_ref()).map_err(|_| invalid.clone())?;
         let authenticator = self.auth.lock().take().ok_or_else(|| invalid.clone())?;
         hmac::verify(&authenticator, public_key, signature).map_err(|_| invalid)?;
         Ok(ServerCertVerified::assertion())

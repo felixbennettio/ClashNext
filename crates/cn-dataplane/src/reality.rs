@@ -325,4 +325,4 @@ impl ServerCertVerifier for RealityVerifier {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

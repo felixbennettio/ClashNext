@@ -1864,7 +1864,13 @@ mod tests {
         let from_clash = import_clash_yaml(&clash).unwrap();
         let singbox = export_singbox_json(&from_clash).unwrap();
         let exported: Value = serde_json::from_str(&singbox).unwrap();
-        assert_eq!(exported["outbounds"][0]["transport"], expected);
+        let edge = exported["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["tag"] == "edge")
+            .unwrap();
+        assert_eq!(edge["transport"], expected);
 
         node["transport"]["path"] = json!("/peer?%65d=512");
         let profile = import_singbox_json(&json!({"outbounds": [node]}).to_string()).unwrap();

@@ -579,6 +579,7 @@ struct FrameReader {
     phase: ReadPhase,
     response: SessionKeys,
     marker: u8,
+    request_options: u8,
     codec: ChunkCodec,
     buf: Vec<u8>,
     filled: usize,
@@ -590,6 +591,7 @@ impl FrameReader {
             phase: ReadPhase::ResponseLength,
             response,
             marker,
+            request_options: security.options(),
             codec: ChunkCodec::new(response, security)?,
             buf: vec![0; 2 + TAG_LEN],
             filled: 0,
@@ -655,10 +657,10 @@ impl FrameReader {
                 ReadPhase::ResponseHeader => {
                     let header =
                         open_response(self.response, RESPONSE_KEY, RESPONSE_IV, &mut self.buf)?;
-                    // The obsolete reuse flag is informational. No dynamic commands are supported.
+                    // Some peers echo the request options. The reuse bit is informational.
                     if header.len() != 4
                         || header[0] != self.marker
-                        || header[1] & !1 != 0
+                        || (header[1] & !1 != 0 && header[1] != self.request_options)
                         || header[2..] != [0, 0]
                     {
                         return Poll::Ready(Err(invalid(

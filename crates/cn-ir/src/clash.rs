@@ -65,6 +65,7 @@ struct Ws {
     path: Option<String>,
     headers: std::collections::BTreeMap<String, String>,
     max_early_data: u32,
+    early_data_header_name: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -114,15 +115,40 @@ fn xhttp_download(map: Mapping, prefix: &str) -> Result<XhttpDownloadOpts> {
     Ok(opts)
 }
 
+pub(crate) fn has_mihomo_ws_early_data_query(path: &str) -> bool {
+    let Some((_, query)) = path.split('#').next().and_then(|path| path.split_once('?')) else {
+        return false;
+    };
+    query
+        .split('&')
+        .filter(|pair| !pair.contains(';'))
+        .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
+        .find(|(key, _)| percent_encoding::percent_decode_str(key).eq(b"ed".iter().copied()))
+        .is_some_and(|(_, value)| {
+            !value.contains('+')
+                && percent_encoding::percent_decode_str(value)
+                    .decode_utf8()
+                    .is_ok_and(|value| value.parse::<i64>().is_ok())
+        })
+}
+
 fn transport(f: &mut Fields) -> Result<TransportOpts> {
     match f.optional::<String>("network")?.as_deref().unwrap_or("tcp") {
         "tcp" => Ok(TransportOpts::Tcp),
         "ws" => {
             let ws: Ws = f.optional("ws-opts")?.unwrap_or_default();
+            let path = ws.path.unwrap_or_else(|| "/".into());
+            if has_mihomo_ws_early_data_query(&path) {
+                return Err(error(
+                    format!("{}.ws-opts.path", f.path),
+                    "use explicit WebSocket early data options instead of the ed query",
+                ));
+            }
             Ok(TransportOpts::Ws {
-                path: ws.path.unwrap_or_else(|| "/".into()),
+                path,
                 headers: ws.headers,
                 max_early_data: ws.max_early_data,
+                early_data_header_name: ws.early_data_header_name,
             })
         }
         "xhttp" => {

@@ -94,8 +94,15 @@ impl CompiledStreamTransport {
             TransportOpts::Ws {
                 path,
                 headers,
-                max_early_data: _,
+                max_early_data,
+                ..
             } => {
+                if *max_early_data != 0 {
+                    return Err(ConfigError::new(
+                        format!("{prefix}.ws-opts.max-early-data"),
+                        "WebSocket early data is unsupported by the native transport",
+                    ));
+                }
                 validate_request_path(path, &format!("{prefix}.ws-opts.path"))?;
                 let mut host = default_host;
                 let mut extra_headers = Vec::new();

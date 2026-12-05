@@ -1,6 +1,9 @@
 //! Canonical Clash / Mihomo YAML exporter from [`IrProfile`].
 
-use crate::{clash::AMNEZIA_WG_OPTION, model::*};
+use crate::{
+    clash::{has_mihomo_ws_early_data_query, AMNEZIA_WG_OPTION},
+    model::*,
+};
 use serde_yaml::{Mapping, Value};
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -764,7 +767,14 @@ fn export_clash_transport(
             path,
             headers,
             max_early_data,
+            early_data_header_name,
         } => {
+            if has_mihomo_ws_early_data_query(path) {
+                return Err(ExportError::new(
+                    format!("{prefix}.ws-opts.path"),
+                    "Mihomo would reinterpret the ed query as WebSocket early data",
+                ));
+            }
             put(m, "network", "ws");
             let mut ws = Mapping::new();
             put(&mut ws, "path", path.clone());
@@ -777,6 +787,9 @@ fn export_clash_transport(
             }
             if *max_early_data != 0 {
                 put(&mut ws, "max-early-data", u64::from(*max_early_data));
+            }
+            if let Some(name) = early_data_header_name {
+                put(&mut ws, "early-data-header-name", name.clone());
             }
             m.insert(key("ws-opts"), Value::Mapping(ws));
             Ok(())

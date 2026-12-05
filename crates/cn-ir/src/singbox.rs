@@ -338,10 +338,13 @@ fn parse_singbox_tls(f: &mut JsonFields, mandatory: bool) -> ImportResult<Option
             path: format!("{}.utls", tf.path),
             map: umap,
         };
-        let u_enabled = uf.optional::<bool>("enabled")?.unwrap_or(true);
+        let u_enabled = uf.optional::<bool>("enabled")?.unwrap_or(false);
         let fp = uf.optional::<String>("fingerprint")?;
         uf.finish()?;
-        if u_enabled { fp } else { None }
+        u_enabled.then(|| {
+            fp.filter(|fp| !fp.is_empty())
+                .unwrap_or_else(|| "chrome".into())
+        })
     } else {
         None
     };
@@ -558,6 +561,7 @@ fn parse_singbox_transport(
                 path,
                 headers,
                 max_early_data,
+                early_data_header_name: tr.optional("early_data_header_name")?,
             }
         }
         "http" => {
@@ -654,6 +658,12 @@ fn parse_singbox_node(
                 format!("{}.network", f.path),
                 "UDP-only Hysteria2 nodes are unsupported",
             ))
+        }
+        Some("udp") if matches!(kind, "vless" | "vmess" | "trojan" | "shadowsocks") => {
+            return Err(import_err(
+                format!("{}.network", f.path),
+                "UDP-only outbounds cannot be represented for this protocol",
+            ));
         }
         None | Some("tcp_and_udp") | Some("udp") => true,
         Some("tcp") => false,
@@ -1646,6 +1656,7 @@ fn export_singbox_transport(
             path,
             headers,
             max_early_data,
+            early_data_header_name,
         } => {
             let mut m = Map::new();
             m.insert("type".into(), Value::String("ws".into()));
@@ -1655,6 +1666,9 @@ fn export_singbox_transport(
             }
             if *max_early_data != 0 {
                 m.insert("max_early_data".into(), Value::from(*max_early_data));
+            }
+            if let Some(name) = early_data_header_name {
+                m.insert("early_data_header_name".into(), Value::String(name.clone()));
             }
             Ok(Some(Value::Object(m)))
         }
@@ -1828,6 +1842,71 @@ fn export_singbox_rule(rule: &RuleSpec, index: usize) -> Result<Value, ExportErr
 mod tests {
     use super::*;
     use crate::{clash::import_clash_yaml, export::export_clash_yaml};
+
+    fn vless_tls_fixture() -> Value {
+        json!({
+            "type": "vless", "tag": "edge", "server": "192.0.2.1", "server_port": 443,
+            "uuid": "de305d54-75b4-431b-adb2-eb6b9e546014", "tls": {"enabled": true}
+        })
+    }
+
+    #[test]
+    fn websocket_early_data_fields_round_trip() {
+        let mut node = vless_tls_fixture();
+        let expected = json!({
+            "type": "ws", "path": "/peer%2Fname?fixture=1", "max_early_data": 512,
+            "early_data_header_name": "Sec-WebSocket-Protocol"
+        });
+        node["transport"] = expected.clone();
+        let profile =
+            import_singbox_json(&json!({"outbounds": [node.clone()]}).to_string()).unwrap();
+        let clash = export_clash_yaml(&profile).unwrap();
+        let from_clash = import_clash_yaml(&clash).unwrap();
+        let singbox = export_singbox_json(&from_clash).unwrap();
+        let exported: Value = serde_json::from_str(&singbox).unwrap();
+        assert_eq!(exported["outbounds"][0]["transport"], expected);
+
+        node["transport"]["path"] = json!("/peer?%65d=512");
+        let profile = import_singbox_json(&json!({"outbounds": [node]}).to_string()).unwrap();
+        assert!(export_clash_yaml(&profile)
+            .unwrap_err()
+            .path
+            .ends_with(".ws-opts.path"));
+        let err = import_clash_yaml(&clash.replace("/peer%2Fname?fixture=1", "/peer?%65d=512"))
+            .unwrap_err();
+        assert_eq!(err.path, "proxies[0].ws-opts.path");
+    }
+
+    #[test]
+    fn udp_only_stream_outbounds_are_rejected() {
+        for kind in ["vless", "vmess", "trojan", "shadowsocks"] {
+            let input = json!({"outbounds": [{
+                "type": kind, "tag": "edge", "server": "192.0.2.1", "server_port": 443,
+                "network": "udp"
+            }]});
+            let err = import_singbox_json(&input.to_string()).unwrap_err();
+            assert_eq!(err.path, "outbounds[0].network", "{kind}");
+        }
+    }
+
+    #[test]
+    fn singbox_preserves_default_enabled_utls_fingerprint() {
+        for (utls, expected) in [
+            (json!({"enabled": true}), Some("chrome")),
+            (json!({"enabled": true, "fingerprint": ""}), Some("chrome")),
+            (json!({"enabled": true, "fingerprint": "firefox"}), Some("firefox")),
+            (json!({"enabled": false, "fingerprint": "firefox"}), None),
+            (json!({"fingerprint": "firefox"}), None),
+        ] {
+            let mut node = vless_tls_fixture();
+            node["tls"]["utls"] = utls;
+            let profile = import_singbox_json(&json!({"outbounds": [node]}).to_string()).unwrap();
+            let tls = profile.find_node("edge").unwrap().tls.as_ref().unwrap();
+            assert_eq!(tls.utls_fingerprint.as_deref(), expected);
+            let exported = export_singbox_json(&profile).unwrap();
+            assert_eq!(import_singbox_json(&exported).unwrap(), profile);
+        }
+    }
 
     #[test]
     fn singbox_httpupgrade_preserves_path_host_and_headers() {

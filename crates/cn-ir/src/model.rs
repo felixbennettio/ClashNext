@@ -297,6 +297,8 @@ pub enum OutboundSettings {
     },
     Hysteria {
         auth_str: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_base64: Option<String>,
         #[serde(default)]
         obfs: Option<String>,
         #[serde(default = "default_up_mbps")]
@@ -434,10 +436,10 @@ fn default_snell_version() -> u8 {
 fn default_vmess_cipher() -> String {
     "auto".to_string()
 }
-fn default_up_mbps() -> u32 {
+pub(crate) fn default_up_mbps() -> u32 {
     50
 }
-fn default_down_mbps() -> u32 {
+pub(crate) fn default_down_mbps() -> u32 {
     200
 }
 pub(crate) fn default_hop_interval() -> u32 {
@@ -597,6 +599,7 @@ impl OutboundNode {
             OutboundSettings::Masque { connect_ip, .. } if *connect_ip || self.udp => EngineTier::RustNative,
             OutboundSettings::Shadowsocks { plugin: None, .. } => EngineTier::RustNative,
             OutboundSettings::ShadowTls { version: 3, .. } if !self.udp => EngineTier::RustNative,
+            OutboundSettings::Hysteria { obfs: None, .. } if !self.udp && self.dialer_proxy.is_none() => EngineTier::RustNative,
             OutboundSettings::Shadowsocks {
                 plugin: Some(plugin),
                 plugin_opts,

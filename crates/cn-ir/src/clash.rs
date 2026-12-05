@@ -468,6 +468,30 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
                 min_idle_session: f.optional("min-idle-session")?,
             }
         }
+        "hysteria" => {
+            for key in ["protocol", "obfs-protocol"] {
+                if f.optional::<String>(key)?.is_some_and(|network| network != "udp") {
+                    return Err(error(format!("{}.{key}", f.path), "Hysteria 1 requires UDP as its QUIC transport"));
+                }
+            }
+            for key in ["ports", "hop-interval", "fast-open", "fingerprint", "certificate", "private-key", "ech-opts", "up-speed", "down-speed", "recv-window-conn", "recv-window", "disable-mtu-discovery"] {
+                if f.optional::<Value>(key)?.is_some() {
+                    return Err(error(format!("{}.{key}", f.path), "unsupported Hysteria 1 option"));
+                }
+            }
+            let auth_str = f.optional::<String>("auth-str")?;
+            let auth_base64 = f.optional::<String>("auth")?;
+            if auth_str.is_some() && auth_base64.is_some() {
+                return Err(error(&f.path, "choose one Hysteria 1 authentication field"));
+            }
+            OutboundSettings::Hysteria {
+                auth_str: auth_str.unwrap_or_default(),
+                auth_base64,
+                obfs: f.optional("obfs")?,
+                up_mbps: hysteria2_bandwidth(&mut f, "up")?.unwrap_or_else(default_up_mbps),
+                down_mbps: hysteria2_bandwidth(&mut f, "down")?.unwrap_or_else(default_down_mbps),
+            }
+        }
         "hysteria2" => {
             let obfs = f.optional::<String>("obfs")?;
             let obfs_password = f.optional::<String>("obfs-password")?;
@@ -566,7 +590,7 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
             }
             tls
         }
-        "trojan" | "hysteria2" | "tuic" | "masque" => tls(&mut f, true)?,
+        "trojan" | "hysteria" | "hysteria2" | "tuic" | "masque" => tls(&mut f, true)?,
         "http" | "socks5" | "vmess" | "vless" => tls(&mut f, false)?,
         _ => None,
     };

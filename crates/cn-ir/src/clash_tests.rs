@@ -575,3 +575,33 @@ fn juicity_share_link_and_clash_keep_wire_options() {
     assert!(!error.to_string().contains("p%40ss"));
     assert!(import_subscription(&link.replace("allow_insecure=0", "sni=duplicate")).is_err());
 }
+
+#[test]
+fn hysteria1_clash_round_trip_keeps_binary_auth_and_wire_options() {
+    let input = r#"
+proxies:
+  - name: edge
+    type: hysteria
+    server: 127.0.0.1
+    port: 443
+    auth: AP8=
+    up: 25 Mbps
+    down: 50
+    sni: localhost
+    alpn: [hysteria]
+    udp: false
+rules: ["MATCH,edge"]
+"#;
+    let profile = import_clash_yaml(input).unwrap();
+    let edge = profile.find_node("edge").unwrap();
+    assert_eq!(edge.engine_tier(), EngineTier::RustNative);
+    assert_eq!(edge.settings, OutboundSettings::Hysteria {
+        auth_str: String::new(), auth_base64: Some("AP8=".into()), obfs: None,
+        up_mbps: 25, down_mbps: 50,
+    });
+    let exported = crate::export::export_clash_yaml(&profile).unwrap();
+    let again = import_clash_yaml(&exported).unwrap();
+    assert_eq!(again.find_node("edge"), Some(edge));
+    let conflict = input.replace("    auth: AP8=", "    auth: AP8=\n    auth-str: test");
+    assert!(import_clash_yaml(&conflict).is_err());
+}

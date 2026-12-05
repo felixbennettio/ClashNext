@@ -1,0 +1,311 @@
+//! Hysteria 1 TCP on the protocol v3 QUIC control and request streams.
+
+use crate::{
+    outbound::{ConfigError, DialFailure, TargetAddr, TargetHost},
+    protocols::{bind_udp_matching, parse_node_endpoint, BoxStream, UpstreamEndpoint},
+    telemetry::FailureKind,
+    Reply,
+};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cn_ir::model::{OutboundNode, OutboundSettings};
+use quinn::{crypto::rustls::QuicClientConfig, Connection, Endpoint, RecvStream, SendStream};
+use rustls::{pki_types::ServerName, RootCertStore};
+use std::{
+    io,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
+    sync::Mutex,
+    time::timeout,
+};
+use zeroize::Zeroizing;
+
+const PROTOCOL_VERSION: u8 = 3;
+const DEFAULT_ALPN: &str = "hysteria";
+const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_AUTH: usize = 4096;
+
+#[derive(Clone)]
+pub(crate) struct Hysteria1Upstream {
+    endpoint: UpstreamEndpoint,
+    server_name: String,
+    config: quinn::ClientConfig,
+    hello: Arc<Zeroizing<Vec<u8>>>,
+    session: Arc<Mutex<Option<Arc<Session>>>>,
+}
+
+struct Session {
+    connection: Connection,
+    _endpoint: Endpoint,
+}
+
+impl Hysteria1Upstream {
+    pub(crate) fn from_node(
+        node: &OutboundNode,
+        roots: &RootCertStore,
+    ) -> Result<Self, ConfigError> {
+        let err =
+            |field, reason| ConfigError::new(format!("proxies[{}].{field}", node.name), reason);
+        let OutboundSettings::Hysteria {
+            auth_str,
+            auth_base64,
+            obfs,
+            up_mbps,
+            down_mbps,
+        } = &node.settings
+        else {
+            return Err(err("type", "expected Hysteria 1 settings"));
+        };
+        if node.udp || obfs.is_some() || node.dialer_proxy.is_some() {
+            return Err(err(
+                "type",
+                "Hysteria 1 supports TCP over direct QUIC without XPlus",
+            ));
+        }
+        if *up_mbps == 0 || *down_mbps == 0 {
+            return Err(err("bandwidth", "Hysteria 1 requires nonzero rates"));
+        }
+        let endpoint = parse_node_endpoint(node, "Hysteria 1")?;
+        let auth = Zeroizing::new(match auth_base64 {
+            Some(encoded) if auth_str.is_empty() && encoded.len() <= 4 * MAX_AUTH.div_ceil(3) => {
+                STANDARD
+                    .decode(encoded)
+                    .map_err(|_| err("auth", "invalid Hysteria 1 base64 authentication"))?
+            }
+            None => auth_str.as_bytes().to_vec(),
+            Some(_) => return Err(err("auth", "invalid Hysteria 1 authentication fields")),
+        });
+        if auth.len() > MAX_AUTH {
+            return Err(err("auth", "Hysteria 1 authentication exceeds 4096 bytes"));
+        }
+        let mut hello = Zeroizing::new(Vec::with_capacity(19 + auth.len()));
+        hello.push(PROTOCOL_VERSION);
+        hello.extend_from_slice(&(u64::from(*up_mbps) * 125_000).to_be_bytes());
+        hello.extend_from_slice(&(u64::from(*down_mbps) * 125_000).to_be_bytes());
+        hello.extend_from_slice(&(auth.len() as u16).to_be_bytes());
+        hello.extend_from_slice(&auth);
+
+        let mut server_name = node.server.clone();
+        let mut alpn = vec![DEFAULT_ALPN.as_bytes().to_vec()];
+        if let Some(tls) = &node.tls {
+            if !tls.enabled
+                || tls.skip_cert_verify
+                || tls.reality.is_some()
+                || tls.utls_fingerprint.is_some()
+                || tls.ech_config.is_some()
+            {
+                return Err(err("tls", "Hysteria 1 requires verified standard TLS"));
+            }
+            if let Some(sni) = &tls.sni {
+                server_name.clone_from(sni);
+            }
+            if !tls.alpn.is_empty() {
+                if tls.alpn.len() > 8 || tls.alpn.iter().any(|id| id.is_empty() || id.len() > 255) {
+                    return Err(err("tls.alpn", "invalid Hysteria 1 ALPN list"));
+                }
+                alpn = tls.alpn.iter().map(|id| id.as_bytes().to_vec()).collect();
+            }
+        }
+        ServerName::try_from(server_name.as_str())
+            .map_err(|_| err("tls.sni", "invalid TLS server name"))?;
+        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|_| err("tls", "could not configure Hysteria 1 TLS"))?
+        .with_root_certificates(roots.clone())
+        .with_no_client_auth();
+        tls.alpn_protocols = alpn;
+        let crypto = QuicClientConfig::try_from(tls)
+            .map_err(|_| err("tls", "could not configure Hysteria 1 TLS"))?;
+        let mut transport = quinn::TransportConfig::default();
+        transport
+            .max_concurrent_bidi_streams(0u32.into())
+            .max_concurrent_uni_streams(0u32.into())
+            .datagram_receive_buffer_size(None)
+            .datagram_send_buffer_size(0);
+        let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+        config.transport_config(Arc::new(transport));
+        Ok(Self {
+            endpoint,
+            server_name,
+            config,
+            hello: Arc::new(hello),
+            session: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    pub(crate) fn upstream_endpoint(&self) -> &UpstreamEndpoint {
+        &self.endpoint
+    }
+
+    async fn session(&self) -> Result<Arc<Session>, DialFailure> {
+        let mut slot = self.session.lock().await;
+        if let Some(session) = slot
+            .as_ref()
+            .filter(|s| s.connection.close_reason().is_none())
+        {
+            return Ok(session.clone());
+        }
+        let remote = self
+            .endpoint
+            .direct_socket_addr()
+            .ok_or_else(DialFailure::protocol)?;
+        let endpoint =
+            Endpoint::client(bind_udp_matching(remote)).map_err(|_| DialFailure::general())?;
+        let connection = endpoint
+            .connect_with(self.config.clone(), remote, &self.server_name)
+            .map_err(|_| DialFailure::general())?
+            .await
+            .map_err(|_| DialFailure::general())?;
+        let (mut send, mut recv) = connection
+            .open_bi()
+            .await
+            .map_err(|_| DialFailure::general())?;
+        send.write_all(self.hello.as_slice())
+            .await
+            .map_err(|_| DialFailure::general())?;
+        let mut response = [0u8; 19];
+        recv.read_exact(&mut response)
+            .await
+            .map_err(|_| DialFailure::general())?;
+        match response[0] {
+            0 => {
+                return Err(DialFailure {
+                    reply: Reply::NotAllowed,
+                    kind: FailureKind::AuthenticationFailed,
+                })
+            }
+            1 if response[1..9] != [0; 8] && response[9..17] != [0; 8] => {}
+            _ => return Err(DialFailure::protocol()),
+        }
+        discard_message(&mut recv, [response[17], response[18]]).await?;
+        let _ = send.finish();
+        let session = Arc::new(Session {
+            connection,
+            _endpoint: endpoint,
+        });
+        *slot = Some(session.clone());
+        Ok(session)
+    }
+
+    pub(crate) async fn connect(&self, target: TargetAddr<'_>) -> Result<BoxStream, DialFailure> {
+        let request = tcp_request(target)?;
+        timeout(OPEN_TIMEOUT, async {
+            let session = self.session().await?;
+            let (mut send, mut recv) = session
+                .connection
+                .open_bi()
+                .await
+                .map_err(|_| DialFailure::general())?;
+            send.write_all(&request)
+                .await
+                .map_err(|_| DialFailure::general())?;
+            let mut response = [0u8; 7];
+            recv.read_exact(&mut response)
+                .await
+                .map_err(|_| DialFailure::general())?;
+            match response[0] {
+                0 => {
+                    return Err(DialFailure {
+                        reply: Reply::HostUnreachable,
+                        kind: FailureKind::GeneralFailure,
+                    })
+                }
+                1 => {}
+                _ => return Err(DialFailure::protocol()),
+            }
+            discard_message(&mut recv, [response[5], response[6]]).await?;
+            Ok(Box::new(TcpStream {
+                send,
+                recv,
+                _session: session,
+            }) as BoxStream)
+        })
+        .await
+        .map_err(|_| DialFailure {
+            reply: Reply::GeneralFailure,
+            kind: FailureKind::TimedOut,
+        })?
+    }
+}
+
+fn tcp_request(target: TargetAddr<'_>) -> Result<Vec<u8>, DialFailure> {
+    let ip;
+    let host = match target.host {
+        TargetHost::Ip(address) => {
+            ip = address.to_string();
+            ip.as_str()
+        }
+        TargetHost::Domain(domain)
+            if !domain.is_empty()
+                && domain.len() <= 255
+                && domain
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')) =>
+        {
+            domain
+        }
+        TargetHost::Domain(_) => return Err(DialFailure::protocol()),
+    };
+    if target.port == 0 {
+        return Err(DialFailure::protocol());
+    }
+    let mut frame = Vec::with_capacity(5 + host.len());
+    frame.push(0); // TCP
+    frame.extend_from_slice(&(host.len() as u16).to_be_bytes());
+    frame.extend_from_slice(host.as_bytes());
+    frame.extend_from_slice(&target.port.to_be_bytes());
+    Ok(frame)
+}
+
+async fn discard_message(stream: &mut RecvStream, length: [u8; 2]) -> Result<(), DialFailure> {
+    let size = usize::from(u16::from_be_bytes(length));
+    let mut scratch = [0; 512];
+    let mut remaining = size;
+    while remaining > 0 {
+        let part = remaining.min(scratch.len());
+        stream
+            .read_exact(&mut scratch[..part])
+            .await
+            .map_err(|_| DialFailure::general())?;
+        remaining -= part;
+    }
+    Ok(())
+}
+
+struct TcpStream {
+    send: SendStream,
+    recv: RecvStream,
+    _session: Arc<Session>,
+}
+
+impl AsyncRead for TcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        AsyncRead::poll_read(Pin::new(&mut self.recv), cx, buf)
+    }
+}
+
+impl AsyncWrite for TcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        AsyncWrite::poll_flush(Pin::new(&mut self.send), cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        AsyncWrite::poll_shutdown(Pin::new(&mut self.send), cx)
+    }
+}

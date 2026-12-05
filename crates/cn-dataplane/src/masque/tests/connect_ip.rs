@@ -185,8 +185,8 @@ async fn cli_proxy_forwards_masque_connect_ip_tcp() {
                 200,
             )
             .await;
-            authorize(&mut stream, local.into(), target.into(), 6).await;
             let flow = stream.id().index();
+            authorize(&mut stream, local.into(), target.into(), 6).await;
             let (output, mut packets) = mpsc::channel(16);
             let mut device = QueueDevice {
                 mtu: CONNECT_IP_MTU,

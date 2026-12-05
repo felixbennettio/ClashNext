@@ -214,6 +214,7 @@ impl MasqueUpstream {
             .send_request(request)
             .await
             .map_err(|_| DialFailure::protocol())?;
+        let stream_id = stream.id().index();
         let response = stream
             .recv_response()
             .await
@@ -231,7 +232,6 @@ impl MasqueUpstream {
         {
             return Err(DialFailure::protocol());
         }
-        let stream_id = stream.id().index();
         let (send, recv) = stream.split();
         pending.0 = None;
         Ok(MasqueChannel {

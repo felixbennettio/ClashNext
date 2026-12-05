@@ -149,15 +149,21 @@ impl CompiledStreamTransport {
                     headers,
                 )?))
             }
-            TransportOpts::Xhttp { path, host, mode } => {
+            TransportOpts::Xhttp { path, host, mode, download } => {
                 if tls.is_none() {
                     return Err(ConfigError::new(
                         format!("{prefix}.tls"),
                         "XHTTP transport requires TLS",
                     ));
                 }
+                if download.is_some() && mode == "stream-one" {
+                    return Err(ConfigError::new(
+                        format!("{prefix}.xhttp-opts.download-settings"),
+                        "stream-one does not have a separate download request",
+                    ));
+                }
                 let mode = if mode == "auto" && tls.is_some_and(|opts| opts.reality.is_some()) {
-                    "stream-one"
+                    if download.is_some() { "stream-up" } else { "stream-one" }
                 } else {
                     mode.as_str()
                 };

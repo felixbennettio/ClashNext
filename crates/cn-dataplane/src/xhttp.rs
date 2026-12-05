@@ -9,13 +9,21 @@ use crate::{
     outbound::{ConfigError, DialFailure},
     protocols::BoxStream,
 };
-use http::{header, uri::Authority, HeaderValue, Method, Request, Uri, Version};
+use http::{header, uri::Authority, HeaderMap, HeaderName, HeaderValue, Method, Request, Uri, Version};
 use ring::rand::{SecureRandom, SystemRandom};
+use std::{collections::BTreeMap, fmt};
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct XhttpConfig {
     uri: Uri,
     mode: Mode,
+    headers: HeaderMap,
+}
+
+impl fmt::Debug for XhttpConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("XhttpConfig").field("mode", &self.mode).finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -75,7 +83,36 @@ impl XhttpConfig {
             .path_and_query(normalized)
             .build()
             .map_err(|_| ConfigError::new(format!("{prefix}.path"), "invalid XHTTP request URI"))?;
-        Ok(Self { uri, mode })
+        Ok(Self { uri, mode, headers: HeaderMap::new() })
+    }
+
+    pub(crate) fn new_download(
+        node: &str,
+        host: &str,
+        path: &str,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<Self, ConfigError> {
+        let prefix = format!("proxies[{node}].xhttp-opts.download-settings");
+        let mut config = Self::new(node, host, path, "stream-up").map_err(|_| {
+            ConfigError::new(&prefix, "invalid XHTTP download authority or path")
+        })?;
+        let invalid = || ConfigError::new(format!("{prefix}.headers"), "invalid XHTTP download headers");
+        let mut header_bytes = 0usize;
+        for (name, value) in headers {
+            let name: HeaderName = name.parse().map_err(|_| invalid())?;
+            header_bytes = header_bytes.saturating_add(32 + name.as_str().len() + value.len());
+            if header_bytes > 4096 || matches!(name.as_str(),
+                "connection" | "proxy-connection" | "upgrade" | "keep-alive" | "transfer-encoding"
+                    | "host" | "content-length" | "te" | "accept-encoding" | "referer")
+                || config.headers.contains_key(&name)
+            {
+                return Err(invalid());
+            }
+            let mut value = HeaderValue::from_str(value).map_err(|_| invalid())?;
+            value.set_sensitive(true);
+            config.headers.insert(name, value);
+        }
+        Ok(config)
     }
 
     fn request(
@@ -118,21 +155,39 @@ impl XhttpConfig {
         if streaming_upload {
             request = request.header(header::CONTENT_TYPE, "application/grpc");
         }
-        request.body(()).map_err(|_| DialFailure::protocol())
+        let mut request = request.body(()).map_err(|_| DialFailure::protocol())?;
+        request.headers_mut().extend(self.headers.clone());
+        Ok(request)
     }
 
     pub(crate) async fn wrap(&self, stream: BoxStream) -> Result<BoxStream, DialFailure> {
+        self.wrap_split(stream, None).await
+    }
+
+    pub(crate) async fn wrap_split(
+        &self,
+        stream: BoxStream,
+        download: Option<(&Self, BoxStream)>,
+    ) -> Result<BoxStream, DialFailure> {
+        if matches!(self.mode, Mode::StreamOne) {
+            if download.is_some() {
+                return Err(DialFailure::protocol());
+            }
+            return open_http2(stream, self.request(Method::POST, None)?, Http2Mode::Raw).await;
+        }
+        let session = uuid::Uuid::new_v4().to_string();
+        let (download_config, download_stream) = match download {
+            Some((config, stream)) => (config, Some(stream)),
+            None => (self, None),
+        };
+        let get = download_config.request(Method::GET, Some(&session))?;
         match self.mode {
-            Mode::StreamOne => {
-                open_http2(stream, self.request(Method::POST, None)?, Http2Mode::Raw).await
-            }
+            Mode::StreamOne => unreachable!(),
             Mode::StreamUp => {
-                let session = uuid::Uuid::new_v4().to_string();
-                let download = self.request(Method::GET, Some(&session))?;
                 let upload = self.request(Method::POST, Some(&session))?;
-                open_http2_split(stream, upload, download).await
+                open_http2_split(stream, upload, get, download_stream).await
             }
-            Mode::PacketUp => packet_up::open(stream, self, uuid::Uuid::new_v4().to_string()).await,
+            Mode::PacketUp => packet_up::open(stream, self, session, get, download_stream).await,
         }
     }
 }

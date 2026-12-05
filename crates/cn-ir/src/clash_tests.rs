@@ -323,6 +323,48 @@ rules: ['MATCH,edge']";
 }
 
 #[test]
+fn xhttp_clash_preserves_download_overrides() {
+    let yaml = r#"proxies:
+  - name: edge
+    type: vless
+    server: 127.0.0.1
+    port: 443
+    uuid: 19d7b1e7-9441-44fa-a2bb-c917027b8d9b
+    tls: true
+    network: xhttp
+    xhttp-opts:
+      mode: auto
+      path: /up
+      download-settings:
+        server: down.test
+        port: 8443
+        tls: true
+        servername: tls.test
+        skip-cert-verify: false
+        alpn: [h2]
+        host: cdn.test
+        path: /down?source=ci
+        headers: {x-peer: fixture}
+        reality-opts: {public-key: placeholder, short-id: ab}
+rules: ['MATCH,edge']"#;
+    let profile = import_clash_yaml(yaml).unwrap();
+    let exported = crate::export::export_clash_yaml(&profile).unwrap();
+    let restored = import_clash_yaml(&exported).unwrap();
+    let settings = &profile.find_node("edge").unwrap().settings;
+    assert_eq!(&restored.find_node("edge").unwrap().settings, settings);
+    let OutboundSettings::Vless { transport: TransportOpts::Xhttp { download: Some(download), .. }, .. } = settings else {
+        panic!("expected XHTTP download settings");
+    };
+    assert_eq!(download.server.as_deref(), Some("down.test"));
+    assert_eq!(download.port, Some(8443));
+    assert_eq!(download.headers["x-peer"], "fixture");
+    assert_eq!(download.reality.as_ref().unwrap().short_id, "ab");
+    assert!(crate::singbox::export_singbox_json(&profile).is_err());
+    let error = import_clash_yaml(&yaml.replace("mode: auto", "mode: stream-one")).unwrap_err();
+    assert!(error.path.ends_with(".xhttp-opts.download-settings"));
+}
+
+#[test]
 fn vless_packet_encoding_preserves_format_defaults() {
     let yaml = "proxies:\n  - {name: edge, type: vless, server: 127.0.0.1, port: 443, uuid: a2597bca-ffff-4aab-ae86-2a0b93d50caf, udp: true}\nrules: ['MATCH,edge']";
     for (suffix, expected) in [("", "xudp"), (", packet-addr: true", "packetaddr")] {

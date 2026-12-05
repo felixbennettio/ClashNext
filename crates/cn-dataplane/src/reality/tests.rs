@@ -373,7 +373,7 @@ async fn xhttp_reality_requires_h2_before_application_data() {
                 host: TargetHost::Domain("echo.test"),
                 port: 53,
             };
-            assert!(upstream.connect_over_stream(Box::new(socket), target).await.is_err());
+            assert!(upstream.connect_over_stream(Box::new(socket), None, target).await.is_err());
         };
         tokio::join!(peer, client);
     })
@@ -430,7 +430,7 @@ async fn ordinary_fallback_certificate_receives_no_vless_data() {
         };
         let result = timeout(
             IO_TIMEOUT,
-            upstream.connect_over_stream(Box::new(socket), target),
+            upstream.connect_over_stream(Box::new(socket), None, target),
         )
         .await
         .expect("fallback rejection deadline");

@@ -81,11 +81,37 @@ struct H2 {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 struct Xhttp {
     path: Option<String>,
     host: Option<String>,
     mode: Option<String>,
+    download_settings: Option<Mapping>,
+}
+
+fn xhttp_download(map: Mapping, prefix: &str) -> Result<XhttpDownloadOpts> {
+    let mut f = Fields {
+        path: format!("{prefix}.xhttp-opts.download-settings"),
+        map,
+    };
+    let opts = XhttpDownloadOpts {
+        server: f.optional("server")?,
+        port: f.optional("port")?,
+        tls: f.optional("tls")?,
+        sni: f.optional("servername")?,
+        alpn: f.optional("alpn")?,
+        skip_cert_verify: f.optional("skip-cert-verify")?,
+        reality: f.optional::<Reality>("reality-opts")?.map(|r| RealityOpts {
+            public_key: r.public_key,
+            short_id: r.short_id,
+            spider_x: None,
+        }),
+        host: f.optional("host")?,
+        path: f.optional("path")?,
+        headers: f.optional("headers")?.unwrap_or_default(),
+    };
+    f.finish()?;
+    Ok(opts)
 }
 
 fn transport(f: &mut Fields) -> Result<TransportOpts> {
@@ -114,10 +140,21 @@ fn transport(f: &mut Fields) -> Result<TransportOpts> {
                     "unsupported XHTTP mode",
                 ));
             }
+            let download = xhttp
+                .download_settings
+                .map(|map| xhttp_download(map, &f.path).map(Box::new))
+                .transpose()?;
+            if download.is_some() && mode == "stream-one" {
+                return Err(error(
+                    format!("{}.xhttp-opts.download-settings", f.path),
+                    "stream-one does not have a separate download request",
+                ));
+            }
             Ok(TransportOpts::Xhttp {
                 path: xhttp.path.unwrap_or_else(|| "/".into()),
                 host: xhttp.host,
                 mode,
+                download,
             })
         }
         "h2" => {

@@ -121,6 +121,8 @@ pub enum TransportOpts {
         host: Option<String>,
         #[serde(default = "default_xhttp_mode")]
         mode: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        download: Option<Box<XhttpDownloadOpts>>,
     },
     H2 {
         path: String,
@@ -135,6 +137,22 @@ pub enum TransportOpts {
 
 fn default_xhttp_mode() -> String {
     "auto".to_string()
+}
+
+/// Optional overrides for the separate XHTTP download connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct XhttpDownloadOpts {
+    pub server: Option<String>,
+    pub port: Option<u16>,
+    pub tls: Option<bool>,
+    pub sni: Option<String>,
+    pub alpn: Option<Vec<String>>,
+    pub skip_cert_verify: Option<bool>,
+    pub reality: Option<RealityOpts>,
+    pub host: Option<String>,
+    pub path: Option<String>,
+    pub headers: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

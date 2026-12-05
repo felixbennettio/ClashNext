@@ -230,7 +230,7 @@ def run_case(binary, directory, mode, certificates):
             echo.settimeout(TIMEOUT)
         tcp_echo.listen(1)
         peer = {
-            "log": {"level": "info", "disable_color": True},
+            "log": {"level": "info"},
             "inbounds": [{
                 "type": "vmess", "tag": "peer-fixture", "listen": LOOPBACK, "listen_port": 0,
                 "users": [{"name": "fixture", "uuid": USER, "alterId": 0}],

@@ -2419,8 +2419,17 @@ proxies:
         let exported = export_clash_yaml(&profile).unwrap();
         assert_eq!(import_clash_yaml(&exported).unwrap(), profile);
         assert_eq!(export_singbox_json(&profile).unwrap_err().path, "nodes[2].version");
-        let invalid = yaml.replace("token: legacy-fixture", "token: legacy-fixture, udp: true");
-        assert_eq!(import_clash_yaml(&invalid).unwrap_err().path, "proxies[0].udp");
+        for mode in ["native", "quic"] {
+            let input = yaml.replace("token: legacy-fixture", &format!("token: legacy-fixture, udp: true, udp-relay-mode: {mode}"));
+            let profile = import_clash_yaml(&input).unwrap();
+            let node = profile.find_node("edge").unwrap();
+            assert!(node.udp);
+            assert!(matches!(&node.settings,
+                OutboundSettings::Tuic { udp_relay_mode, .. } if udp_relay_mode == mode
+            ));
+            let exported = export_clash_yaml(&profile).unwrap();
+            assert_eq!(import_clash_yaml(&exported).unwrap(), profile);
+        }
     }
 
     #[test]

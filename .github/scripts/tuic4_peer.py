@@ -49,6 +49,7 @@ def run_peer(binary, directory, cert, key):
             "ip": LOOPBACK, "port": port, "token": [TOKEN],
             "certificate": str(cert), "private_key": str(key),
             "alpn": ["h3"], "authentication_timeout": 2,
+            "max_udp_relay_packet_size": 4096,
         }), encoding="utf-8")
 
     def ready(line):
@@ -75,23 +76,25 @@ def run_cn(binary, directory, peer_port, token, ca, *, udp_mode=None):
     return helpers["run"](command, helpers["cn_port"])
 
 
-def exercise_udp(listener, payloads):
+def exercise_udp(listener, payloads, family, loopback):
     with (socket.create_connection((LOOPBACK, listener), timeout=TIMEOUT) as control,
           socket.socket(type=socket.SOCK_DGRAM) as client,
-          socket.socket(type=socket.SOCK_DGRAM) as echo,
-          socket.socket(type=socket.SOCK_DGRAM) as wrong_source):
-        echo.bind((LOOPBACK, 0))
-        wrong_source.bind((LOOPBACK, 0))
+          socket.socket(family, socket.SOCK_DGRAM) as echo,
+          socket.socket(family, socket.SOCK_DGRAM) as wrong_source):
+        echo.bind((loopback, 0))
+        wrong_source.bind((loopback, 0))
         echo.settimeout(TIMEOUT)
         client.settimeout(TIMEOUT)
         reply, host, relay = helpers["socks_request"](control, 3, bytes([1]) + bytes(6))
         assert (reply, host) == (0, socket.inet_aton(LOOPBACK)) and relay > 0
         client.connect((LOOPBACK, relay))
-        header = bytes(3) + helpers["target"](echo.getsockname()[1])
+        address_type = 4 if family == socket.AF_INET6 else 1
+        header = bytes([0, 0, 0, address_type]) + socket.inet_pton(family, loopback)
+        header += echo.getsockname()[1].to_bytes(2, "big")
         for payload in payloads:
             client.send(header + payload)
             actual, sender = echo.recvfrom(4096)
-            assert actual == payload and sender[0] == LOOPBACK
+            assert actual == payload and sender[0] == loopback
             wrong_source.sendto(b"unexpected source", sender)
             assert not select.select([client], [], [], 0.15)[0], "accepted an unrelated UDP source"
             response = payload[::-1]
@@ -127,10 +130,15 @@ def main():
                 print(f"TUIC {VERSION} rejects a non-listening TCP target: ok", flush=True)
                 helpers["exercise_tcp"](listener, echo)
             print(f"TUIC {VERSION} TCP forwarding: ok", flush=True)
+            targets = [(socket.AF_INET6, "::1")]
+            # The release uses an IPv6 UDP socket and IPv4 send_to returns WSAEFAULT on Windows.
+            if sys.platform == "linux":
+                targets.append((socket.AF_INET, LOOPBACK))
             for mode, payload in (("native", b"TUIC datagram"), ("quic", bytes(range(250)) * 14)):
                 with run_cn(cn, directory, peer_port, TOKEN, ca, udp_mode=mode) as listener:
-                    exercise_udp(listener, (b"TUIC UDP", payload))
-                print(f"TUIC {VERSION} {mode} UDP forwarding and source filtering: ok", flush=True)
+                    for family, loopback in targets:
+                        exercise_udp(listener, (b"TUIC UDP", payload), family, loopback)
+                        print(f"TUIC {VERSION} {mode} UDP via {loopback} and source filtering: ok", flush=True)
 
 
 if __name__ == "__main__":

@@ -619,7 +619,10 @@ impl Address {
 
     fn accepts_source(&self, source: &Self) -> bool {
         match (self, source) {
-            (Self::Ip(expected), Self::Ip(actual)) => expected == actual,
+            (Self::Ip(expected), Self::Ip(actual)) => {
+                expected.port() == actual.port()
+                    && expected.ip().to_canonical() == actual.ip().to_canonical()
+            }
             (Self::Domain(_, port), Self::Ip(actual)) => *port == actual.port(),
             (Self::Domain(expected, port), Self::Domain(actual, actual_port)) => {
                 port == actual_port

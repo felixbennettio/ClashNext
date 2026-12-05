@@ -1,7 +1,11 @@
 //! A single XHTTP packet-up session with bounded uploads.
 
 use super::XhttpConfig;
-use crate::{grpc::open_http2_download, outbound::DialFailure, protocols::BoxStream};
+use crate::{
+    grpc::{connect_http2, open_http2_download},
+    outbound::DialFailure,
+    protocols::BoxStream,
+};
 use bytes::Bytes;
 use http::{header, Method, StatusCode};
 use std::{
@@ -26,13 +30,25 @@ pub(super) async fn open(
     stream: BoxStream,
     config: &XhttpConfig,
     session: String,
+    get: http::Request<()>,
+    download_stream: Option<BoxStream>,
 ) -> Result<BoxStream, DialFailure> {
-    let get = config.request(Method::GET, Some(&session))?;
-    let (download, sender) = open_http2_download(stream, get).await?;
+    let (download, sender, upload_driver) = match download_stream {
+        Some(download_stream) => {
+            let (download, _) = open_http2_download(download_stream, get).await?;
+            let (sender, driver) = connect_http2(stream).await?;
+            (download, sender, Some(driver))
+        }
+        None => {
+            let (download, sender) = open_http2_download(stream, get).await?;
+            (download, sender, None)
+        }
+    };
     let (upload, feeder) = tokio_io::duplex(PACKET_BYTES);
     let (status, upload_status) = oneshot::channel();
     let config = config.clone();
     let worker = tokio::spawn(async move {
+        let _upload_driver = upload_driver;
         let result = send_packets(config, session, sender, feeder).await;
         let _ = status.send(result.as_ref().map(|_| ()).map_err(io::Error::kind));
         result

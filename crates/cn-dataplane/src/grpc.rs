@@ -107,8 +107,9 @@ pub(crate) async fn open_http2_split(
     stream: BoxStream,
     upload: Request<()>,
     download: Request<()>,
+    download_stream: Option<BoxStream>,
 ) -> Result<BoxStream, DialFailure> {
-    open_http2_stream(stream, upload, Http2Mode::Raw, Some(download)).await
+    open_http2_stream(stream, upload, Http2Mode::Raw, Some((download, download_stream))).await
 }
 
 pub(crate) async fn open_http2_download(
@@ -125,7 +126,7 @@ pub(crate) async fn open_http2_download(
     Ok((Box::new(download), sender))
 }
 
-async fn connect_http2(
+pub(crate) async fn connect_http2(
     stream: BoxStream,
 ) -> Result<(h2::client::SendRequest<Bytes>, ConnectionDriver), DialFailure> {
     let (sender, connection) = h2::client::Builder::new()
@@ -143,17 +144,25 @@ async fn open_http2_stream(
     stream: BoxStream,
     request: Request<()>,
     mode: Http2Mode,
-    download: Option<Request<()>>,
+    download: Option<(Request<()>, Option<BoxStream>)>,
 ) -> Result<BoxStream, DialFailure> {
     let (mut sender, driver) = connect_http2(stream).await?;
-    let download_response = if let Some(download) = download {
-        let (response, _) = sender
-            .send_request(download, true)
-            .map_err(|_| DialFailure::protocol())?;
-        sender = sender.ready().await.map_err(|_| DialFailure::protocol())?;
-        Some(response)
-    } else {
-        None
+    let (download_response, download_driver) = match download {
+        Some((download, Some(stream))) => {
+            let (mut download_sender, download_driver) = connect_http2(stream).await?;
+            let (response, _) = download_sender
+                .send_request(download, true)
+                .map_err(|_| DialFailure::protocol())?;
+            (Some(response), Some(download_driver))
+        }
+        Some((download, None)) => {
+            let (response, _) = sender
+                .send_request(download, true)
+                .map_err(|_| DialFailure::protocol())?;
+            sender = sender.ready().await.map_err(|_| DialFailure::protocol())?;
+            (Some(response), None)
+        }
+        None => (None, None),
     };
     let (response, send) = sender
         .send_request(request, false)
@@ -163,16 +172,12 @@ async fn open_http2_stream(
         None => (response, UploadResponse::Done),
     };
     // The peer may send response headers after the outbound protocol writes its request.
-    Ok(Box::new(Http2Stream::new(
-        mode,
-        driver,
-        response,
-        send,
-        upload_response,
-    )))
+    let mut tunnel = Http2Stream::new(mode, driver, response, send, upload_response);
+    tunnel._download_driver = download_driver;
+    Ok(Box::new(tunnel))
 }
 
-struct ConnectionDriver(JoinHandle<Result<(), h2::Error>>);
+pub(crate) struct ConnectionDriver(JoinHandle<Result<(), h2::Error>>);
 
 impl Drop for ConnectionDriver {
     fn drop(&mut self) {
@@ -281,6 +286,7 @@ impl UploadResponse {
 struct Http2Stream {
     mode: Http2Mode,
     _driver: ConnectionDriver,
+    _download_driver: Option<ConnectionDriver>,
     response: Option<h2::client::ResponseFuture>,
     upload_response: UploadResponse,
     send: h2::SendStream<Bytes>,
@@ -302,6 +308,7 @@ impl Http2Stream {
         Self {
             mode,
             _driver: driver,
+            _download_driver: None,
             response: Some(response),
             upload_response,
             send,

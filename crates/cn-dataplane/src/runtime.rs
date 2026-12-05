@@ -12,7 +12,7 @@ use crate::{
     prober::ProbeError,
     protocols::{
         bind_udp_matching, BoxStream, ShadowsocksUdpSession, ShadowsocksUpstream, TrojanUdpSession,
-        UpstreamEndpoint, UDP_BUFFER_LEN,
+        UpstreamEndpoint, VlessUpstream, UDP_BUFFER_LEN,
     },
     ss2022::Shadowsocks2022Udp,
     telemetry::{
@@ -757,6 +757,13 @@ impl ProxyRuntime {
                 if matches!(action, RouteAction::ShadowTls(_)) {
                     return Err(DialFailure::protocol());
                 }
+                if let RouteAction::Vless(upstream) = action {
+                    let (upload, download, local, leases) = self
+                        .open_vless_transports(policy, upstream, hop_num)
+                        .await?;
+                    let stream = upstream.connect_over_stream(upload, download, target).await?;
+                    return Ok((stream, local, leases));
+                }
                 let (transport, local_addr, leases) = self
                     .open_endpoint_transport(policy, endpoint, hop_num,
                         matches!(action, RouteAction::Shadowsocks(_) | RouteAction::Shadowsocks2022(_)))
@@ -778,7 +785,7 @@ impl ProxyRuntime {
                     RouteAction::Trojan(u) => u.connect_over_stream(transport, target).await,
                     RouteAction::Shadowsocks(u) => u.connect_over_stream(transport, target).await,
                     RouteAction::Shadowsocks2022(u) => u.connect_over_stream(transport, target).await,
-                    RouteAction::Vless(u) => u.connect_over_stream(transport, target).await,
+                    RouteAction::Vless(_) => unreachable!(),
                     RouteAction::Vmess(u) => u.connect_over_stream(transport, &target).await,
                 }?;
                 Ok::<_, DialFailure>((stream, local_addr, leases))
@@ -799,6 +806,27 @@ impl ProxyRuntime {
                 }
             }
         })
+    }
+
+    async fn open_vless_transports(
+        &self,
+        policy: &CompiledPolicy,
+        upstream: &VlessUpstream,
+        hop_num: usize,
+    ) -> Result<(BoxStream, Option<BoxStream>, Option<SocketAddr>, Vec<NodeLease>), DialFailure> {
+        let (upload, local, mut leases) = self
+            .open_endpoint_transport(policy, upstream.upstream_endpoint(), hop_num, false)
+            .await?;
+        let download = if let Some(endpoint) = upstream.download_endpoint() {
+            let (stream, _, download_leases) = self
+                .open_endpoint_transport(policy, endpoint, hop_num, false)
+                .await?;
+            leases.extend(download_leases);
+            Some(stream)
+        } else {
+            None
+        };
+        Ok((upload, download, local, leases))
     }
 
     async fn open_endpoint_transport(
@@ -1015,10 +1043,10 @@ impl ProxyRuntime {
                     ))
                 }
                 RouteAction::Vless(upstream) if upstream.supports_udp_port(target.port) => {
-                    let (stream, _, leases) = self
-                        .open_endpoint_transport(policy, upstream.upstream_endpoint(), hop_num, false)
+                    let (upload, download, _, leases) = self
+                        .open_vless_transports(policy, upstream, hop_num)
                         .await?;
-                    let session = upstream.open_udp_over_stream(stream, target).await?;
+                    let session = upstream.open_udp_over_stream(upload, download, target).await?;
                     Ok((UdpFlowTransport::Proxy(ProxyUdpSession::Vless(session)), leases))
                 }
                 RouteAction::Vmess(upstream) if upstream.supports_udp() => {

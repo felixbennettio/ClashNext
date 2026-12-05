@@ -8,6 +8,7 @@ use crate::{
     shadowtls::ShadowTls,
     vless_udp::{packet_addr_prefix, Framing as UdpFraming, VlessUdp},
     telemetry::FailureKind,
+    xhttp::XhttpConfig,
     ws::CompiledStreamTransport,
     Reply,
 };
@@ -125,13 +126,23 @@ pub(crate) fn parse_node_endpoint(
             "custom socket options on outbound nodes are not supported yet",
         ));
     }
-    if node.port == 0 {
+    parse_outbound_endpoint(&node.server, node.port, node.dialer_proxy.as_deref(), &prefix, proto_label)
+}
+
+fn parse_outbound_endpoint(
+    server: &str,
+    port: u16,
+    dialer_proxy: Option<&str>,
+    prefix: &str,
+    proto_label: &'static str,
+) -> Result<UpstreamEndpoint, ConfigError> {
+    if port == 0 {
         return Err(ConfigError::new(
             format!("{prefix}.port"),
             "invalid outbound endpoint",
         ));
     }
-    if let Some(via) = &node.dialer_proxy {
+    if let Some(via) = dialer_proxy {
         let via_trimmed = via.trim();
         if via_trimmed.is_empty() {
             return Err(ConfigError::new(
@@ -145,7 +156,7 @@ pub(crate) fn parse_node_endpoint(
                 "dialer-proxy must reference a proxy node or group, not DIRECT or REJECT",
             ));
         }
-        let host = if let Ok(ip) = node.server.parse::<IpAddr>() {
+        let host = if let Ok(ip) = server.parse::<IpAddr>() {
             if ip.is_unspecified() || ip.is_multicast() {
                 return Err(ConfigError::new(
                     format!("{prefix}.server"),
@@ -154,11 +165,9 @@ pub(crate) fn parse_node_endpoint(
             }
             EndpointHost::Ip(ip)
         } else {
-            if node.server.is_empty()
-                || node.server.len() > 255
-                || !node
-                    .server
-                    .bytes()
+            if server.is_empty()
+                || server.len() > 255
+                || !server.bytes()
                     .all(|b| b.is_ascii_graphic() && !matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
             {
                 return Err(ConfigError::new(
@@ -166,15 +175,15 @@ pub(crate) fn parse_node_endpoint(
                     "invalid outbound server host",
                 ));
             }
-            EndpointHost::Domain(node.server.clone())
+            EndpointHost::Domain(server.to_owned())
         };
         return Ok(UpstreamEndpoint::Detour {
             via: via_trimmed.to_owned(),
             host,
-            port: node.port,
+            port,
         });
     }
-    let ip: IpAddr = node.server.parse().map_err(|_| {
+    let ip: IpAddr = server.parse().map_err(|_| {
         ConfigError::new(
             format!("{prefix}.server"),
             match proto_label {
@@ -189,7 +198,7 @@ pub(crate) fn parse_node_endpoint(
             "invalid outbound endpoint",
         ));
     }
-    Ok(UpstreamEndpoint::Direct(SocketAddr::new(ip, node.port)))
+    Ok(UpstreamEndpoint::Direct(SocketAddr::new(ip, port)))
 }
 
 #[derive(Clone)]
@@ -1203,12 +1212,20 @@ enum VlessTls {
 }
 
 #[derive(Clone)]
+struct VlessDownload {
+    endpoint: UpstreamEndpoint,
+    tls: VlessTls,
+    request: XhttpConfig,
+}
+
+#[derive(Clone)]
 pub struct VlessUpstream {
     endpoint: UpstreamEndpoint,
     uuid_bytes: [u8; 16],
     tls: Option<VlessTls>,
     vision: bool,
     transport: CompiledStreamTransport,
+    download: Option<Box<VlessDownload>>,
     udp_enabled: bool,
     packet_encoding: VlessPacketEncoding,
 }
@@ -1220,6 +1237,10 @@ impl VlessUpstream {
 
     pub(crate) fn upstream_endpoint(&self) -> &UpstreamEndpoint {
         &self.endpoint
+    }
+
+    pub(crate) fn download_endpoint(&self) -> Option<&UpstreamEndpoint> {
+        self.download.as_ref().map(|download| &download.endpoint)
     }
 
     pub(crate) fn from_node(
@@ -1294,12 +1315,70 @@ impl VlessUpstream {
                 .map(VlessTls::Standard)
             })
             .transpose()?;
+        let download = match transport {
+            TransportOpts::Xhttp { host, path, download: Some(overrides), .. } => {
+                let field = format!("{prefix}.xhttp-opts.download-settings");
+                let server = overrides.server.as_deref().unwrap_or(&node.server);
+                let endpoint = parse_outbound_endpoint(
+                    server,
+                    overrides.port.unwrap_or(node.port),
+                    node.dialer_proxy.as_deref(),
+                    &field,
+                    "VLESS",
+                )?;
+                let mut options = tls_opts.cloned().ok_or_else(|| {
+                    ConfigError::new(&field, "XHTTP download requires TLS")
+                })?;
+                if overrides.tls == Some(false) {
+                    return Err(ConfigError::new(format!("{field}.tls"), "XHTTP download requires TLS"));
+                }
+                if let Some(name) = &overrides.sni {
+                    options.sni = (!name.is_empty()).then(|| name.clone());
+                }
+                if let Some(alpn) = &overrides.alpn {
+                    options.alpn.clone_from(alpn);
+                }
+                if let Some(skip) = overrides.skip_cert_verify {
+                    options.skip_cert_verify = skip;
+                }
+                if let Some(reality) = &overrides.reality {
+                    options.reality = Some(reality.clone());
+                }
+                let endpoint_host = endpoint.host();
+                let tls = if options.reality.is_some() {
+                    RealityTls::from_opts(&node.name, &options, Some(b"h2")).map(VlessTls::Reality)
+                } else {
+                    CompiledTls::from_opts_with_alpn(
+                        &node.name, &endpoint_host, &options, roots, Some(b"h2"),
+                    ).map(VlessTls::Standard)
+                }.map_err(|err| {
+                    let suffix = err.path.strip_prefix(prefix.as_str()).unwrap_or("");
+                    let suffix = suffix.strip_prefix(".tls").unwrap_or(suffix);
+                    ConfigError::new(format!("{field}{suffix}"), err.reason)
+                })?;
+                let default_host = match &endpoint_host {
+                    EndpointHost::Ip(ip) if ip.is_ipv6() => format!("[{ip}]"),
+                    EndpointHost::Ip(ip) => ip.to_string(),
+                    EndpointHost::Domain(domain) => domain.clone(),
+                };
+                let authority = overrides.host.as_deref().or(host.as_deref())
+                    .filter(|host| !host.is_empty())
+                    .or(options.sni.as_deref().filter(|name| !name.is_empty()))
+                    .unwrap_or(&default_host);
+                let request = XhttpConfig::new_download(
+                    &node.name, authority, overrides.path.as_deref().unwrap_or(path), &overrides.headers,
+                )?;
+                Some(Box::new(VlessDownload { endpoint, tls, request }))
+            }
+            _ => None,
+        };
         Ok(Self {
             endpoint,
             uuid_bytes: parsed_uuid.into_bytes(),
             tls,
             vision,
             transport: compiled_transport,
+            download,
             udp_enabled: node.udp,
             packet_encoding: *packet_encoding,
         })
@@ -1308,10 +1387,11 @@ impl VlessUpstream {
     pub(crate) async fn connect_over_stream(
         &self,
         stream: BoxStream,
+        download_stream: Option<BoxStream>,
         target: TargetAddr<'_>,
     ) -> Result<BoxStream, DialFailure> {
         let target_wire = encode_vless_target(target)?;
-        self.open_request(stream, VLESS_CMD_TCP, &target_wire).await
+        self.open_request(stream, download_stream, VLESS_CMD_TCP, &target_wire).await
     }
 
     pub(crate) fn supports_udp(&self) -> bool {
@@ -1325,6 +1405,7 @@ impl VlessUpstream {
     pub(crate) async fn open_udp_over_stream(
         &self,
         stream: BoxStream,
+        download_stream: Option<BoxStream>,
         target: TargetAddr<'_>,
     ) -> Result<VlessUdp, DialFailure> {
         if !self.supports_udp_port(target.port) {
@@ -1341,13 +1422,14 @@ impl VlessUpstream {
                 (VLESS_CMD_UDP, destination, UdpFraming::PacketAddr(prefix))
             }
         };
-        let stream = self.open_request(stream, command, &destination).await?;
+        let stream = self.open_request(stream, download_stream, command, &destination).await?;
         Ok(VlessUdp::new(stream, framing))
     }
 
     async fn open_request(
         &self,
         stream: BoxStream,
+        download_stream: Option<BoxStream>,
         command: u8,
         target_wire: &[u8],
     ) -> Result<BoxStream, DialFailure> {
@@ -1384,7 +1466,20 @@ impl VlessUpstream {
             Some(VlessTls::Reality(tls)) => tls.wrap_stream(stream).await?,
             None => stream,
         };
-        let mut stream = self.transport.wrap_stream(stream).await?;
+        let mut stream = match (&self.download, download_stream) {
+            (Some(download), Some(download_stream)) => {
+                let stream_down = match &download.tls {
+                    VlessTls::Standard(tls) => tls.wrap_stream(download_stream).await?,
+                    VlessTls::Reality(tls) => tls.wrap_stream(download_stream).await?,
+                };
+                let CompiledStreamTransport::Xhttp(config) = &self.transport else {
+                    return Err(DialFailure::protocol());
+                };
+                config.wrap_split(stream, Some((&download.request, stream_down))).await?
+            }
+            (None, None) => self.transport.wrap_stream(stream).await?,
+            _ => return Err(DialFailure::protocol()),
+        };
 
         header.push(0x00); // Addons protobuf length = 0
         header.push(command);

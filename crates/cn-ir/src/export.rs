@@ -803,7 +803,12 @@ fn export_clash_transport(
             m.insert(key("h2-opts"), Value::Mapping(h2));
             Ok(())
         }
-        TransportOpts::Xhttp { path, host, mode } => {
+        TransportOpts::Xhttp {
+            path,
+            host,
+            mode,
+            download,
+        } => {
             put(m, "network", "xhttp");
             let mut xhttp = Mapping::new();
             if let Some(host) = host {
@@ -811,6 +816,55 @@ fn export_clash_transport(
             }
             put(&mut xhttp, "path", path.clone());
             put(&mut xhttp, "mode", mode.clone());
+            if let Some(download) = download {
+                let field = format!("{prefix}.xhttp-opts.download-settings");
+                if mode == "stream-one" {
+                    return Err(ExportError::new(field, "stream-one has no download request"));
+                }
+                let mut settings = Mapping::new();
+                for (key, value) in [
+                    ("host", &download.host),
+                    ("path", &download.path),
+                    ("server", &download.server),
+                    ("servername", &download.sni),
+                ] {
+                    if let Some(value) = value {
+                        put(&mut settings, key, value.clone());
+                    }
+                }
+                if let Some(port) = download.port {
+                    put(&mut settings, "port", port);
+                }
+                if let Some(tls) = download.tls {
+                    put(&mut settings, "tls", tls);
+                }
+                if let Some(skip) = download.skip_cert_verify {
+                    put(&mut settings, "skip-cert-verify", skip);
+                }
+                if let Some(alpn) = &download.alpn {
+                    settings.insert(key("alpn"), Value::Sequence(alpn.iter().cloned().map(Value::String).collect()));
+                }
+                if let Some(reality) = &download.reality {
+                    if reality.spider_x.is_some() {
+                        return Err(ExportError::new(
+                            format!("{field}.reality-opts.spider-x"),
+                            "Clash cannot represent this REALITY option",
+                        ));
+                    }
+                    let mut value = Mapping::new();
+                    put(&mut value, "public-key", reality.public_key.clone());
+                    put(&mut value, "short-id", reality.short_id.clone());
+                    settings.insert(key("reality-opts"), Value::Mapping(value));
+                }
+                if !download.headers.is_empty() {
+                    let mut headers = Mapping::new();
+                    for (name, value) in &download.headers {
+                        put(&mut headers, name.as_str(), value.clone());
+                    }
+                    settings.insert(key("headers"), Value::Mapping(headers));
+                }
+                xhttp.insert(key("download-settings"), Value::Mapping(settings));
+            }
             m.insert(key("xhttp-opts"), Value::Mapping(xhttp));
             Ok(())
         }

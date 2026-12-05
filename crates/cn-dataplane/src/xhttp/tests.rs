@@ -1,3 +1,5 @@
+mod split;
+
 use super::*;
 use crate::{cli_test_support::CliProxy, http2::tests::accept_raw_test_tunnel};
 use cn_dns::test_pki::issue_localhost_chain;

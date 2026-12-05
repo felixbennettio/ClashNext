@@ -20,6 +20,7 @@ bind_peer_udp = helpers["bind_peer_udp"]
 cn_port = helpers["cn_port"]
 exercise_tcp = helpers["exercise_tcp"]
 run = helpers["run"]
+read_exact = helpers["read_exact"]
 socks_request = helpers["socks_request"]
 target = helpers["target"]
 
@@ -97,10 +98,21 @@ def run_cn(binary, directory, server_port, password, ca=None, *, auth_field="aut
     return run(command, cn_port)
 
 
-def exercise_rejected_tcp(listener, echo, reason):
+def exercise_rejected_tcp(listener, echo, reason, *, allow_eof=False):
     with socket.create_connection((LOOPBACK, listener), timeout=TIMEOUT) as stream:
-        reply, _, _ = socks_request(stream, 1, target(echo.getsockname()[1]))
-        assert reply != 0, f"SOCKS CONNECT succeeded with {reason}"
+        address = target(echo.getsockname()[1])
+        if allow_eof:
+            # Mixed closes the connection if QUIC setup exhausts its handshake deadline.
+            stream.sendall(bytes([5, 1, 0]))
+            assert read_exact(stream, 2) == bytes([5, 0])
+            stream.sendall(bytes([5, 1, 0]) + address)
+            version = stream.recv(1)
+            if version:
+                assert version == bytes([5])
+                assert read_exact(stream, 1) != bytes([0]), f"CONNECT succeeded with {reason}"
+        else:
+            reply, _, _ = socks_request(stream, 1, address)
+            assert reply != 0, f"SOCKS CONNECT succeeded with {reason}"
         assert not select.select([echo], [], [], 1)[0], f"TCP target was dialed with {reason}"
 
 
@@ -167,7 +179,7 @@ def main():
                 exercise_fragmented_udp(listener)
             print(f"Hysteria v{VERSION} XPlus TCP and fragmented UDP forwarding: ok", flush=True)
             with run_cn(cn, directory, server_port, PASSWORD, ca, obfs="wrong-fixture-key") as listener:
-                exercise_rejected_tcp(listener, tcp_echo, "the wrong XPlus key")
+                exercise_rejected_tcp(listener, tcp_echo, "the wrong XPlus key", allow_eof=True)
             print(f"Hysteria v{VERSION} wrong XPlus key blocks the TCP target: ok", flush=True)
 
 

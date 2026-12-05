@@ -31,6 +31,7 @@ mod ss2022;
 mod ssh;
 pub mod telemetry;
 mod tuic;
+mod juicity;
 pub mod tun;
 mod tun_udp;
 pub mod udp;

@@ -555,3 +555,23 @@ fn masque_field_errors_redact_values() {
     assert_eq!(error.path, "proxies[0].endpoint-url");
     assert!(!error.to_string().contains("private-fixture"));
 }
+
+#[test]
+fn juicity_share_link_and_clash_keep_wire_options() {
+    use crate::{export::export_clash_yaml, subscription::import_subscription};
+
+    let link = "juicity://123e4567-e89b-12d3-a456-426614174000:p%40ss@192.0.2.1:443?congestion_control=cubic&sni=edge.example&allow_insecure=0&pinned_certchain_sha256=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D#edge";
+    let mut node = import_subscription(link).unwrap().remove(0);
+    assert!(node.udp);
+    assert_eq!(node.tls.as_ref().unwrap().sni.as_deref(), Some("edge.example"));
+    assert!(matches!(&node.settings, OutboundSettings::Juicity { password, congestion_control, pinned_certchain_sha256: Some(pin), .. }
+        if password == "p@ss" && congestion_control == "cubic" && pin.ends_with('=')));
+    node.udp = false;
+    let mut profile = import_clash_yaml("rules: ['MATCH,DIRECT']").unwrap();
+    profile.nodes.push(node.clone());
+    let restored = import_clash_yaml(&export_clash_yaml(&profile).unwrap()).unwrap();
+    assert_eq!(restored.find_node("edge"), Some(&node));
+    let error = import_subscription(&link.replace("allow_insecure=0", "allow_insecure=1")).unwrap_err();
+    assert!(!error.to_string().contains("p%40ss"));
+    assert!(import_subscription(&link.replace("allow_insecure=0", "sni=duplicate")).is_err());
+}

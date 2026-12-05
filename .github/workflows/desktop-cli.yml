@@ -37,6 +37,8 @@ jobs:
           python -I .github/scripts/vmess_singbox_peer.py
           xray_status=0
           shadowtls_status=0
+          juicity_status=0
           python -I .github/scripts/vless_xray_peer.py || xray_status=$?
           python -I .github/scripts/shadowtls_singbox_peer.py || shadowtls_status=$?
-          test "$xray_status" -eq 0 && test "$shadowtls_status" -eq 0
+          python -I .github/scripts/juicity_peer.py || juicity_status=$?
+          test "$xray_status" -eq 0 && test "$shadowtls_status" -eq 0 && test "$juicity_status" -eq 0

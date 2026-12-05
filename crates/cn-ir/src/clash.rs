@@ -513,6 +513,24 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
                 zero_rtt: f.optional("reduce-rtt")?.unwrap_or(false),
             }
         }
+        "juicity" => {
+            let uuid = f.text("uuid")?;
+            if uuid::Uuid::parse_str(&uuid).is_err() {
+                return Err(error(format!("{}.uuid", f.path), "invalid Juicity UUID"));
+            }
+            let password = f.text("password")?;
+            let congestion_control: String = f.optional("congestion-controller")?
+                .unwrap_or_else(|| "bbr".into());
+            if !matches!(congestion_control.as_str(), "bbr" | "cubic" | "new_reno" | "new-reno") {
+                return Err(error(format!("{}.congestion-controller", f.path), "unsupported Juicity congestion controller"));
+            }
+            OutboundSettings::Juicity {
+                uuid,
+                password,
+                congestion_control,
+                pinned_certchain_sha256: f.optional("pinned-certchain-sha256")?,
+            }
+        }
         "masque" => OutboundSettings::Masque {
             endpoint_url: f.text("endpoint-url")?,
             connect_ip: f.optional("connect-ip")?.unwrap_or(false),
@@ -541,6 +559,13 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
             }
             t
         }
+        "juicity" => {
+            let tls = tls(&mut f, true)?;
+            if tls.as_ref().is_some_and(|tls| tls.skip_cert_verify) {
+                return Err(error(format!("{}.skip-cert-verify", f.path), "Juicity requires TLS certificate verification"));
+            }
+            tls
+        }
         "trojan" | "hysteria2" | "tuic" | "masque" => tls(&mut f, true)?,
         "http" | "socks5" | "vmess" | "vless" => tls(&mut f, false)?,
         _ => None,
@@ -552,7 +577,7 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
     let server = f.text("server")?;
     let udp = f
         .optional("udp")?
-        .unwrap_or(matches!(kind.as_str(), "hysteria2" | "tuic" | "masque"));
+        .unwrap_or(matches!(kind.as_str(), "hysteria2" | "tuic" | "masque" | "juicity"));
     if kind == "ssh" && udp {
         return Err(error(format!("{}.udp", f.path), "SSH supports only TCP"));
     }

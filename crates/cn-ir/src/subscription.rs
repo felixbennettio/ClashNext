@@ -44,11 +44,11 @@ fn link(line: &str, index: usize) -> Option<Mapping> {
         return None;
     }
     let url = Url::parse(line).ok()?;
-    if url.query().is_some() || !matches!(url.path(), "" | "/") {
+    if !matches!(url.path(), "" | "/") || (url.scheme() != "juicity" && url.query().is_some()) {
         return None;
     }
     let kind = match url.scheme() {
-        "ss" | "trojan" | "socks5" => url.scheme(),
+        "ss" | "trojan" | "socks5" | "juicity" => url.scheme(),
         "http" | "https" => "http",
         _ => return None,
     };
@@ -93,6 +93,32 @@ fn link(line: &str, index: usize) -> Option<Mapping> {
                 return None;
             }
             put("password", user.into());
+        }
+        "juicity" => {
+            let password = pass??;
+            if password.is_empty() {
+                return None;
+            }
+            put("uuid", user.into());
+            put("password", password.into());
+            let mut seen = std::collections::HashSet::new();
+            if let Some(query) = url.query() {
+                for pair in query.split('&') {
+                    let (key, value) = pair.split_once('=')?;
+                    let key = decoded(key)?;
+                    let value = decoded(value)?;
+                    if value.is_empty() || !seen.insert(key.clone()) {
+                        return None;
+                    }
+                    match key.as_str() {
+                        "congestion_control" => put("congestion-controller", value.into()),
+                        "sni" => put("sni", value.into()),
+                        "pinned_certchain_sha256" => put("pinned-certchain-sha256", value.into()),
+                        "allow_insecure" if matches!(value.as_str(), "0" | "false") => (),
+                        _ => return None,
+                    }
+                }
+            }
         }
         _ => {
             if !user.is_empty() {

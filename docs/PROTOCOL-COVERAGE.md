@@ -30,6 +30,8 @@ WebSocket 配置转换保留显式 early data 上限和头字段。原生出站�
 
 MASQUE CONNECT-UDP 使用经过证书验证的 HTTP/3。CONNECT-IP 复用这一通道，并在应用地址分配和路由通告后转发 IPv4／IPv6 的 TCP 和 UDP。每条 CONNECT-IP 会话限定到目标地址、端口和协议，地址或路由撤回时关闭会话。支持固定 HTTPS URI 或含 `{target}`、`{ipproto}` 简单变量的模板，双栈 MTU 为 1280。原始 IP、分片和 IPv6 扩展头仍待扩展。
 
+Juicity v0 使用经验证的 QUIC TLS 1.3 与 h3 ALPN。原生出站支持 TCP 和按目标分流的 UDP over QUIC stream，可选证书链 SHA-256 固定值。配置支持 Clash YAML 与官方格式的 `juicity://` 分享链接。运行时要求数字 IP 上游，可显式配置 SNI。原生 UDP 旁路和上游代理链暂未覆盖。
+
 在各子阶段内按协议或依赖拆分 PR，合并后核对 `main` 的四条 GitHub Actions 工作流。验收从 `cn proxy` 或统一 TUN 走实际路由，按协议能力检查 TCP、UDP、IPv4/IPv6、认证失败以及配置转换。CI 记录区分字节向量、仓库内对端与独立实现。运行时遵守回环 DIRECT 限制、证书验证和失败后无直连降级的约束。
 
 外部引擎桥随 P4.4f 交付。P4.5 交付签名规则更新、回滚和 `cn doctor`，并在 `cn doctor` 中加入桥接诊断。签名 Apple 系统转发按 Mac、iPhone 的顺序验收。

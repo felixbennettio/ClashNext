@@ -610,6 +610,19 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
             }
             true
         }
+        OutboundSettings::Juicity { uuid, password, congestion_control, pinned_certchain_sha256 } => {
+            if node.tls.as_ref().is_some_and(|tls| !tls.enabled || tls.skip_cert_verify) {
+                return Err(ExportError::new(format!("{prefix}.tls"), "Juicity requires TLS certificate verification"));
+            }
+            put(&mut m, "type", "juicity");
+            put(&mut m, "uuid", uuid.clone());
+            put(&mut m, "password", password.clone());
+            put(&mut m, "congestion-controller", congestion_control.clone());
+            if let Some(pin) = pinned_certchain_sha256 {
+                put(&mut m, "pinned-certchain-sha256", pin.clone());
+            }
+            true
+        }
         OutboundSettings::Masque {
             endpoint_url,
             connect_ip,
@@ -698,7 +711,7 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
 
     put(&mut m, "server", node.server.clone());
     put(&mut m, "port", u64::from(node.port));
-    if node.udp || matches!(node.settings, OutboundSettings::Masque { .. }) {
+    if node.udp || matches!(node.settings, OutboundSettings::Masque { .. } | OutboundSettings::Juicity { .. }) {
         put(&mut m, "udp", node.udp);
     }
     if node.tfo {

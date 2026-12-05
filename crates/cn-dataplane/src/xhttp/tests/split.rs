@@ -1,4 +1,7 @@
 use super::*;
+use crate::reality::tests::accept_reality_xhttp;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use boringtun::x25519::{PublicKey, StaticSecret};
 use std::net::SocketAddr;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -6,18 +9,40 @@ use tokio::sync::mpsc;
 const UP_SERVER: &str = "up.relay.test";
 const DOWN_SERVER: &str = "down.relay.test";
 const DOWN_HOST: &str = "download.peer.test";
+const DOWN_SNI: &str = "download-tls.peer.test";
+
+#[derive(Clone, Copy)]
+enum DownloadKey {
+    Inherit,
+    Override,
+}
 
 #[tokio::test]
 #[ignore = "requires the built cn binary (desktop CLI workflow)"]
 async fn cli_proxy_forwards_xhttp_split_download_vless() {
     for mode in ["stream-up", "auto"] {
-        timeout(Duration::from_secs(20), split_download_session(mode))
+        timeout(Duration::from_secs(20), split_download_session(mode, None))
             .await
             .expect("XHTTP split session deadline");
     }
 }
 
-async fn split_download_session(mode: &str) {
+#[tokio::test]
+#[ignore = "requires the built cn binary (desktop CLI workflow)"]
+async fn cli_proxy_forwards_xhttp_split_download_vless_reality() {
+    for key in [DownloadKey::Inherit, DownloadKey::Override] {
+        timeout(Duration::from_secs(20), split_download_session("auto", Some(key)))
+            .await
+            .expect("REALITY XHTTP split session deadline");
+    }
+}
+
+fn reality_options(secret: &StaticSecret, indent: &str) -> String {
+    let public = URL_SAFE_NO_PAD.encode(PublicKey::from(secret).as_bytes());
+    format!("{indent}reality-opts: {{public-key: '{public}', short-id: '1234ab'}}\n")
+}
+
+async fn split_download_session(mode: &str, reality: Option<DownloadKey>) {
     let upload = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let download = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -30,6 +55,16 @@ async fn split_download_session(mode: &str) {
     let mut tls = chain.server_config().as_ref().clone();
     tls.alpn_protocols = vec![b"h2".to_vec()];
     let acceptor = TlsAcceptor::from(Arc::new(tls));
+    let upload_key = StaticSecret::from([100; 32]);
+    let download_key = StaticSecret::from([101; 32]);
+    let upload_options = reality
+        .map(|_| reality_options(&upload_key, "    "))
+        .unwrap_or_default();
+    let download_options = match reality {
+        Some(DownloadKey::Override) => reality_options(&download_key, "        "),
+        _ => String::new(),
+    };
+    let download_tls_name = if reality.is_some() { DOWN_SNI } else { "127.0.0.1" };
     let yaml = format!(
         "proxies:
   - {{name: relay, type: socks5, server: 127.0.0.1, port: {relay_port}}}
@@ -41,7 +76,7 @@ async fn split_download_session(mode: &str) {
     uuid: {UUID}
     tls: true
     servername: {SNI}
-    network: xhttp
+{upload_options}    network: xhttp
     xhttp-opts:
       mode: {mode}
       host: {HOST}
@@ -50,14 +85,15 @@ async fn split_download_session(mode: &str) {
         server: {DOWN_SERVER}
         port: {down_port}
         tls: true
-        servername: '127.0.0.1'
+        servername: '{download_tls_name}'
         alpn: [h2]
         host: {DOWN_HOST}
         path: '/down?side=download'
         headers: {{x-test-peer: split}}
-rules: ['MATCH,edge']"
+{download_options}rules: ['MATCH,edge']"
     );
-    let proxy = CliProxy::start(&yaml, Some(&chain.ca_der)).await;
+    let roots = reality.is_none().then_some(chain.ca_der.as_slice());
+    let proxy = CliProxy::start(&yaml, roots).await;
     let relay_task = tokio::spawn(async move {
         let (up_socket, _) = relay.accept().await.unwrap();
         tokio::join!(serve_detour(up_socket, UP_SERVER, up_addr), async {
@@ -66,10 +102,22 @@ rules: ['MATCH,edge']"
         });
     });
     let peer = async {
-        let (mut up, mut down) = tokio::join!(
-            accept_h2(&upload, &acceptor, Some(SNI)),
-            accept_h2(&download, &acceptor, None),
-        );
+        let (mut up, mut down) = match reality {
+            Some(key) => {
+                let download_secret = match key {
+                    DownloadKey::Inherit => &upload_key,
+                    DownloadKey::Override => &download_key,
+                };
+                tokio::join!(
+                    accept_h2_reality(&upload, &upload_key, SNI),
+                    accept_h2_reality(&download, download_secret, DOWN_SNI),
+                )
+            }
+            None => tokio::join!(
+                accept_h2(&upload, &acceptor, Some(SNI)),
+                accept_h2(&download, &acceptor, None),
+            ),
+        };
         let (get, mut reply) = down.accept().await.unwrap().unwrap();
         assert_eq!(get.method(), Method::GET);
         assert!(get.body().is_end_stream());
@@ -100,7 +148,7 @@ rules: ['MATCH,edge']"
             assert_eq!(post.uri().authority().unwrap().as_str(), HOST);
             assert_eq!(post.uri().query(), Some("side=upload"));
             assert!(!post.headers().contains_key("x-test-peer"));
-            if mode == "stream-up" {
+            if mode == "stream-up" || reality.is_some() {
                 assert_eq!(sequence, 0);
                 assert_eq!(post.uri().path(), format!("/up/{session}"));
                 assert_eq!(post.headers()[header::CONTENT_TYPE], "application/grpc");
@@ -142,12 +190,22 @@ async fn accept_h2(
     listener: &TcpListener,
     acceptor: &TlsAcceptor,
     sni: Option<&str>,
-) -> h2::server::Connection<tokio_rustls::server::TlsStream<TcpStream>, bytes::Bytes> {
+) -> h2::server::Connection<BoxStream, bytes::Bytes> {
     let (socket, _) = listener.accept().await.unwrap();
     let tls = acceptor.accept(socket).await.unwrap();
     assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
     assert_eq!(tls.get_ref().1.server_name(), sni);
-    h2::server::handshake(tls).await.unwrap()
+    h2::server::handshake(Box::new(tls) as BoxStream).await.unwrap()
+}
+
+async fn accept_h2_reality(
+    listener: &TcpListener,
+    secret: &StaticSecret,
+    server_name: &str,
+) -> h2::server::Connection<BoxStream, bytes::Bytes> {
+    let tls = accept_reality_xhttp(listener, secret, server_name, &[b"h2"]).await;
+    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+    h2::server::handshake(Box::new(tls) as BoxStream).await.unwrap()
 }
 
 async fn serve_detour(mut socket: TcpStream, domain: &str, endpoint: SocketAddr) {

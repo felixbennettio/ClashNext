@@ -288,15 +288,16 @@ fn xhttp_profile(port: u16, private: &StaticSecret, alpn: &str) -> String {
     )
 }
 
-async fn accept_reality_xhttp(
+pub(crate) async fn accept_reality_xhttp(
     listener: &TcpListener,
     private: &StaticSecret,
+    server_name: &str,
     alpn: &[&[u8]],
 ) -> tokio_rustls::server::TlsStream<PrefixedStream<TcpStream>> {
     let (mut socket, _) = listener.accept().await.unwrap();
     let (records, hello) = capture_client_hello(&mut socket).await.unwrap();
     let auth_key = authenticate_hello(hello, private);
-    let mut chain = issue_localhost_chain(SERVER_NAME, [93; 32], [94; 32]);
+    let mut chain = issue_localhost_chain(server_name, [93; 32], [94; 32]);
     authenticate_certificate(&mut chain, &auth_key);
     let mut config = chain.server_config().as_ref().clone();
     config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
@@ -304,7 +305,7 @@ async fn accept_reality_xhttp(
         .accept(PrefixedStream::new(records, socket))
         .await
         .expect("Reality XHTTP TLS handshake");
-    assert_eq!(tls.get_ref().1.server_name(), Some(SERVER_NAME));
+    assert_eq!(tls.get_ref().1.server_name(), Some(server_name));
     tls
 }
 
@@ -317,7 +318,7 @@ async fn cli_proxy_forwards_xhttp_auto_vless_reality() {
         let yaml = xhttp_profile(listener.local_addr().unwrap().port(), &private, "");
         let proxy = CliProxy::start(&yaml, None).await;
         let peer = async {
-            let tls = accept_reality_xhttp(&listener, &private, &[b"h2"]).await;
+            let tls = accept_reality_xhttp(&listener, &private, SERVER_NAME, &[b"h2"]).await;
             assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
             let mut raw = crate::http2::tests::accept_raw_test_tunnel(
                 tls,
@@ -359,7 +360,8 @@ async fn xhttp_reality_requires_h2_before_application_data() {
         let options = import_clash_yaml(&yaml).unwrap();
         let upstream = VlessUpstream::from_node(options.find_node("edge").unwrap(), &roots).unwrap();
         let peer = async {
-            let mut tls = accept_reality_xhttp(&listener, &private, &[b"http/1.1"]).await;
+            let mut tls =
+                accept_reality_xhttp(&listener, &private, SERVER_NAME, &[b"http/1.1"]).await;
             assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
             match tls.read(&mut [0; 1]).await {
                 Ok(0) => {}

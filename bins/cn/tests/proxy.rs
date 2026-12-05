@@ -771,7 +771,18 @@ fn fake_ip_domain_recovery_and_needs_address_dot_resolution_work_without_domesti
     thread::spawn(move || {
         let _ = tx.send(BufReader::new(stdout).lines().next());
     });
-    let ready_line = rx.recv_timeout(WAIT).unwrap().unwrap().unwrap();
+    let ready_line = rx
+        .recv_timeout(WAIT)
+        .unwrap()
+        .transpose()
+        .unwrap()
+        .unwrap_or_else(|| {
+            daemon.stop();
+            let mut error = String::new();
+            let mut stderr = daemon.0.stderr.take().unwrap();
+            stderr.read_to_string(&mut error).unwrap();
+            panic!("DNS proxy exited before reporting readiness: {error}");
+        });
     let ready: Value = serde_json::from_str(&ready_line).unwrap();
     let proxy_addr: SocketAddr = ready["listening"].as_str().unwrap().parse().unwrap();
     let dns_addr: SocketAddr = ready["dns_listening"].as_str().unwrap().parse().unwrap();

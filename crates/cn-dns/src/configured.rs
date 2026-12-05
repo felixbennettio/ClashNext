@@ -216,9 +216,13 @@ impl ConfiguredDns {
     }
 
     pub async fn bind_pair(&self) -> io::Result<(UdpSocket, TcpListener)> {
-        let udp = self.bind().await?;
-        let tcp = TcpListener::bind(udp.local_addr()?).await?;
-        Ok((udp, tcp))
+        bind_pair_checked(
+            self.listen,
+            &self.upstream,
+            &self.domestic,
+            self.magic.as_ref(),
+        )
+        .await
     }
 
     pub async fn serve(self, udp: UdpSocket, tcp: TcpListener) -> io::Result<()> {
@@ -316,15 +320,13 @@ impl SharedDns {
     }
 
     pub async fn bind_pair(&self) -> io::Result<(UdpSocket, TcpListener)> {
-        let udp = bind_checked(
+        bind_pair_checked(
             self.0.listen,
             &self.0.upstream,
             &self.0.domestic,
             self.0.magic.as_ref(),
         )
-        .await?;
-        let tcp = TcpListener::bind(udp.local_addr()?).await?;
-        Ok((udp, tcp))
+        .await
     }
 
     fn prepare(&self, q: &[u8]) -> io::Result<(Prepared, Message)> {
@@ -425,16 +427,57 @@ async fn bind_checked(
 ) -> io::Result<UdpSocket> {
     let s = UdpSocket::bind(listen).await?;
     let actual = s.local_addr()?;
-    if [
+    if listener_matches_upstream(actual, upstream, domestic, magic) {
+        return Err(invalid("DNS upstream points to listener"));
+    }
+    Ok(s)
+}
+
+fn listener_matches_upstream(
+    addr: SocketAddr,
+    upstream: &UpstreamEndpoint,
+    domestic: &UpstreamEndpoint,
+    magic: Option<&UpstreamEndpoint>,
+) -> bool {
+    [
         Some(upstream.socket_addr()),
         Some(domestic.socket_addr()),
         magic.map(UpstreamEndpoint::socket_addr),
     ]
-    .contains(&Some(actual))
-    {
-        return Err(invalid("DNS upstream points to listener"));
+    .contains(&Some(addr))
+}
+
+async fn bind_pair_checked(
+    listen: SocketAddr,
+    upstream: &UpstreamEndpoint,
+    domestic: &UpstreamEndpoint,
+    magic: Option<&UpstreamEndpoint>,
+) -> io::Result<(UdpSocket, TcpListener)> {
+    const WSAEACCES: i32 = 10013;
+    // The kernel allocates UDP and TCP ephemeral ports separately.
+    let mut retries = if listen.port() == 0 { 7 } else { 0 };
+    loop {
+        let udp = UdpSocket::bind(listen).await?;
+        let addr = udp.local_addr()?;
+        let overlaps_upstream = listener_matches_upstream(addr, upstream, domestic, magic);
+        let tcp = if overlaps_upstream {
+            Err(invalid("DNS upstream points to listener"))
+        } else {
+            TcpListener::bind(addr).await
+        };
+        match tcp {
+            Ok(tcp) => return Ok((udp, tcp)),
+            Err(err)
+                if retries > 0
+                    && (overlaps_upstream
+                        || err.kind() == io::ErrorKind::AddrInUse
+                        || (cfg!(windows) && err.raw_os_error() == Some(WSAEACCES))) =>
+            {
+                retries -= 1;
+            }
+            Err(err) => return Err(err),
+        }
     }
-    Ok(s)
 }
 
 enum Prepared {

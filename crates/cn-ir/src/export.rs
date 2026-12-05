@@ -610,6 +610,27 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
             }
             true
         }
+        OutboundSettings::Masque {
+            endpoint_url,
+            connect_ip,
+            auth_token,
+        } => {
+            if endpoint_url.trim().is_empty() {
+                return Err(ExportError::new(
+                    format!("{prefix}.endpoint-url"),
+                    "must not be blank",
+                ));
+            }
+            put(&mut m, "type", "masque");
+            put(&mut m, "endpoint-url", endpoint_url.clone());
+            if *connect_ip {
+                put(&mut m, "connect-ip", true);
+            }
+            if let Some(token) = auth_token {
+                put(&mut m, "auth-token", token.clone());
+            }
+            true
+        }
         OutboundSettings::WireGuard {
             private_key,
             peer_public_key,
@@ -677,8 +698,8 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
 
     put(&mut m, "server", node.server.clone());
     put(&mut m, "port", u64::from(node.port));
-    if node.udp {
-        put(&mut m, "udp", true);
+    if node.udp || matches!(node.settings, OutboundSettings::Masque { .. }) {
+        put(&mut m, "udp", node.udp);
     }
     if node.tfo {
         put(&mut m, "tfo", true);

@@ -3,6 +3,7 @@
 use crate::{
     anytls::AnyTlsUdp,
     hysteria2::Hysteria2Udp,
+    masque::MasqueUdp,
     tuic::TuicUdp,
     map_connect_error,
     outbound::{
@@ -89,6 +90,7 @@ pub(crate) enum ProxyUdpSession {
     Vmess(VmessUdp),
     Shadowsocks2022(Shadowsocks2022Udp),
     Hysteria2(Hysteria2Udp),
+    Masque(MasqueUdp),
     Tuic(TuicUdp),
     AnyTls(AnyTlsUdp),
 }
@@ -100,6 +102,7 @@ impl ProxyUdpSession {
             Self::Vless(session) => session.send(payload).await,
             Self::Shadowsocks2022(session) => session.send(payload).await,
             Self::Hysteria2(session) => session.send(payload).await,
+            Self::Masque(session) => session.send(payload).await,
             Self::Tuic(session) => session.send(payload).await,
             Self::AnyTls(session) => session.send(payload).await,
         }
@@ -111,6 +114,7 @@ impl ProxyUdpSession {
             Self::Vless(session) => session.recv().await,
             Self::Shadowsocks2022(session) => session.recv().await,
             Self::Hysteria2(session) => session.recv().await,
+            Self::Masque(session) => session.recv().await,
             Self::Tuic(session) => session.recv().await,
             Self::AnyTls(session) => session.recv().await,
         }
@@ -754,6 +758,9 @@ impl ProxyRuntime {
                     let (stream, local_addr) = upstream.connect(target).await?;
                     return Ok((stream, local_addr, Vec::new()));
                 }
+                if matches!(action, RouteAction::Masque(_)) {
+                    return Err(DialFailure { reply: Reply::CommandNotSupported, kind: FailureKind::ProtocolError });
+                }
                 if matches!(action, RouteAction::ShadowTls(_)) {
                     return Err(DialFailure::protocol());
                 }
@@ -776,6 +783,7 @@ impl ProxyRuntime {
                     | RouteAction::Tuic(_)
                     | RouteAction::AnyTls(_)
                     | RouteAction::ShadowTls(_)
+                    | RouteAction::Masque(_)
                     | RouteAction::Hysteria2(_) => {
                         unreachable!()
                     }
@@ -1055,6 +1063,10 @@ impl ProxyRuntime {
                         .await?;
                     let session = upstream.open_udp_over_stream(stream, &target).await?;
                     Ok((UdpFlowTransport::Proxy(ProxyUdpSession::Vmess(session)), leases))
+                }
+                RouteAction::Masque(upstream) => {
+                    let session = upstream.open_udp(target).await?;
+                    Ok((UdpFlowTransport::Proxy(ProxyUdpSession::Masque(session)), Vec::new()))
                 }
                 RouteAction::Hysteria2(upstream) if upstream.udp_enabled() => {
                     let session = upstream.open_udp(&target).await?;
@@ -1434,6 +1446,7 @@ impl ProxyRuntime {
                 | RouteAction::Vmess(_)
                 | RouteAction::Vless(_)
                 | RouteAction::Hysteria2(_)
+                | RouteAction::Masque(_)
                 | RouteAction::Tuic(_)
                 | RouteAction::AnyTls(_)
                 | RouteAction::Shadowsocks2022(_) => {

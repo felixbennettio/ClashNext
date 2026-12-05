@@ -591,6 +591,7 @@ impl OutboundNode {
             | OutboundSettings::AnyTls { .. }
             | OutboundSettings::WireGuard { .. }
             | OutboundSettings::Tailscale { .. } => EngineTier::RustNative,
+            OutboundSettings::Masque { connect_ip: false, .. } if self.udp => EngineTier::RustNative,
             OutboundSettings::Shadowsocks { plugin: None, .. } => EngineTier::RustNative,
             OutboundSettings::ShadowTls { version: 3, .. } if !self.udp => EngineTier::RustNative,
             OutboundSettings::Shadowsocks {

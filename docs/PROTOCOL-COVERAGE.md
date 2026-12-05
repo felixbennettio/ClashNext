@@ -22,7 +22,9 @@ P4.4 补齐 ClashNext 的代理出站。覆盖清单以协议与传输 IR 和目
 
 P4.4d 的 Clash/Mihomo 和 Sing-box gRPC 适配器使用单 Hunk 消息格式，保留支持的服务名与 Clash 自定义请求路径。Xray 的 `TunMulti` 使用多 Hunk 消息格式，属于当前适配器覆盖范围之外的 Xray 扩展。
 
-VLESS XHTTP 已用仓库内对端验证 TLS HTTP/2 上的 `stream-one`、`stream-up`、`packet-up`，以及 REALITY 和独立下载端点的组合。两条连接分别校验对端身份和 `h2` ALPN。明文、HTTP/3、XMUX、自定义填充和扩展传输头仍在当前覆盖范围之外。独立 Xray 对端验证仍待完成。
+Ubuntu 和 Windows 上的独立 Xray v25.10.15 对端验证了 VLESS REALITY Vision TCP、XUDP 和错误 short ID 拒绝，以及普通 TLS HTTP/2 上同端点 XHTTP 的 `stream-one`、`stream-up` 和 `packet-up`。XHTTP 的 REALITY 和独立下载端点组合由仓库内对端验证，两条连接分别校验对端身份和 `h2` ALPN。明文、HTTP/3、XMUX、自定义填充和扩展传输头仍在当前覆盖范围之外。
+
+两平台的独立 Sing-box v1.12.13 对端验证了 ShadowTLS v3 上的 classic `aes-128-gcm` 和 SS-2022 `2022-blake3-aes-128-gcm` TCP 转发，以及错误 ShadowTLS 密码时目标不可达。
 
 WebSocket 配置转换保留显式 early data 上限和头字段。原生出站在编译配置时拒绝启用 early data。Sing-box 转换保留已启用的 uTLS 指纹和 `chrome` 默认值，原生 uTLS 握手仍待实现。
 

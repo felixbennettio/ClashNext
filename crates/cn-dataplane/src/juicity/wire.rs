@@ -1,5 +1,5 @@
 use super::{DialFailure, JuicityStream, Mutex, RecvStream, SendStream, Session};
-use base64::{engine::general_purpose as base64, Engine};
+use base64::{engine::general_purpose, Engine};
 use bytes::{Buf, BytesMut};
 use rustls::{
     client::{
@@ -124,10 +124,10 @@ pub(super) fn decode_pin(value: &str) -> Option<[u8; 32]> {
         return hex::decode(value).ok()?.try_into().ok();
     }
     [
-        &base64::URL_SAFE,
-        &base64::STANDARD,
-        &base64::URL_SAFE_NO_PAD,
-        &base64::STANDARD_NO_PAD,
+        &general_purpose::URL_SAFE,
+        &general_purpose::STANDARD,
+        &general_purpose::URL_SAFE_NO_PAD,
+        &general_purpose::STANDARD_NO_PAD,
     ]
     .into_iter()
     .find_map(|engine| engine.decode(value).ok()?.try_into().ok())
@@ -236,8 +236,14 @@ mod tests {
     fn juicity_chain_pin_accepts_published_encodings() {
         let pin = [0xfb; 32];
         assert_eq!(decode_pin(&hex::encode(pin)), Some(pin));
-        assert_eq!(decode_pin(&base64::URL_SAFE.encode(pin)), Some(pin));
-        assert_eq!(decode_pin(&base64::STANDARD.encode(pin)), Some(pin));
+        assert_eq!(
+            decode_pin(&general_purpose::URL_SAFE.encode(pin)),
+            Some(pin)
+        );
+        assert_eq!(
+            decode_pin(&general_purpose::STANDARD.encode(pin)),
+            Some(pin)
+        );
         assert!(decode_pin("invalid").is_none());
     }
 }

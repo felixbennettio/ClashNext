@@ -112,11 +112,30 @@ fn frame_bounds(buf: &[u8]) -> Result<Option<(usize, usize)>, DialFailure> {
 }
 
 fn matching_source(target: &[u8], reply: &[u8]) -> bool {
+    if target[target.len() - 2..] != reply[reply.len() - 2..] {
+        return false;
+    }
+    if target == reply {
+        return true;
+    }
     // On a domain flow the verified peer reports the address it resolved.
-    target == reply
-        || (target[0] == 3
-            && matches!(reply[0], 1 | 4)
-            && target[target.len() - 2..] == reply[reply.len() - 2..])
+    if target[0] == 3 {
+        return matches!(reply[0], 1 | 4);
+    }
+    match (ip_bytes(target), ip_bytes(reply)) {
+        (Some(target), Some(reply)) => target == reply,
+        _ => false,
+    }
+}
+
+fn ip_bytes(address: &[u8]) -> Option<&[u8]> {
+    const IPV4_MAPPED_PREFIX: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255];
+    match address[0] {
+        1 => Some(&address[1..5]),
+        4 if address[1..].starts_with(&IPV4_MAPPED_PREFIX) => Some(&address[13..17]),
+        4 => Some(&address[1..17]),
+        _ => None,
+    }
 }
 
 pub(super) fn decode_pin(value: &str) -> Option<[u8; 32]> {
@@ -217,6 +236,20 @@ impl ServerCertVerifier for ChainPin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn juicity_matches_ipv4_mapped_udp_sources() {
+        let target = [1, 127, 0, 0, 1, 0, 53];
+        let mut mapped = [
+            4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 127, 0, 0, 1, 0, 53,
+        ];
+        assert!(matching_source(&target, &mapped));
+        mapped[18] = 54;
+        assert!(!matching_source(&target, &mapped));
+        mapped[18] = 53;
+        mapped[16] = 2;
+        assert!(!matching_source(&target, &mapped));
+    }
 
     #[test]
     fn juicity_udp_frame_keeps_boundaries_and_checks_source() {

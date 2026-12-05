@@ -503,6 +503,7 @@ impl IpStack {
             }
         });
         Self {
+            interface,
             device,
             packets,
             sockets: SocketSet::new(Vec::new()),
@@ -693,13 +694,15 @@ impl IpStack {
         mut commands: mpsc::Receiver<Command>,
         mut tunnel: ConnectIpTunnel,
     ) {
+        // Each CONNECT-IP stack opens one socket, using its first local port.
+        let local_port = self.next_port;
         let mut tick = interval(Duration::from_millis(20));
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let ready = Arc::new(Ready(Notify::new()));
         let waker = Waker::from(Arc::clone(&ready));
         'actor: loop {
             tokio::select! {
-                incoming = tunnel.recv() => {
+                incoming = tunnel.recv(local_port) => {
                     let Ok(packet) = incoming else { break; };
                     self.device.frame = Some(packet);
                     self.poll();
@@ -715,7 +718,7 @@ impl IpStack {
             self.poll();
             while let Ok(packet) = self.packets.try_recv() {
                 if !matches!(
-                    timeout(Duration::from_secs(3), tunnel.send(&packet)).await,
+                    timeout(Duration::from_secs(3), tunnel.send(&packet, local_port)).await,
                     Ok(Ok(()))
                 ) {
                     break 'actor;

@@ -119,10 +119,15 @@ async fn connect_ip_checks_ipv6_mtu_source_and_route_withdrawal() {
             let source_port = u16::from_be_bytes(packet.payload[..2].try_into().unwrap());
             let client = SocketAddr::new(local, source_port);
             let bad: SocketAddr = "[2001:db8::54]:53".parse().unwrap();
-            for (source, payload) in [(bad, b"spoofed".as_slice()), (target, PONG)] {
+            let wrong_port = SocketAddr::new(local, source_port - 1);
+            for (destination, source, payload) in [
+                (client, bad, b"spoofed address".as_slice()),
+                (wrong_port, target, b"spoofed port".as_slice()),
+                (client, target, PONG),
+            ] {
                 let mut body = vec![0];
                 body.extend_from_slice(
-                    &encode_udp_reply(client, source, payload, CONNECT_IP_MTU).unwrap(),
+                    &encode_udp_reply(destination, source, payload, CONNECT_IP_MTU).unwrap(),
                 );
                 send_capsule(&mut stream, 0, &body).await;
             }

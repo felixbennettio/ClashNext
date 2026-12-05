@@ -139,17 +139,17 @@ impl ConnectIpTunnel {
         self.local
     }
 
-    pub(crate) async fn send(&self, packet: &[u8]) -> Result<(), DialFailure> {
-        if !self.matches_packet(packet, false) {
+    pub(crate) async fn send(&self, packet: &[u8], local_port: u16) -> Result<(), DialFailure> {
+        if !self.matches_packet(packet, local_port, false) {
             return Err(denied());
         }
         self.channel.send_datagram(packet).await
     }
 
-    pub(crate) async fn recv(&mut self) -> Result<Vec<u8>, DialFailure> {
+    pub(crate) async fn recv(&mut self, local_port: u16) -> Result<Vec<u8>, DialFailure> {
         loop {
             match self.channel.recv().await? {
-                Incoming::Datagram(packet) if self.matches_packet(&packet, true) => {
+                Incoming::Datagram(packet) if self.matches_packet(&packet, local_port, true) => {
                     return Ok(packet)
                 }
                 Incoming::Datagram(_) => (),
@@ -166,7 +166,7 @@ impl ConnectIpTunnel {
         }
     }
 
-    fn matches_packet(&self, packet: &[u8], incoming: bool) -> bool {
+    fn matches_packet(&self, packet: &[u8], local_port: u16, incoming: bool) -> bool {
         if packet.len() > MTU
             || !self
                 .state
@@ -180,16 +180,17 @@ impl ConnectIpTunnel {
         if ip.protocol != self.protocol || ip.payload.len() < 4 {
             return false;
         }
-        // This tunnel is scoped to a single transport flow. The stack checks
-        // the other port, protocol checksums and TCP sequence numbers.
+        // Enforce the complete flow tuple before injecting a packet into the stack.
         if incoming {
             ip.source == self.target.ip()
                 && ip.destination == self.local
                 && ip.payload[..2] == self.target.port().to_be_bytes()
+                && ip.payload[2..4] == local_port.to_be_bytes()
         } else {
             ip.source == self.local
                 && ip.destination == self.target.ip()
                 && ip.payload[2..4] == self.target.port().to_be_bytes()
+                && ip.payload[..2] == local_port.to_be_bytes()
         }
     }
 }
@@ -306,18 +307,27 @@ fn parse_routes(mut body: &[u8]) -> Option<Vec<Route>> {
 }
 
 fn local_address(net: IpNet, target: IpAddr) -> Option<IpAddr> {
-    let address = match net {
+    let usable =
+        |address: &IpAddr| unicast(*address) && *address != target && !address.is_loopback();
+    match net {
         IpNet::V4(net) if target.is_ipv4() => {
-            let offset = u32::from(net.prefix_len() < 31);
-            Ipv4Addr::from(u32::from(net.network()) + offset).into()
+            let start = u32::from(net.network()) + u32::from(net.prefix_len() < 31);
+            let end = u32::from(net.broadcast()) - u32::from(net.prefix_len() < 31);
+            (start..=end)
+                .take(2)
+                .map(|address| Ipv4Addr::from(address).into())
+                .find(usable)
         }
         IpNet::V6(net) if target.is_ipv6() => {
-            let offset = u128::from(net.prefix_len() < 128);
-            Ipv6Addr::from(u128::from(net.network()) + offset).into()
+            let start = u128::from(net.network()) + u128::from(net.prefix_len() < 128);
+            let end = u128::from(net.broadcast());
+            (start..=end)
+                .take(2)
+                .map(|address| Ipv6Addr::from(address).into())
+                .find(usable)
         }
-        _ => return None,
-    };
-    (unicast(address) && address != target && !address.is_loopback()).then_some(address)
+        _ => None,
+    }
 }
 
 fn unicast(address: IpAddr) -> bool {
@@ -345,6 +355,18 @@ fn denied() -> DialFailure {
 mod tests {
     use super::*;
 
+    #[test]
+    fn connect_ip_uses_another_address_when_first_host_is_the_target() {
+        for (prefix, target, expected) in [
+            ("192.0.2.0/24", "192.0.2.1", "192.0.2.2"),
+            ("2001:db8::/64", "2001:db8::1", "2001:db8::2"),
+        ] {
+            assert_eq!(
+                local_address(prefix.parse().unwrap(), target.parse().unwrap()),
+                Some(expected.parse().unwrap())
+            );
+        }
+    }
     #[test]
     fn connect_ip_rejects_invalid_assignment_and_route_capsules() {
         assert!(parse_assignments(&[1, 4, 192, 0, 2, 2, 24]).is_none());

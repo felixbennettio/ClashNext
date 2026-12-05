@@ -609,16 +609,22 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
             udp_relay_mode,
             zero_rtt,
         } => {
-            let (uuid, password) = export_tuic_credentials(
-                &prefix,
-                *version,
-                uuid.as_deref(),
-                password.as_deref(),
-                token.as_deref(),
-            )?;
             put(&mut m, "type", "tuic");
-            put(&mut m, "uuid", uuid);
-            put(&mut m, "password", password);
+            if *version == 4 {
+                if uuid.is_some() || password.is_some() || node.udp {
+                    return Err(ExportError::new(format!("{prefix}.token"), "TUIC v4 requires token authentication and TCP only"));
+                }
+                let token = token.as_deref()
+                    .filter(|value| !value.trim().is_empty() && value.len() <= 4096)
+                    .ok_or_else(|| ExportError::new(format!("{prefix}.token"), "invalid TUIC v4 token"))?;
+                put(&mut m, "token", token);
+            } else {
+                let (uuid, password) = export_tuic_credentials(
+                    &prefix, *version, uuid.as_deref(), password.as_deref(), token.as_deref(),
+                )?;
+                put(&mut m, "uuid", uuid);
+                put(&mut m, "password", password);
+            }
             put(&mut m, "congestion-controller", congestion_control.clone());
             put(&mut m, "udp-relay-mode", udp_relay_mode.clone());
             if *zero_rtt {

@@ -2340,7 +2340,7 @@ proxies:
         for (option, path) in [
             ("disable-sni: true", "proxies[0].disable-sni"),
             ("tls: false", "proxies[0]"),
-            ("token: legacy", "proxies[0]"),
+            ("token: legacy", "proxies[0].token"),
             ("version: 4", "proxies[0]"),
             ("heartbeat-interval: 5000", "proxies[0]"),
             ("reduce-rtt: []", "proxies[0].reduce-rtt"),
@@ -2387,7 +2387,7 @@ proxies:
                 unreachable!();
             };
             match field {
-                "version" => *version = 4,
+                "version" => *version = 3,
                 "uuid" => *uuid = None,
                 "password" => *password = Some(" ".into()),
                 "token" => *token = Some("legacy".into()),
@@ -2403,6 +2403,24 @@ proxies:
                 format!("nodes[2].{field}")
             );
         }
+    }
+
+    #[test]
+    fn tuic_v4_round_trips_clash_token_and_rejects_singbox_export() {
+        let yaml = "proxies:\n  - {name: edge, type: tuic, server: 127.0.0.1, port: 443, token: legacy-fixture}\n";
+        let profile = import_clash_yaml(yaml).unwrap();
+        let node = profile.find_node("edge").unwrap();
+        assert!(!node.udp);
+        assert_eq!(node.engine_tier(), crate::model::EngineTier::RustNative);
+        assert!(matches!(&node.settings,
+            OutboundSettings::Tuic { version: 4, token: Some(token), uuid: None, password: None, .. }
+                if token == "legacy-fixture"
+        ));
+        let exported = export_clash_yaml(&profile).unwrap();
+        assert_eq!(import_clash_yaml(&exported).unwrap(), profile);
+        assert_eq!(export_singbox_json(&profile).unwrap_err().path, "nodes[2].version");
+        let invalid = yaml.replace("token: legacy-fixture", "token: legacy-fixture, udp: true");
+        assert_eq!(import_clash_yaml(&invalid).unwrap_err().path, "proxies[0].udp");
     }
 
     #[test]

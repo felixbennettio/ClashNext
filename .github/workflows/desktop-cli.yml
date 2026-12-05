@@ -39,11 +39,13 @@ jobs:
           shadowtls_status=0
           juicity_status=0
           hysteria1_status=0
+          tuic4_status=0
           python -I .github/scripts/vless_xray_peer.py || xray_status=$?
           python -I .github/scripts/shadowtls_singbox_peer.py || shadowtls_status=$?
           python -I .github/scripts/juicity_peer.py || juicity_status=$?
           python -I .github/scripts/hysteria1_peer.py || hysteria1_status=$?
-          test "$xray_status" -eq 0 && test "$shadowtls_status" -eq 0 && test "$juicity_status" -eq 0 && test "$hysteria1_status" -eq 0
+          python -I .github/scripts/tuic4_peer.py || tuic4_status=$?
+          test "$xray_status" -eq 0 && test "$shadowtls_status" -eq 0 && test "$juicity_status" -eq 0 && test "$hysteria1_status" -eq 0 && test "$tuic4_status" -eq 0
       - name: Check edition boundary and run Mihomo bridge peer
         shell: bash
         run: |

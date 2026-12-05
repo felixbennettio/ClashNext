@@ -1,4 +1,4 @@
-//! TUIC v5 over QUIC with verified TLS and bounded UDP associations.
+//! TUIC v4 TCP and TUIC v5 TCP/UDP over QUIC with verified TLS.
 
 use crate::{
     outbound::{ConfigError, DialFailure, TargetAddr, TargetHost},
@@ -30,9 +30,12 @@ use tokio::{
     time::{interval, timeout},
 };
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 const VERSION: u8 = 5;
+const LEGACY_VERSION: u8 = 4;
 const AUTHENTICATE: u8 = 0;
+const RESPONSE: u8 = 0xff;
 const CONNECT: u8 = 1;
 const PACKET: u8 = 2;
 const DISSOCIATE: u8 = 3;
@@ -58,10 +61,44 @@ pub struct TuicUpstream {
     endpoint: UpstreamEndpoint,
     server_name: String,
     config: quinn::ClientConfig,
-    uuid: Uuid,
-    password: Arc<[u8]>,
+    auth: Authentication,
     udp: Option<UdpMode>,
     session: Arc<AsyncMutex<Option<Arc<Session>>>>,
+}
+
+#[derive(Clone)]
+enum Authentication {
+    V4(Arc<Zeroizing<[u8; 32]>>),
+    V5 { uuid: Uuid, password: Arc<[u8]> },
+}
+
+impl Authentication {
+    fn version(&self) -> u8 {
+        match self {
+            Self::V4(_) => LEGACY_VERSION,
+            Self::V5 { .. } => VERSION,
+        }
+    }
+
+    async fn send(&self, connection: &Connection) -> Result<(), DialFailure> {
+        match self {
+            Self::V4(token) => {
+                let mut frame = Zeroizing::new([0; 34]);
+                frame[..2].copy_from_slice(&[LEGACY_VERSION, AUTHENTICATE]);
+                frame[2..].copy_from_slice(&token[..]);
+                send_uni(connection, &frame[..]).await
+            }
+            Self::V5 { uuid, password } => {
+                let mut frame = Zeroizing::new([0; 50]);
+                frame[..2].copy_from_slice(&[VERSION, AUTHENTICATE]);
+                frame[2..18].copy_from_slice(uuid.as_bytes());
+                connection
+                    .export_keying_material(&mut frame[18..], uuid.as_bytes(), password)
+                    .map_err(|_| DialFailure::protocol())?;
+                send_uni(connection, &frame[..]).await
+            }
+        }
+    }
 }
 
 impl TuicUpstream {
@@ -83,12 +120,6 @@ impl TuicUpstream {
         else {
             return Err(err("type", "expected TUIC outbound settings"));
         };
-        if *version != VERSION || token.is_some() {
-            return Err(err(
-                "version",
-                "TUIC v5 requires UUID and password authentication",
-            ));
-        }
         if *zero_rtt {
             return Err(err("zero-rtt", "TUIC 0-RTT is unsupported"));
         }
@@ -99,15 +130,41 @@ impl TuicUpstream {
             ));
         }
         let endpoint = parse_node_endpoint(node, "TUIC")?;
-        let uuid = uuid
-            .as_deref()
-            .and_then(|value| Uuid::parse_str(value).ok())
-            .filter(|id| !id.is_nil())
-            .ok_or_else(|| err("uuid", "invalid TUIC UUID"))?;
-        let password = password
-            .as_deref()
-            .filter(|value| !value.is_empty() && value.len() <= 4096)
-            .ok_or_else(|| err("password", "invalid TUIC password"))?;
+        let auth = match *version {
+            LEGACY_VERSION if uuid.is_none() && password.is_none() => {
+                if node.udp {
+                    return Err(err("udp", "TUIC v4 supports only TCP"));
+                }
+                let token = token
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty() && value.len() <= 4096)
+                    .ok_or_else(|| err("token", "invalid TUIC v4 token"))?;
+                Authentication::V4(Arc::new(Zeroizing::new(
+                    *blake3::hash(token.as_bytes()).as_bytes(),
+                )))
+            }
+            VERSION if token.is_none() => {
+                let uuid = uuid
+                    .as_deref()
+                    .and_then(|value| Uuid::parse_str(value).ok())
+                    .filter(|id| !id.is_nil())
+                    .ok_or_else(|| err("uuid", "invalid TUIC UUID"))?;
+                let password = password
+                    .as_deref()
+                    .filter(|value| !value.is_empty() && value.len() <= 4096)
+                    .ok_or_else(|| err("password", "invalid TUIC password"))?;
+                Authentication::V5 {
+                    uuid,
+                    password: Arc::from(password.as_bytes()),
+                }
+            }
+            _ => {
+                return Err(err(
+                    "version",
+                    "incompatible TUIC version or authentication fields",
+                ))
+            }
+        };
         let udp_mode = match udp_relay_mode.as_str() {
             "native" => UdpMode::Datagram,
             "quic" => UdpMode::Stream,
@@ -186,8 +243,7 @@ impl TuicUpstream {
             endpoint,
             server_name,
             config,
-            uuid,
-            password: Arc::from(password.as_bytes()),
+            auth,
             udp: node.udp.then_some(udp_mode),
             session: Arc::new(AsyncMutex::new(None)),
         })
@@ -222,14 +278,8 @@ impl TuicUpstream {
                 .map_err(|_| DialFailure::general())?
                 .await
                 .map_err(|_| DialFailure::general())?;
-            let mut frame = [0; 50];
-            frame[..2].copy_from_slice(&[VERSION, AUTHENTICATE]);
-            frame[2..18].copy_from_slice(self.uuid.as_bytes());
-            connection
-                .export_keying_material(&mut frame[18..], self.uuid.as_bytes(), &self.password)
-                .map_err(|_| DialFailure::protocol())?;
-            send_uni(&connection, &frame).await?;
-            let session = Session::new(endpoint, connection, self.udp);
+            self.auth.send(&connection).await?;
+            let session = Session::new(endpoint, connection, self.auth.version(), self.udp);
             *slot = Some(session.clone());
             Ok(session)
         })
@@ -241,9 +291,10 @@ impl TuicUpstream {
         let target = Address::from_target(target)?;
         let session = self.session().await?;
         timeout(COMMAND_TIMEOUT, async {
-            let mut header = BytesMut::from(&[VERSION, CONNECT][..]);
+            let version = self.auth.version();
+            let mut header = BytesMut::from(&[version, CONNECT][..]);
             target.encode(&mut header);
-            let (mut send, recv) = session
+            let (mut send, mut recv) = session
                 .connection
                 .open_bi()
                 .await
@@ -251,7 +302,19 @@ impl TuicUpstream {
             send.write_all(&header)
                 .await
                 .map_err(|_| DialFailure::general())?;
-            // TUIC has no authentication or Connect acknowledgement. The peer may reset the stream.
+            if version == LEGACY_VERSION {
+                let mut response = [0; 3];
+                recv.read_exact(&mut response)
+                    .await
+                    .map_err(|_| DialFailure::general())?;
+                match response {
+                    [LEGACY_VERSION, RESPONSE, 0] => {}
+                    [LEGACY_VERSION, RESPONSE, 0xff] => {
+                        return Err(DialFailure::general());
+                    }
+                    _ => return Err(DialFailure::protocol()),
+                }
+            }
             Ok(Box::new(TcpStream {
                 send,
                 recv,
@@ -338,7 +401,12 @@ struct Session {
 }
 
 impl Session {
-    fn new(endpoint: Endpoint, connection: Connection, udp: Option<UdpMode>) -> Arc<Self> {
+    fn new(
+        endpoint: Endpoint,
+        connection: Connection,
+        version: u8,
+        udp: Option<UdpMode>,
+    ) -> Arc<Self> {
         Arc::new_cyclic(|session| {
             let flows = Arc::new(Mutex::new(Flows::default()));
             let (dissociate, mut commands) = mpsc::channel::<u16>(MAX_ASSOCIATIONS);
@@ -346,12 +414,13 @@ impl Session {
             let weak: Weak<Session> = session.clone();
             let heartbeat = tokio::spawn(async move {
                 let mut ticks = interval(Duration::from_secs(10));
+                let heartbeat = Bytes::copy_from_slice(&[version, HEARTBEAT]);
                 loop {
                     tokio::select! {
                         _ = control.closed() => break,
                         _ = ticks.tick() => {
                             if weak.strong_count() > 1 {
-                                let _ = control.send_datagram(Bytes::from_static(&[VERSION, HEARTBEAT]));
+                                let _ = control.send_datagram(heartbeat.clone());
                             }
                         }
                         command = commands.recv() => {

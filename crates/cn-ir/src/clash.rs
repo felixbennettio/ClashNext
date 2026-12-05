@@ -523,11 +523,23 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
                     "disabling SNI is not supported",
                 ));
             }
+            let token = f.optional::<String>("token")?;
+            let (version, uuid, password) = if let Some(token) = &token {
+                if token.trim().is_empty() || token.len() > 4096 {
+                    return Err(error(format!("{}.token", f.path), "invalid TUIC v4 token"));
+                }
+                if f.optional::<String>("uuid")?.is_some() || f.optional::<String>("password")?.is_some() {
+                    return Err(error(format!("{}.token", f.path), "TUIC v4 token conflicts with v5 credentials"));
+                }
+                (4, None, None)
+            } else {
+                (5, Some(f.text("uuid")?), Some(f.text("password")?))
+            };
             OutboundSettings::Tuic {
-                version: 5,
-                uuid: Some(f.text("uuid")?),
-                password: Some(f.text("password")?),
-                token: None,
+                version,
+                uuid,
+                password,
+                token,
                 congestion_control: f
                     .optional("congestion-controller")?
                     .unwrap_or_else(|| "cubic".into()),
@@ -599,9 +611,12 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
         return Err(error(format!("{}.port", f.path), "port must be nonzero"));
     }
     let server = f.text("server")?;
-    let udp = f
-        .optional("udp")?
-        .unwrap_or(matches!(kind.as_str(), "hysteria2" | "tuic" | "masque" | "juicity"));
+    let tuic_v4 = matches!(&settings, OutboundSettings::Tuic { version: 4, .. });
+    let udp = f.optional("udp")?.unwrap_or(!tuic_v4
+        && matches!(kind.as_str(), "hysteria2" | "tuic" | "masque" | "juicity"));
+    if tuic_v4 && udp {
+        return Err(error(format!("{}.udp", f.path), "TUIC v4 supports only TCP"));
+    }
     if kind == "ssh" && udp {
         return Err(error(format!("{}.udp", f.path), "SSH supports only TCP"));
     }

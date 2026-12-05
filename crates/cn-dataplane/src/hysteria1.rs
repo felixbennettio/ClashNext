@@ -1,5 +1,6 @@
 //! Hysteria 1 TCP on the protocol v3 QUIC control and request streams.
 
+mod quic;
 mod udp;
 pub(crate) use udp::Hysteria1Udp;
 
@@ -130,7 +131,12 @@ impl Hysteria1Upstream {
             .max_concurrent_uni_streams(0u32.into())
             .datagram_receive_buffer_size(node.udp.then_some(128 * 1024))
             .datagram_send_buffer_size(if node.udp { 128 * 1024 } else { 0 });
-        let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+        let crypto = Arc::new(crypto);
+        let mut config = if node.udp {
+            quinn::ClientConfig::new(Arc::new(quic::LegacyDatagrams(crypto)))
+        } else {
+            quinn::ClientConfig::new(crypto)
+        };
         config.transport_config(Arc::new(transport));
         Ok(Self {
             endpoint,

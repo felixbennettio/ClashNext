@@ -134,8 +134,7 @@ async fn streamed_capsules_and_authentication_status() {
             stream.send_data(Bytes::from_static(&[0])).await.unwrap();
             stream.send_data(Bytes::from_static(&[9, 0])).await.unwrap();
             stream.send_data(Bytes::from_static(PONG)).await.unwrap();
-            let (conn, mut refused) = accept(&peer, false, "%3A%3A1", "wrong-token", 407).await;
-            refused.finish().await.unwrap();
+            let (conn, _refused) = accept(&peer, false, "%3A%3A1", "wrong-token", 407).await;
             let _ = conn.closed().await;
         };
         let client = async {
@@ -144,7 +143,7 @@ async fn streamed_capsules_and_authentication_status() {
                 port: 53,
             };
             for (token, accepted) in [(TOKEN, true), ("wrong-token", false)] {
-                let config = cn_ir::import_clash_yaml(&profile(port, token)).unwrap();
+                let config = cn_ir::clash::import_clash_yaml(&profile(port, token)).unwrap();
                 let upstream = MasqueUpstream::from_node(
                     config.find_node("edge").unwrap(),
                     &chain.root_store(),

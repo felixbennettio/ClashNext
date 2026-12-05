@@ -35,3 +35,5 @@ jobs:
           python -m pip install paramiko==4.0.0
           python -I .github/scripts/ssh_proxy.py
           python -I .github/scripts/vmess_singbox_peer.py
+          python -I .github/scripts/vless_xray_peer.py
+          python -I .github/scripts/shadowtls_singbox_peer.py

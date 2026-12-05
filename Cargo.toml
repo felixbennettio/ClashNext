@@ -69,6 +69,10 @@ cn-dataplane = { path = "crates/cn-dataplane" }
 cn-sync = { path = "crates/cn-sync" }
 cn-ffi = { path = "crates/cn-ffi" }
 
+[patch.crates-io]
+# Includes upstream RFC 9484 protocol registration while h3 0.0.8 is current.
+h3 = { git = "https://github.com/hyperium/h3", rev = "0e54a16df76102809ad99b03663b559dfc203917" }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

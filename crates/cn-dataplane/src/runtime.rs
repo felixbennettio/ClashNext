@@ -22,7 +22,7 @@ use crate::{
     },
     vless_udp::VlessUdp,
     vmess::VmessUdp,
-    wg_outbound::{OuterSocket, WireGuardUdp},
+    wg_outbound::{OuterSocket, TunnelUdp},
     Host, Reply, Request,
 };
 use arc_swap::ArcSwap;
@@ -82,7 +82,7 @@ pub(crate) enum UdpFlowTransport {
     },
     Trojan(TrojanUdpSession),
     Proxy(ProxyUdpSession),
-    WireGuard(WireGuardUdp),
+    Tunnel(TunnelUdp),
 }
 
 pub(crate) enum ProxyUdpSession {
@@ -737,7 +737,7 @@ impl ProxyRuntime {
             let started = Instant::now();
             let opened = async {
                 if let RouteAction::WireGuard(upstream, _) = action {
-                    let remote = self.resolve_wireguard_target(target, destination).await?;
+                    let remote = self.resolve_ip_tunnel_target(target, destination).await?;
                     let outer = self.open_wireguard_outer(policy, endpoint, hop_num);
                     let stream = upstream.connect_tcp(remote, outer).await?;
                     return Ok((stream, None, Vec::new()));
@@ -758,8 +758,16 @@ impl ProxyRuntime {
                     let (stream, local_addr) = upstream.connect(target).await?;
                     return Ok((stream, local_addr, Vec::new()));
                 }
-                if matches!(action, RouteAction::Masque(_)) {
-                    return Err(DialFailure { reply: Reply::CommandNotSupported, kind: FailureKind::ProtocolError });
+                if let RouteAction::Masque(upstream) = action {
+                    if !upstream.is_connect_ip() {
+                        return Err(DialFailure {
+                            reply: Reply::CommandNotSupported,
+                            kind: FailureKind::ProtocolError,
+                        });
+                    }
+                    let remote = self.resolve_ip_tunnel_target(target, destination).await?;
+                    let stream = upstream.connect_ip_tcp(remote).await?;
+                    return Ok((stream, None, Vec::new()));
                 }
                 if matches!(action, RouteAction::ShadowTls(_)) {
                     return Err(DialFailure::protocol());
@@ -920,7 +928,7 @@ impl ProxyRuntime {
         }
     }
 
-    async fn resolve_wireguard_target(
+    async fn resolve_ip_tunnel_target(
         &self,
         target: TargetAddr<'_>,
         destination: Option<IpAddr>,
@@ -1064,7 +1072,12 @@ impl ProxyRuntime {
                     let session = upstream.open_udp_over_stream(stream, &target).await?;
                     Ok((UdpFlowTransport::Proxy(ProxyUdpSession::Vmess(session)), leases))
                 }
-                RouteAction::Masque(upstream) => {
+                RouteAction::Masque(upstream) if upstream.supports_udp() => {
+                    if upstream.is_connect_ip() {
+                        let remote = self.resolve_ip_tunnel_target(target, destination).await?;
+                        let session = upstream.connect_ip_udp(remote).await?;
+                        return Ok((UdpFlowTransport::Tunnel(session), Vec::new()));
+                    }
                     let session = upstream.open_udp(target).await?;
                     Ok((UdpFlowTransport::Proxy(ProxyUdpSession::Masque(session)), Vec::new()))
                 }
@@ -1084,11 +1097,11 @@ impl ProxyRuntime {
                     Ok((UdpFlowTransport::Proxy(ProxyUdpSession::Tuic(session)), Vec::new()))
                 }
                 RouteAction::WireGuard(upstream, _) if upstream.udp_enabled() => {
-                    let remote = self.resolve_wireguard_target(target, destination).await?;
+                    let remote = self.resolve_ip_tunnel_target(target, destination).await?;
                     let outer =
                         self.open_wireguard_outer(policy, upstream.upstream_endpoint(), hop_num);
                     let session = upstream.connect_udp(remote, outer).await?;
-                    Ok((UdpFlowTransport::WireGuard(session), Vec::new()))
+                    Ok((UdpFlowTransport::Tunnel(session), Vec::new()))
                 }
                 _ => Err(DialFailure {
                     reply: Reply::CommandNotSupported,
@@ -1456,8 +1469,8 @@ impl ProxyRuntime {
                             .open_udp_proxy_transport(&policy, action, target_addr, destination, 1)
                             .await?;
                         match transport {
-                            UdpFlowTransport::WireGuard(session) => {
-                                send_wireguard_datagram(&session, payload).await?;
+                            UdpFlowTransport::Tunnel(session) => {
+                                send_tunnel_datagram(&session, payload).await?;
                                 let mut buf = vec![0; 65_535];
                                 let n = session.recv(&mut buf).await.map_err(transport_io_failure)?;
                                 buf.truncate(n);
@@ -1514,8 +1527,8 @@ fn outer_timed_out() -> DialFailure {
     }
 }
 
-pub(crate) async fn send_wireguard_datagram(
-    session: &WireGuardUdp,
+pub(crate) async fn send_tunnel_datagram(
+    session: &TunnelUdp,
     payload: &[u8],
 ) -> Result<(), DialFailure> {
     let sent = session.send(payload).await.map_err(|error| {
@@ -1623,10 +1636,10 @@ async fn pump_wireguard_outer(
                 result = download => result,
             }
         }
-        WireGuardOuterTransport::Proxy(UdpFlowTransport::WireGuard(session)) => {
+        WireGuardOuterTransport::Proxy(UdpFlowTransport::Tunnel(session)) => {
             let upload = async {
                 while let Some(payload) = input.recv().await {
-                    timeout(WG_OUTER_IO_TIMEOUT, send_wireguard_datagram(&session, &payload))
+                    timeout(WG_OUTER_IO_TIMEOUT, send_tunnel_datagram(&session, &payload))
                         .await
                         .map_err(|_| outer_timed_out())??;
                 }
@@ -1728,10 +1741,10 @@ rules: ['MATCH,mesh']
             };
             let cipher = ShadowsocksCipher::Aes128Gcm;
             let first_flow = runtime.open_udp_flow(request(), 30001, wait).await.unwrap();
-            let UdpFlowTransport::WireGuard(first_session) = first_flow.transport else {
+            let UdpFlowTransport::Tunnel(first_session) = first_flow.transport else {
                 panic!("expected a WireGuard flow");
             };
-            send_wireguard_datagram(&first_session, b"first").await.unwrap();
+            send_tunnel_datagram(&first_session, b"first").await.unwrap();
             let first_target = accept_shadowsocks_udp_echo_once(&first, cipher, "test", b"")
                 .await
                 .unwrap();
@@ -1739,10 +1752,10 @@ rules: ['MATCH,mesh']
 
             runtime.select_group("relays", "second").unwrap();
             let second_flow = runtime.open_udp_flow(request(), 30002, wait).await.unwrap();
-            let UdpFlowTransport::WireGuard(second_session) = second_flow.transport else {
+            let UdpFlowTransport::Tunnel(second_session) = second_flow.transport else {
                 panic!("expected a WireGuard flow");
             };
-            send_wireguard_datagram(&second_session, b"second").await.unwrap();
+            send_tunnel_datagram(&second_session, b"second").await.unwrap();
             let second_target = accept_shadowsocks_udp_echo_once(&second, cipher, "test", b"")
                 .await
                 .unwrap();

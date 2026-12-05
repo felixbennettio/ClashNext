@@ -540,7 +540,7 @@ impl RouteAction {
             Self::Vmess(u) => u.supports_udp(),
             Self::Vless(u) => u.supports_udp(),
             Self::Hysteria2(u) => u.udp_enabled(),
-            Self::Masque(_) => true,
+            Self::Masque(upstream) => upstream.supports_udp(),
             Self::Tuic(u) => u.supports_udp(),
             Self::AnyTls(u) => u.supports_udp(),
             Self::ShadowTls(_) => false,

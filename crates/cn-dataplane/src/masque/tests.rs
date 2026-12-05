@@ -25,16 +25,34 @@ fn profile(port: u16, token: &str) -> String {
     format!("proxies:\n  - name: edge\n    type: masque\n    server: 127.0.0.1\n    port: {port}\n    endpoint-url: 'https://{HOST}:{port}{PATH}/{{target_host}}/{{target_port}}/'\n    auth-token: {token}\nrules: ['MATCH,edge']\n")
 }
 
+type ServerStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+
 async fn accept(
     peer: &Endpoint,
     datagrams: bool,
     expected_target: &str,
     expected_token: &str,
     status: u16,
-) -> (
-    quinn::Connection,
-    h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
-) {
+) -> (quinn::Connection, ServerStream) {
+    accept_request(
+        peer,
+        datagrams,
+        Protocol::CONNECT_UDP,
+        &format!("{PATH}/{expected_target}/53/"),
+        expected_token,
+        status,
+    )
+    .await
+}
+
+async fn accept_request(
+    peer: &Endpoint,
+    datagrams: bool,
+    protocol: Protocol,
+    expected_path: &str,
+    expected_token: &str,
+    status: u16,
+) -> (quinn::Connection, ServerStream) {
     let conn = peer.accept().await.unwrap().await.unwrap();
     let mut h3: h3::server::Connection<_, Bytes> = h3::server::builder()
         .enable_extended_connect(true)
@@ -45,16 +63,10 @@ async fn accept(
     let resolver = h3.accept().await.unwrap().unwrap();
     let (request, mut stream) = resolver.resolve_request().await.unwrap();
     assert_eq!(request.method(), Method::CONNECT);
-    assert_eq!(
-        request.extensions().get::<Protocol>(),
-        Some(&Protocol::CONNECT_UDP)
-    );
+    assert_eq!(request.extensions().get::<Protocol>(), Some(&protocol));
     assert_eq!(request.uri().scheme_str(), Some("https"));
     assert_eq!(request.uri().host(), Some(HOST));
-    assert_eq!(
-        request.uri().path(),
-        format!("{PATH}/{expected_target}/53/")
-    );
+    assert_eq!(request.uri().path(), expected_path);
     assert_eq!(request.headers()[CAPSULE_PROTOCOL], "?1");
     assert_eq!(
         request.headers()[http::header::PROXY_AUTHORIZATION],
@@ -208,3 +220,5 @@ async fn cli_proxy_forwards_masque_connect_udp() {
     .await
     .unwrap();
 }
+
+mod connect_ip;

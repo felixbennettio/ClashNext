@@ -6,6 +6,7 @@ use crate::{
     shadowtls::ShadowTls,
     hysteria2::Hysteria2Upstream,
     masque::MasqueUpstream,
+    juicity::JuicityUpstream,
     tuic::TuicUpstream,
     protocols::{
         bind_udp_matching, encode_socks5_target, parse_node_endpoint, udp_reply_payload_offset,
@@ -498,6 +499,7 @@ pub(crate) enum RouteAction {
     Hysteria2(Hysteria2Upstream),
     Masque(MasqueUpstream),
     Tuic(TuicUpstream),
+    Juicity(JuicityUpstream),
     AnyTls(AnyTlsUpstream),
     ShadowTls(ShadowTls),
     WireGuard(WireGuardOutbound, Option<Arc<OutboundNode>>),
@@ -519,6 +521,7 @@ impl RouteAction {
             Self::Hysteria2(u) => Some(u.upstream_endpoint()),
             Self::Masque(u) => Some(u.upstream_endpoint()),
             Self::Tuic(u) => Some(u.upstream_endpoint()),
+            Self::Juicity(u) => Some(u.upstream_endpoint()),
             Self::AnyTls(u) => Some(u.upstream_endpoint()),
             Self::ShadowTls(u) => Some(u.upstream_endpoint()),
             Self::WireGuard(u, _) => Some(u.upstream_endpoint()),
@@ -542,6 +545,7 @@ impl RouteAction {
             Self::Hysteria2(u) => u.udp_enabled(),
             Self::Masque(upstream) => upstream.supports_udp(),
             Self::Tuic(u) => u.supports_udp(),
+            Self::Juicity(u) => u.supports_udp(),
             Self::AnyTls(u) => u.supports_udp(),
             Self::ShadowTls(_) => false,
             Self::WireGuard(u, _) => u.udp_enabled(),
@@ -583,6 +587,7 @@ impl fmt::Debug for RouteAction {
                 .field(u.upstream_endpoint())
                 .finish(),
             Self::Tuic(u) => f.debug_tuple("TUIC").field(u.upstream_endpoint()).finish(),
+            Self::Juicity(u) => f.debug_tuple("JUICITY").field(u.upstream_endpoint()).finish(),
             Self::Masque(u) => f.debug_tuple("MASQUE").field(u.upstream_endpoint()).finish(),
             Self::ShadowTls(u) => f.debug_tuple("ShadowTLS").field(u.upstream_endpoint()).finish(),
             Self::AnyTls(u) => f
@@ -1088,6 +1093,7 @@ impl OutboundTable {
                 RouteAction::Hysteria2(_) => "Hysteria2",
                 RouteAction::Masque(_) => "MASQUE",
                 RouteAction::Tuic(_) => "TUIC",
+                RouteAction::Juicity(_) => "JUICITY",
                 RouteAction::AnyTls(_) => "AnyTLS",
                 RouteAction::ShadowTls(_) => "ShadowTLS",
                 RouteAction::WireGuard(..) => "WireGuard",
@@ -1537,6 +1543,7 @@ fn compile_node(node: &OutboundNode, roots: &RootCertStore) -> Result<RouteActio
             Hysteria2Upstream::from_node(node, roots)?,
         )),
         OutboundSettings::Tuic { .. } => Ok(RouteAction::Tuic(TuicUpstream::from_node(node, roots)?)),
+        OutboundSettings::Juicity { .. } => Ok(RouteAction::Juicity(JuicityUpstream::from_node(node, roots)?)),
         OutboundSettings::AnyTls { .. } => {
             Ok(RouteAction::AnyTls(AnyTlsUpstream::from_node(node, roots)?))
         }

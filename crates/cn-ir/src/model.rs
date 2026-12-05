@@ -368,6 +368,8 @@ pub enum OutboundSettings {
         password: String,
         #[serde(default = "default_bbr")]
         congestion_control: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pinned_certchain_sha256: Option<String>,
     },
     Masque {
         endpoint_url: String,
@@ -588,6 +590,7 @@ impl OutboundNode {
             | OutboundSettings::Trojan { .. }
             | OutboundSettings::Hysteria2 { .. }
             | OutboundSettings::Tuic { version: 5, .. }
+            | OutboundSettings::Juicity { .. }
             | OutboundSettings::AnyTls { .. }
             | OutboundSettings::WireGuard { .. }
             | OutboundSettings::Tailscale { .. } => EngineTier::RustNative,
@@ -623,7 +626,6 @@ impl OutboundNode {
             | OutboundSettings::ShadowTls { .. }
             | OutboundSettings::NaiveProxy { .. }
             | OutboundSettings::Mieru { .. }
-            | OutboundSettings::Juicity { .. }
             | OutboundSettings::Masque { .. } => EngineTier::BridgeProvider,
         }
     }

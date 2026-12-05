@@ -518,6 +518,23 @@ enum HttpHeaderValues {
     Multiple(Vec<String>),
 }
 
+fn parse_singbox_http_headers(
+    transport: &mut JsonFields,
+) -> ImportResult<BTreeMap<String, Vec<String>>> {
+    Ok(transport
+        .optional::<BTreeMap<String, HttpHeaderValues>>("headers")?
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(name, values)| {
+            let values = match values {
+                HttpHeaderValues::Single(value) => vec![value],
+                HttpHeaderValues::Multiple(values) => values,
+            };
+            (name, values)
+        })
+        .collect())
+}
+
 fn parse_singbox_transport(
     f: &mut JsonFields,
     tls: Option<&TlsOpts>,
@@ -554,20 +571,6 @@ fn parse_singbox_transport(
             if hosts.is_empty() {
                 hosts.push("www.example.com".into());
             }
-            let headers = tr
-                .optional::<BTreeMap<String, HttpHeaderValues>>("headers")?
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(name, values)| {
-                    (
-                        name,
-                        match values {
-                            HttpHeaderValues::Single(value) => vec![value],
-                            HttpHeaderValues::Multiple(values) => values,
-                        },
-                    )
-                })
-                .collect();
             TransportOpts::H2 {
                 path: tr
                     .optional::<String>("path")?
@@ -584,7 +587,7 @@ fn parse_singbox_transport(
                 method: tr
                     .optional::<String>("method")?
                     .filter(|method| !method.is_empty()),
-                headers,
+                headers: parse_singbox_http_headers(&mut tr)?,
             }
         }
         "grpc" => TransportOpts::Grpc {
@@ -593,6 +596,7 @@ fn parse_singbox_transport(
         "httpupgrade" => TransportOpts::HttpUpgrade {
             path: tr.optional::<String>("path")?.unwrap_or_else(|| "/".into()),
             host: tr.optional::<String>("host")?,
+            headers: parse_singbox_http_headers(&mut tr)?,
         },
         _ => {
             return Err(import_err(
@@ -1703,12 +1707,15 @@ fn export_singbox_transport(
                 json!({ "type": "grpc", "service_name": service_name }),
             ))
         }
-        TransportOpts::HttpUpgrade { path, host } => {
+        TransportOpts::HttpUpgrade { path, host, headers } => {
             let mut m = Map::new();
             m.insert("type".into(), Value::String("httpupgrade".into()));
             m.insert("path".into(), Value::String(path.clone()));
             if let Some(h) = host {
                 m.insert("host".into(), Value::String(h.clone()));
+            }
+            if !headers.is_empty() {
+                m.insert("headers".into(), json!(headers));
             }
             Ok(Some(Value::Object(m)))
         }
@@ -1821,6 +1828,36 @@ fn export_singbox_rule(rule: &RuleSpec, index: usize) -> Result<Value, ExportErr
 mod tests {
     use super::*;
     use crate::{clash::import_clash_yaml, export::export_clash_yaml};
+
+    #[test]
+    fn singbox_httpupgrade_preserves_path_host_and_headers() {
+        let json = json!({"outbounds": [{
+            "type": "trojan", "tag": "edge", "server": "192.0.2.1", "server_port": 443,
+            "password": "fixture", "tls": {"enabled": true, "server_name": "tls.example.org"},
+            "transport": {"type": "httpupgrade", "path": "/peer%2Fname?source=ci",
+                "host": "tunnel.example.org",
+                "headers": {"X-First": "single", "X-Second": ["first", "second"]}}
+        }]});
+        let profile = import_singbox_json(&json.to_string()).unwrap();
+        let node = profile.find_node("edge").unwrap();
+        let OutboundSettings::Trojan { transport, .. } = &node.settings else {
+            panic!("expected a Trojan outbound");
+        };
+        let expected_headers = BTreeMap::from([
+            ("X-First".into(), vec!["single".into()]),
+            ("X-Second".into(), vec!["first".into(), "second".into()]),
+        ]);
+        assert_eq!(
+            transport,
+            &TransportOpts::HttpUpgrade {
+                path: "/peer%2Fname?source=ci".into(),
+                host: Some("tunnel.example.org".into()),
+                headers: expected_headers,
+            }
+        );
+        let exported = export_singbox_json(&profile).unwrap();
+        assert_eq!(import_singbox_json(&exported).unwrap(), profile);
+    }
 
     fn shadowtls_singbox_outbound() -> Value {
         json!({

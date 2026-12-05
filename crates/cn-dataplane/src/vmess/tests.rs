@@ -344,7 +344,7 @@ async fn rejects_bad_headers_chunks_and_truncation() {
         key: [0x66; 16],
         iv: [0x55; 16],
     };
-    let (response, header) = peer_response(request, 0x42);
+    let (response, header) = peer_response(request, 0x42, 0);
     let security = Security::AesGcm;
     let mut chunk = Vec::new();
     ChunkCodec::new(response, security)
@@ -358,7 +358,12 @@ async fn rejects_bad_headers_chunks_and_truncation() {
         (header.clone(), Some(3), io::ErrorKind::InvalidData),
         (header.clone(), Some(21), io::ErrorKind::InvalidData),
         (
-            peer_response(request, 0x41).1,
+            peer_response(request, 0x41, 0).1,
+            None,
+            io::ErrorKind::InvalidData,
+        ),
+        (
+            peer_response(request, 0x42, 0x80).1,
             None,
             io::ErrorKind::InvalidData,
         ),

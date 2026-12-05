@@ -5,6 +5,7 @@ use crate::{
     anytls::AnyTlsUpstream,
     shadowtls::ShadowTls,
     hysteria2::Hysteria2Upstream,
+    masque::MasqueUpstream,
     tuic::TuicUpstream,
     protocols::{
         bind_udp_matching, encode_socks5_target, parse_node_endpoint, udp_reply_payload_offset,
@@ -495,6 +496,7 @@ pub(crate) enum RouteAction {
     Vless(VlessUpstream),
     Vmess(VmessUpstream),
     Hysteria2(Hysteria2Upstream),
+    Masque(MasqueUpstream),
     Tuic(TuicUpstream),
     AnyTls(AnyTlsUpstream),
     ShadowTls(ShadowTls),
@@ -515,6 +517,7 @@ impl RouteAction {
             Self::Vless(u) => Some(u.upstream_endpoint()),
             Self::Vmess(u) => Some(u.upstream_endpoint()),
             Self::Hysteria2(u) => Some(u.upstream_endpoint()),
+            Self::Masque(u) => Some(u.upstream_endpoint()),
             Self::Tuic(u) => Some(u.upstream_endpoint()),
             Self::AnyTls(u) => Some(u.upstream_endpoint()),
             Self::ShadowTls(u) => Some(u.upstream_endpoint()),
@@ -537,6 +540,7 @@ impl RouteAction {
             Self::Vmess(u) => u.supports_udp(),
             Self::Vless(u) => u.supports_udp(),
             Self::Hysteria2(u) => u.udp_enabled(),
+            Self::Masque(_) => true,
             Self::Tuic(u) => u.supports_udp(),
             Self::AnyTls(u) => u.supports_udp(),
             Self::ShadowTls(_) => false,
@@ -579,6 +583,7 @@ impl fmt::Debug for RouteAction {
                 .field(u.upstream_endpoint())
                 .finish(),
             Self::Tuic(u) => f.debug_tuple("TUIC").field(u.upstream_endpoint()).finish(),
+            Self::Masque(u) => f.debug_tuple("MASQUE").field(u.upstream_endpoint()).finish(),
             Self::ShadowTls(u) => f.debug_tuple("ShadowTLS").field(u.upstream_endpoint()).finish(),
             Self::AnyTls(u) => f
                 .debug_tuple("AnyTLS")
@@ -1081,6 +1086,7 @@ impl OutboundTable {
                 RouteAction::Vless(_) => "Vless",
                 RouteAction::Vmess(_) => "Vmess",
                 RouteAction::Hysteria2(_) => "Hysteria2",
+                RouteAction::Masque(_) => "MASQUE",
                 RouteAction::Tuic(_) => "TUIC",
                 RouteAction::AnyTls(_) => "AnyTLS",
                 RouteAction::ShadowTls(_) => "ShadowTLS",
@@ -1526,6 +1532,7 @@ fn compile_node(node: &OutboundNode, roots: &RootCertStore) -> Result<RouteActio
         OutboundSettings::Vmess { .. } => {
             Ok(RouteAction::Vmess(VmessUpstream::from_node(node, roots)?))
         }
+        OutboundSettings::Masque { .. } => Ok(RouteAction::Masque(MasqueUpstream::from_node(node, roots)?)),
         OutboundSettings::Hysteria2 { .. } => Ok(RouteAction::Hysteria2(
             Hysteria2Upstream::from_node(node, roots)?,
         )),

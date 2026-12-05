@@ -448,3 +448,110 @@ fn grpc_preserves_clash_custom_path() {
             if service_name == "peer"
     ));
 }
+
+#[test]
+fn masque_round_trips_settings_defaults_and_tls_sni() {
+    use crate::{export::export_clash_yaml, singbox::export_singbox_json};
+
+    let profile = import_clash_yaml(
+        r#"
+proxies:
+  - name: masque-explicit
+    type: masque
+    server: '2001:db8::1'
+    port: 8443
+    endpoint-url: https://masque.example/.well-known/masque/ip/
+    connect-ip: true
+    auth-token: masque-fixture-token
+    udp: false
+    tls: true
+    servername: tls.example
+  - name: masque-defaults
+    type: masque
+    server: 192.0.2.1
+    port: 443
+    endpoint-url: https://masque.example/.well-known/masque/udp/{target_host}/{target_port}/
+"#,
+    )
+    .unwrap();
+
+    let defaults = profile.find_node("masque-defaults").unwrap();
+    assert_eq!(defaults.server, "192.0.2.1");
+    assert_eq!(defaults.port, 443);
+    assert!(defaults.udp);
+    assert!(defaults.tls.as_ref().is_some_and(|tls| tls.enabled));
+    assert!(matches!(
+        &defaults.settings,
+        OutboundSettings::Masque { endpoint_url, connect_ip: false, auth_token: None }
+            if endpoint_url == "https://masque.example/.well-known/masque/udp/{target_host}/{target_port}/"
+    ));
+
+    let explicit = profile.find_node("masque-explicit").unwrap();
+    assert_eq!(explicit.server, "2001:db8::1");
+    assert_eq!(explicit.port, 8443);
+    assert!(!explicit.udp);
+    let tls = explicit.tls.as_ref().unwrap();
+    assert!(tls.enabled);
+    assert_eq!(tls.sni.as_deref(), Some("tls.example"));
+    assert!(matches!(
+        &explicit.settings,
+        OutboundSettings::Masque { endpoint_url, connect_ip: true, auth_token: Some(token) }
+            if endpoint_url == "https://masque.example/.well-known/masque/ip/"
+                && token == "masque-fixture-token"
+    ));
+
+    let exported = export_clash_yaml(&profile).unwrap();
+    assert!(exported.contains("type: masque"));
+    assert!(exported.contains("endpoint-url:"));
+    assert!(exported.contains("connect-ip: true"));
+    assert!(exported.contains("auth-token:"));
+    assert!(exported.contains("udp: false"));
+    assert!(exported.contains("sni: tls.example"));
+    let restored = import_clash_yaml(&exported).unwrap();
+    assert_eq!(restored.find_node("masque-defaults"), Some(defaults));
+    assert_eq!(restored.find_node("masque-explicit"), Some(explicit));
+
+    let error = export_singbox_json(&profile).unwrap_err();
+    assert_eq!(error.path, "nodes[2].type");
+    assert!(!error.to_string().contains("masque-fixture-token"));
+}
+
+#[test]
+fn masque_field_errors_redact_values() {
+    let base = "proxies:\n  - name: edge\n    type: masque\n    server: 192.0.2.1\n    port: 443\n";
+    for (options, field) in [
+        ("    auth-token: private-fixture\n", "endpoint-url"),
+        (
+            "    endpoint-url: ' '\n    auth-token: private-fixture\n",
+            "endpoint-url",
+        ),
+        (
+            "    endpoint-url: {value: private-fixture}\n",
+            "endpoint-url",
+        ),
+        (
+            "    endpoint-url: https://masque.example/\n    connect-ip: private-fixture\n",
+            "connect-ip",
+        ),
+        (
+            "    endpoint-url: https://masque.example/\n    auth-token: {value: private-fixture}\n",
+            "auth-token",
+        ),
+    ] {
+        let error = import_clash_yaml(&format!("{base}{options}")).unwrap_err();
+        assert_eq!(error.path, format!("proxies[0].{field}"));
+        assert!(!error.to_string().contains("private-fixture"));
+    }
+
+    let mut profile = import_clash_yaml(&format!(
+        "{base}    endpoint-url: https://masque.example/\n    auth-token: private-fixture\n"
+    ))
+    .unwrap();
+    let OutboundSettings::Masque { endpoint_url, .. } = &mut profile.nodes[2].settings else {
+        panic!("expected MASQUE settings");
+    };
+    endpoint_url.clear();
+    let error = crate::export::export_clash_yaml(&profile).unwrap_err();
+    assert_eq!(error.path, "proxies[0].endpoint-url");
+    assert!(!error.to_string().contains("private-fixture"));
+}

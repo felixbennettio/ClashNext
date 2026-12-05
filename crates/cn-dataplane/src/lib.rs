@@ -17,6 +17,7 @@ pub mod controller;
 mod grpc;
 mod http2;
 mod hysteria2;
+mod masque;
 pub mod outbound;
 pub mod packet;
 pub mod prober;

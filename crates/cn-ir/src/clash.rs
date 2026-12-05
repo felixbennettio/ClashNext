@@ -513,6 +513,11 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
                 zero_rtt: f.optional("reduce-rtt")?.unwrap_or(false),
             }
         }
+        "masque" => OutboundSettings::Masque {
+            endpoint_url: f.text("endpoint-url")?,
+            connect_ip: f.optional("connect-ip")?.unwrap_or(false),
+            auth_token: f.optional("auth-token")?,
+        },
         _ => {
             return Err(error(
                 format!("{}.type", f.path),
@@ -536,7 +541,7 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
             }
             t
         }
-        "trojan" | "hysteria2" | "tuic" => tls(&mut f, true)?,
+        "trojan" | "hysteria2" | "tuic" | "masque" => tls(&mut f, true)?,
         "http" | "socks5" | "vmess" | "vless" => tls(&mut f, false)?,
         _ => None,
     };
@@ -547,7 +552,7 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
     let server = f.text("server")?;
     let udp = f
         .optional("udp")?
-        .unwrap_or(matches!(kind.as_str(), "hysteria2" | "tuic"));
+        .unwrap_or(matches!(kind.as_str(), "hysteria2" | "tuic" | "masque"));
     if kind == "ssh" && udp {
         return Err(error(format!("{}.udp", f.path), "SSH supports only TCP"));
     }

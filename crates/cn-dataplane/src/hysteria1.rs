@@ -1,7 +1,6 @@
 //! Hysteria 1 TCP on the protocol v3 QUIC control and request streams.
 
-mod brutal;
-mod pacing;
+use crate::hysteria_cc::{BrutalConfig, PacedSocket};
 mod quic;
 mod udp;
 pub(crate) use udp::Hysteria1Udp;
@@ -200,9 +199,9 @@ impl Hysteria1Upstream {
             self.hopping.clone(),
         )
         .map_err(|_| DialFailure::general())?;
-        let brutal = brutal::BrutalConfig::new(self.upload_bps);
+        let brutal = BrutalConfig::hysteria1(self.upload_bps);
         let signal = brutal.clone();
-        let socket = pacing::PacedSocket::new(socket, move || signal.pacing_rate());
+        let socket = PacedSocket::new(socket, move || signal.pacing_rate());
         let endpoint = Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
             None,

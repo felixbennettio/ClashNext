@@ -20,6 +20,7 @@ mod grpc;
 mod http2;
 mod hysteria1;
 mod hysteria2;
+mod hysteria_cc;
 mod masque;
 pub mod outbound;
 pub mod packet;

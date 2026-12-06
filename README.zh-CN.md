@@ -10,7 +10,11 @@ ClashNext 使用 Rust 共享路由核心，并为 Apple 和 Android 提供原生
 
 运行 `cn doctor --profile profile.yaml --cnrb rules.cnrb` 解析配置并校验规则文件。若代理启动时指定了 `--control 127.0.0.1:9091`，给 `doctor` 传入相同地址即可读取 Fake-IP 池使用量。`--dns-name` 向分流选定的解析器查询，`--probe-url` 通过 `--node` 指定的出站测量完整 HTTP(S) 请求耗时。直连版可通过 `--bridge-mihomo`、`--bridge-singbox` 或 `--bridge-xray` 读取指定可信程序的版本。
 
-使用 `cn update-rules --manifest manifest.json --public-key "$PUBLIC_KEY_HEX" --state-dir rules-state` 安装签名规则。通过独立渠道获取发布者的 32 字节 Ed25519 公钥。远程 HTTPS 清单使用 `--manifest-url`。持续十秒的磁盘健康检查通过后，JSON 的 `active_path` 给出可供 `cn proxy --cnrb` 启动使用的文件。
+使用 `cn update-rules --manifest manifest.json --public-key "$PUBLIC_KEY_HEX" --state-dir rules-state` 安装签名规则。通过独立渠道获取发布者的 32 字节 Ed25519 公钥。远程 HTTPS 清单使用 `--manifest-url`。请使用仅允许可信进程写入的应用私有目录 `rules-state`。更新器验证签名，随后对已安装的规则槽进行十秒的磁盘健康检查，再提交更新。
+
+首次安装成功后，运行 `cn proxy --profile profile.yaml --rule-state-dir rules-state`。后续 `update-rules` 命令继续使用同一目录。代理每秒轮询一次，校验已提交规则的 CNRB 摘要，并逐条检查目标是否存在于配置编译出的出站表中。通过检查后，新连接使用新规则，已建立的 TCP 连接继续沿原路径传输。更新失败时，代理保留内存中最后一份可用规则，并将加载错误写入标准错误。若激活中断，事务日志指向上一次已提交的规则槽，下次运行更新器时会修复活动槽标记。启动代理时必须有可读且与配置兼容的已提交规则，且能获取更新锁。
+
+热更新模式与 `--cnrb`、可重载配置的控制器（`--control`、`--http-controller`）以及直连版的桥接或 `--tail-control` 辅助程序互斥。`--cnrb` 适用于独立的只读规则文件；更新器会循环使用两个规则槽。
 
 ## macOS 桌面 GUI 概念预览
 

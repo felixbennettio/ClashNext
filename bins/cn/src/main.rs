@@ -155,6 +155,10 @@ struct Proxy {
     /// Optional memory-mapped `CNRB` v1 binary rule blob overriding `profile.rules`.
     #[arg(long)]
     cnrb: Option<PathBuf>,
+    /// Follow committed signed CNRB updates in this app-private update-rules state directory.
+    #[arg(long, conflicts_with_all = ["cnrb", "control", "http_controller"])]
+    #[cfg_attr(feature = "direct_edition", arg(conflicts_with_all = ["bridge_mihomo", "bridge_xray", "tail_control"]))]
+    rule_state_dir: Option<PathBuf>,
     /// Loopback bind address; defaults to 127.0.0.1:<mixed-port>.
     #[arg(long)]
     listen: Option<SocketAddr>,
@@ -516,6 +520,16 @@ fn run() -> Result<Option<Value>, String> {
                 .map_err(|e| e.to_string())?
                 .block_on(async {
                     let native_runtime = || {
+                        if let Some(dir) = &args.rule_state_dir {
+                            let rules =
+                                cn_updater::read_committed_rules(dir).map_err(io::Error::other)?;
+                            return ProxyRuntime::from_profile_and_rules_with_roots(
+                                &ir,
+                                rules,
+                                roots.clone(),
+                            )
+                            .map_err(io::Error::other);
+                        }
                         match &args.cnrb {
                             Some(path) => ProxyRuntime::from_profile_and_cnrb_mmap_with_roots(
                                 &ir,
@@ -685,6 +699,9 @@ fn run() -> Result<Option<Value>, String> {
                             tokio::spawn(async move {
                                 let _ = http_srv.serve(std::future::pending()).await;
                             });
+                        }
+                        if let Some(dir) = &args.rule_state_dir {
+                            tokio::spawn(update_rules::follow(dir.clone(), Arc::clone(&runtime)));
                         }
                         if args.health_check_interval_secs > 0 {
                             runtime.spawn_health_prober(

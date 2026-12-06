@@ -50,7 +50,11 @@ cn sync pull --output profile.yaml --target https://sync.example.org/vault --pas
 
 Run `cn doctor --profile profile.yaml --cnrb rules.cnrb` to parse the profile and verify the compiled rules. Pass `--control 127.0.0.1:9091` to read Fake-IP usage from a proxy started with the same `--control` address. `--dns-name` queries the selected resolver. `--probe-url` measures a complete HTTP(S) probe through the selected `--node`. Direct-edition builds accept a trusted engine path with `--bridge-mihomo`, `--bridge-singbox` or `--bridge-xray` to read its version.
 
-Install a publisher's signed CNRB with `cn update-rules --manifest manifest.json --public-key "$PUBLIC_KEY_HEX" --state-dir rules-state`. Obtain the 32-byte Ed25519 public key separately from the publisher. For HTTPS, replace `--manifest` with `--manifest-url`. The JSON result gives the installed `active_path` after ten seconds of on-disk health checks. Supply this path to `cn proxy --cnrb` when starting the proxy.
+Install a publisher's signed CNRB with `cn update-rules --manifest manifest.json --public-key "$PUBLIC_KEY_HEX" --state-dir rules-state`. Obtain the 32-byte Ed25519 public key separately from the publisher. For HTTPS, replace `--manifest` with `--manifest-url`. Use an app-private `rules-state` directory writable only by trusted processes. The updater verifies the signature and observes the installed slot for ten seconds before committing it.
+
+After the first successful install, run `cn proxy --profile profile.yaml --rule-state-dir rules-state`. Use the same directory for subsequent `update-rules` calls. The proxy polls once per second and applies a committed table to new connections after checking its CNRB digest and every target against the profile’s compiled outbounds. Established TCP streams keep their routes. A failed update leaves the last healthy table in memory. The proxy reports load errors on stderr. After an interrupted activation, the journal identifies the previous committed slot and the next updater repairs the selector. Startup requires a readable, compatible committed slot and an available updater lock.
+
+Live rules are exclusive with `--cnrb`, the two profile-reload controllers (`--control`, `--http-controller`), and direct-edition bridge or tail-control helpers. Reserve `--cnrb` for immutable standalone files. Updater slots are reused.
 
 ## Platform concept previews
 

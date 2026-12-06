@@ -16,6 +16,7 @@ use serde_json::value::RawValue;
 use std::path::{Path, PathBuf};
 
 pub use source::Source;
+pub use store::{committed_rules_changed, read_committed_rules};
 
 const MAX_MANIFEST: u64 = 64 * 1024;
 const MAX_ASSET: u64 = 16 * 1024 * 1024;

@@ -276,17 +276,49 @@ impl ProxyRuntime {
         verify_sha256: bool,
         roots: RootCertStore,
     ) -> Result<Arc<Self>, RuntimeError> {
+        let rules = RuleTable::mmap_cnrb(cnrb_path, verify_sha256)?;
+        Self::from_profile_and_rules_with_roots(profile, rules, roots)
+    }
+
+    pub fn from_profile_and_rules_with_roots(
+        profile: &IrProfile,
+        rules: RuleTable,
+        roots: RootCertStore,
+    ) -> Result<Arc<Self>, RuntimeError> {
         if profile.allow_lan {
-            return Err(RuntimeError::Outbound(ConfigError::new(
-                "profile.allow-lan",
-                "allow-lan is not supported; proxy listener must be loopback",
-            )));
+            return Err(ConfigError::new("profile.allow-lan", "proxy requires loopback").into());
         }
-        let rules = Arc::new(RuleTable::mmap_cnrb(cnrb_path, verify_sha256)?);
         let outbounds = Arc::new(OutboundTable::from_all_outbounds_with_roots(
             profile, &roots,
         )?);
-        Ok(Self::new_with_roots(rules, outbounds, roots))
+        Self::validate_rule_targets(&rules, &outbounds)?;
+        Ok(Self::new_with_roots(Arc::new(rules), outbounds, roots))
+    }
+
+    fn validate_rule_targets(
+        rules: &RuleTable,
+        outbounds: &OutboundTable,
+    ) -> Result<(), ConfigError> {
+        for (index, (_, target)) in rules.rule_targets().enumerate() {
+            if !outbounds.has_target(target) {
+                return Err(ConfigError::new(
+                    format!("rules[{index}].target"),
+                    "unknown rule target",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace just the routing rules, preserving the compiled outbounds and active sessions.
+    pub fn reload_rules(&self, rules: RuleTable) -> Result<(), RuntimeError> {
+        // All policy writers serialize on this lock (including group selection).
+        let _guard = self.selections.write();
+        let outbounds = Arc::clone(&self.policy.load().outbounds);
+        Self::validate_rule_targets(&rules, &outbounds)?;
+        self.policy
+            .store(Arc::new(CompiledPolicy::new(Arc::new(rules), outbounds)));
+        Ok(())
     }
 
     pub fn from_profile_with_dns(
@@ -361,6 +393,7 @@ impl ProxyRuntime {
                 profile, &roots,
             )?)
         };
+        Self::validate_rule_targets(&rules, &outbounds)?;
         self.swap_compiled_policy(profile, rules, outbounds)
     }
 

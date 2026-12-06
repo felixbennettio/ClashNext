@@ -1,7 +1,35 @@
 use clap::Args as ClapArgs;
+use cn_dataplane::runtime::ProxyRuntime;
 use cn_updater::{parse_public_key, update_rules, Source};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc, time::Duration};
+
+pub(crate) async fn follow(dir: PathBuf, runtime: Arc<ProxyRuntime>) {
+    let mut last_error = None;
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let dir = dir.clone();
+        let runtime = Arc::clone(&runtime);
+        // Keep disk I/O and CNRB validation off the proxy's single-threaded reactor.
+        let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            if cn_updater::committed_rules_changed(&dir, &runtime.rules())
+                .map_err(|e| format!("{e:#}"))?
+            {
+                let rules = cn_updater::read_committed_rules(&dir).map_err(|e| format!("{e:#}"))?;
+                runtime.reload_rules(rules).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+        .await;
+        let error = result.unwrap_or_else(|e| Err(e.to_string())).err();
+        if error != last_error {
+            if let Some(message) = &error {
+                eprintln!("cn: rule update retained previous rules: {message}");
+            }
+            last_error = error;
+        }
+    }
+}
 
 #[derive(ClapArgs)]
 pub(crate) struct Args {

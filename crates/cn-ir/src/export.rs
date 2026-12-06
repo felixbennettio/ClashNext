@@ -1,7 +1,7 @@
 //! Canonical Clash / Mihomo YAML exporter from [`IrProfile`].
 
 use crate::{
-    clash::{has_mihomo_ws_early_data_query, AMNEZIA_WG_OPTION},
+    clash::{has_mihomo_ws_early_data_query, validate_clash_snell, AMNEZIA_WG_OPTION},
     model::*,
 };
 use serde_yaml::{Mapping, Value};
@@ -467,6 +467,26 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
             put(&mut m, "obfs", obfs.clone());
             if !obfs_param.is_empty() {
                 put(&mut m, "obfs-param", obfs_param.clone());
+            }
+            false
+        }
+        OutboundSettings::Snell {
+            psk,
+            version,
+            obfs,
+            obfs_host,
+        } => {
+            validate_clash_snell(node, &prefix).map_err(|e| ExportError::new(e.path, e.reason))?;
+            put(&mut m, "type", "snell");
+            put(&mut m, "psk", psk.clone());
+            put(&mut m, "version", u64::from(*version));
+            if let Some(mode) = obfs {
+                let mut opts = Mapping::new();
+                put(&mut opts, "mode", mode.clone());
+                if let Some(host) = obfs_host {
+                    put(&mut opts, "host", host.clone());
+                }
+                put(&mut m, "obfs-opts", Value::Mapping(opts));
             }
             false
         }

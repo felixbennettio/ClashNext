@@ -781,8 +781,6 @@ impl CompiledGroup {
 pub struct OutboundTable {
     nodes: HashMap<String, RouteAction>,
     groups: HashMap<String, CompiledGroup>,
-    #[cfg(feature = "direct_edition")]
-    bridge_routes: HashMap<String, Socks5Upstream>,
 }
 
 impl OutboundTable {
@@ -794,8 +792,6 @@ impl OutboundTable {
         Self {
             nodes,
             groups: HashMap::new(),
-            #[cfg(feature = "direct_edition")]
-            bridge_routes: HashMap::new(),
         }
     }
 
@@ -811,7 +807,7 @@ impl OutboundTable {
         profile: &IrProfile,
         roots: &RootCertStore,
     ) -> Result<Self, ConfigError> {
-        Self::direct_only().compile_profile(profile, roots, false)
+        Self::compile_profile(profile, false, |node| compile_node(node, roots))
     }
 
     /// Compiles all declared outbounds so external CNRB rules can route to them.
@@ -819,7 +815,7 @@ impl OutboundTable {
         profile: &IrProfile,
         roots: &RootCertStore,
     ) -> Result<Self, ConfigError> {
-        Self::direct_only().compile_profile(profile, roots, true)
+        Self::compile_profile(profile, true, |node| compile_node(node, roots))
     }
 
     #[cfg(feature = "direct_edition")]
@@ -827,29 +823,29 @@ impl OutboundTable {
         profile: &IrProfile,
         roots: &RootCertStore,
         all_outbounds: bool,
-        routes: HashMap<String, Socks5Upstream>,
+        mut prepare: impl FnMut(&OutboundNode) -> Result<Option<Socks5Upstream>, ConfigError>,
     ) -> Result<Self, ConfigError> {
-        let mut table = Self::direct_only();
-        table.bridge_routes = routes;
-        table.compile_profile(profile, roots, all_outbounds)
+        Self::compile_profile(profile, all_outbounds, |node| match prepare(node)? {
+            Some(bridge) => Ok(RouteAction::Socks5(bridge)),
+            None => compile_node(node, roots),
+        })
     }
 
     fn compile_profile(
-        self,
         profile: &IrProfile,
-        roots: &RootCertStore,
         all_outbounds: bool,
+        mut compile: impl FnMut(&OutboundNode) -> Result<RouteAction, ConfigError>,
     ) -> Result<Self, ConfigError> {
         if profile.mode != RoutingMode::Rule {
             return Err(ConfigError::new("profile.mode", "proxy requires rule mode"));
         }
-        let mut table = self;
+        let mut table = Self::direct_only();
         let mut visiting = HashSet::new();
         if all_outbounds {
             for (index, node) in profile.nodes.iter().enumerate() {
                 table.compile_target(
                     profile,
-                    roots,
+                    &mut compile,
                     &node.name,
                     &format!("proxies[{index}]"),
                     &mut visiting,
@@ -860,7 +856,7 @@ impl OutboundTable {
             for (index, group) in profile.groups.iter().enumerate() {
                 table.compile_target(
                     profile,
-                    roots,
+                    &mut compile,
                     &group.name,
                     &format!("proxy-groups[{index}]"),
                     &mut visiting,
@@ -872,7 +868,7 @@ impl OutboundTable {
         for (index, rule) in profile.rules.iter().enumerate() {
             table.compile_target(
                 profile,
-                roots,
+                &mut compile,
                 &rule.target,
                 &format!("rules[{index}].target"),
                 &mut visiting,
@@ -881,8 +877,6 @@ impl OutboundTable {
             )?;
         }
         table.verify_chain_bounds()?;
-        #[cfg(feature = "direct_edition")]
-        table.bridge_routes.clear();
         Ok(table)
     }
 
@@ -890,7 +884,7 @@ impl OutboundTable {
     fn compile_target(
         &mut self,
         profile: &IrProfile,
-        roots: &RootCertStore,
+        compile: &mut impl FnMut(&OutboundNode) -> Result<RouteAction, ConfigError>,
         target: &str,
         origin_path: &str,
         visiting: &mut HashSet<String>,
@@ -924,7 +918,7 @@ impl OutboundTable {
             for member in &compiled.members {
                 self.compile_target(
                     profile,
-                    roots,
+                    compile,
                     member,
                     &group_path,
                     visiting,
@@ -935,13 +929,7 @@ impl OutboundTable {
             self.groups.insert(target.to_owned(), compiled);
             Ok(())
         } else if let Some(node) = profile.find_node(target) {
-            #[cfg(feature = "direct_edition")]
-            let action = match self.bridge_routes.remove(target) {
-                Some(bridge) => RouteAction::Socks5(bridge),
-                None => compile_node(node, roots)?,
-            };
-            #[cfg(not(feature = "direct_edition"))]
-            let action = compile_node(node, roots)?;
+            let action = compile(node)?;
             if let Some((via, _)) = action
                 .upstream_endpoint()
                 .and_then(UpstreamEndpoint::detour_target)
@@ -949,7 +937,7 @@ impl OutboundTable {
                 let detour_path = format!("proxies[{}].dialer-proxy", node.name);
                 self.compile_target(
                     profile,
-                    roots,
+                    compile,
                     via,
                     &detour_path,
                     visiting,

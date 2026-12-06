@@ -608,3 +608,118 @@ rules: ["MATCH,edge"]
     let conflict = input.replace("    auth: AP8=", "    auth: AP8=\n    auth-str: test");
     assert!(import_clash_yaml(&conflict).is_err());
 }
+
+const SNELL_CLASH: &str = "proxies:\n  - name: edge\n    type: snell\n    server: example.org\n    port: 443\n    psk: '001234'\n";
+
+#[test]
+fn snell_round_trips_versions_obfs_and_opt_in_udp() {
+    for (options, version, mode, host, udp) in [
+        ("", 1, None, None, false),
+        ("    version: 0\n", 1, None, None, false),
+        (
+            "    version: 1\n    obfs-opts: {mode: http}\n",
+            1,
+            Some("http"),
+            None,
+            false,
+        ),
+        (
+            "    version: 2\n    obfs-opts: {mode: tls, host: cover.example}\n",
+            2,
+            Some("tls"),
+            Some("cover.example"),
+            false,
+        ),
+        ("    version: 3\n", 3, None, None, false),
+        ("    version: 3\n    udp: true\n", 3, None, None, true),
+    ] {
+        let profile = import_clash_yaml(&format!("{SNELL_CLASH}{options}")).unwrap();
+        let node = profile.find_node("edge").unwrap();
+        assert_eq!(node.udp, udp);
+        assert_eq!(
+            node.settings,
+            OutboundSettings::Snell {
+                psk: "001234".into(),
+                version,
+                obfs: mode.map(String::from),
+                obfs_host: host.map(String::from),
+            }
+        );
+        let yaml = crate::export::export_clash_yaml(&profile).unwrap();
+        let doc: Value = serde_yaml::from_str(&yaml).unwrap();
+        let proxy = &doc["proxies"][0];
+        assert_eq!(proxy["version"].as_u64(), Some(u64::from(version)));
+        assert_eq!(proxy["psk"].as_str(), Some("001234"));
+        assert_eq!(proxy["obfs-opts"]["mode"].as_str(), mode);
+        assert_eq!(proxy["obfs-opts"]["host"].as_str(), host);
+        assert_eq!(proxy["udp"].as_bool().unwrap_or(false), udp);
+        assert_eq!(import_clash_yaml(&yaml).unwrap(), profile);
+    }
+}
+
+#[test]
+fn snell_import_rejects_unsupported_wire_options() {
+    for (options, path) in [
+        ("version: 4", "proxies[0].version"),
+        ("version: 2.5", "proxies[0].version"),
+        ("udp: true", "proxies[0].udp"),
+        ("version: 2\n    udp: true", "proxies[0].udp"),
+        ("obfs-opts: {mode: http2}", "proxies[0].obfs-opts.mode"),
+        (
+            "obfs-opts: {host: cover.example}",
+            "proxies[0].obfs-opts.host",
+        ),
+        (
+            "obfs-opts: {mode: tls, host: ''}",
+            "proxies[0].obfs-opts.host",
+        ),
+        ("obfs-opts: {mode: http, path: /x}", "proxies[0].obfs-opts"),
+        ("obfs-opts: http", "proxies[0].obfs-opts"),
+        ("obfs: tls", "proxies[0]"),
+        ("tls: true", "proxies[0]"),
+        ("network: ws", "proxies[0]"),
+    ] {
+        let err = import_clash_yaml(&format!("{SNELL_CLASH}    {options}\n")).unwrap_err();
+        assert_eq!(err.path, path);
+        assert!(!err.to_string().contains("001234"));
+    }
+    for invalid in [
+        SNELL_CLASH.replace("    psk: '001234'\n", ""),
+        SNELL_CLASH.replace("001234", " "),
+    ] {
+        assert_eq!(
+            import_clash_yaml(&invalid).unwrap_err().path,
+            "proxies[0].psk"
+        );
+    }
+}
+
+#[test]
+fn snell_export_rejects_unrepresentable_ir() {
+    let mut profile = import_clash_yaml(SNELL_CLASH).unwrap();
+    for (version, udp, mode, host, path) in [
+        (4, false, None, None, "proxies[0].version"),
+        (1, true, None, None, "proxies[0].udp"),
+        (2, true, None, None, "proxies[0].udp"),
+        (3, true, Some("ws"), None, "proxies[0].obfs-opts.mode"),
+        (
+            3,
+            false,
+            None,
+            Some("cover.example"),
+            "proxies[0].obfs-opts.host",
+        ),
+    ] {
+        let node = &mut profile.nodes[2];
+        node.settings = OutboundSettings::Snell {
+            psk: "001234".into(),
+            version,
+            obfs: mode.map(String::from),
+            obfs_host: host.map(String::from),
+        };
+        node.udp = udp;
+        let err = crate::export::export_clash_yaml(&profile).unwrap_err();
+        assert_eq!(err.path, path);
+        assert!(!err.to_string().contains("001234"));
+    }
+}

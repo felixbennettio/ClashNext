@@ -454,19 +454,25 @@ async fn bind_pair_checked(
     magic: Option<&UpstreamEndpoint>,
 ) -> io::Result<(UdpSocket, TcpListener)> {
     const WSAEACCES: i32 = 10013;
-    // The kernel allocates UDP and TCP ephemeral ports separately.
-    let mut retries = if listen.port() == 0 { 7 } else { 0 };
+    if listen.port() != 0 {
+        let udp = bind_checked(listen, upstream, domestic, magic).await?;
+        let tcp = TcpListener::bind(udp.local_addr()?).await?;
+        return Ok((udp, tcp));
+    }
+
+    // Let TCP choose the port: a UDP ephemeral port can be excluded for TCP on Windows.
+    let mut retries = 7;
     loop {
-        let udp = UdpSocket::bind(listen).await?;
-        let addr = udp.local_addr()?;
+        let tcp = TcpListener::bind(listen).await?;
+        let addr = tcp.local_addr()?;
         let overlaps_upstream = listener_matches_upstream(addr, upstream, domestic, magic);
-        let tcp = if overlaps_upstream {
+        let udp = if overlaps_upstream {
             Err(invalid("DNS upstream points to listener"))
         } else {
-            TcpListener::bind(addr).await
+            UdpSocket::bind(addr).await
         };
-        match tcp {
-            Ok(tcp) => return Ok((udp, tcp)),
+        match udp {
+            Ok(udp) => return Ok((udp, tcp)),
             Err(err)
                 if retries > 0
                     && (overlaps_upstream

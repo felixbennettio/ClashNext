@@ -1,7 +1,7 @@
 use std::{
     fs,
-    io::{BufRead, BufReader},
-    net::{Ipv4Addr, SocketAddr, UdpSocket},
+    io::{self, BufRead, BufReader},
+    net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket},
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::mpsc,
@@ -28,6 +28,27 @@ fn socket() -> UdpSocket {
     s.set_read_timeout(Some(WAIT)).unwrap();
     s
 }
+fn upstream_pair() -> io::Result<(UdpSocket, TcpListener)> {
+    const WSAEACCES: i32 = 10013;
+    let mut retries = 7;
+    loop {
+        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        match UdpSocket::bind(tcp.local_addr()?) {
+            Ok(udp) => {
+                udp.set_read_timeout(Some(WAIT))?;
+                return Ok((udp, tcp));
+            }
+            Err(err)
+                if retries > 0
+                    && (err.kind() == io::ErrorKind::AddrInUse
+                        || (cfg!(windows) && err.raw_os_error() == Some(WSAEACCES))) =>
+            {
+                retries -= 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
 fn profile(name: &str, text: &str) -> Profile {
     let p = std::env::temp_dir().join(format!("clashnext-dns-{}-{name}.yaml", std::process::id()));
     fs::write(&p, text).unwrap();
@@ -45,8 +66,7 @@ fn query(name: &str, kind: u8) -> Vec<u8> {
 
 #[test]
 fn profile_controls_listener_synthesis_and_three_upstreams() {
-    let up = socket();
-    let upstream_tcp = std::net::TcpListener::bind(up.local_addr().unwrap()).unwrap();
+    let (up, upstream_tcp) = upstream_pair().unwrap();
     let domestic = socket();
     let magic = socket();
     let cfg=profile("routes", &format!("dns:\n  enable: true\n  listen: 127.0.0.1:0\n  ipv6: false\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.19.7.0/24\n  fake-ip-filter: ['+.bypass.test']\n  nameserver: ['udp://{}']\n  direct-nameserver: ['{}']\n  x-clashnext-domestic-suffixes: [lan]\n  x-clashnext-magic-domain: mesh.test\n  x-clashnext-magic-nameserver: '{}'\n",up.local_addr().unwrap(),domestic.local_addr().unwrap(),magic.local_addr().unwrap()));

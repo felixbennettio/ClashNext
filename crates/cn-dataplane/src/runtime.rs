@@ -29,7 +29,7 @@ use crate::{
 };
 use arc_swap::ArcSwap;
 use cn_dns::{configured::SharedDns, resolver::webpki_root_store};
-use cn_ir::model::IrProfile;
+use cn_ir::model::{IrProfile, RuleType};
 use cn_rules::{cnrb::LoadError as CnrbLoadError, CompileError as RuleCompileError, Decision, Query, RuleTable};
 use parking_lot::RwLock;
 use rustls::RootCertStore;
@@ -72,6 +72,36 @@ pub enum RuntimeError {
 pub struct CompiledPolicy {
     pub rules: Arc<RuleTable>,
     pub outbounds: Arc<OutboundTable>,
+    can_drop: bool,
+    first_domain_drop: Option<usize>,
+}
+
+impl CompiledPolicy {
+    fn new(rules: Arc<RuleTable>, outbounds: Arc<OutboundTable>) -> Self {
+        let mut can_drop = false;
+        let mut first_domain_drop = None;
+        for (i, (kind, target)) in rules.rule_targets().enumerate() {
+            if outbounds.can_drop(target) {
+                can_drop = true;
+                if matches!(
+                    kind,
+                    RuleType::Domain
+                        | RuleType::DomainSuffix
+                        | RuleType::DomainKeyword
+                        | RuleType::DomainRegex
+                ) {
+                    first_domain_drop = Some(i);
+                    break;
+                }
+            }
+        }
+        Self {
+            rules,
+            outbounds,
+            can_drop,
+            first_domain_drop,
+        }
+    }
 }
 
 pub(crate) enum UdpDispatch {
@@ -196,7 +226,7 @@ impl ProxyRuntime {
         telemetry.ensure_nodes(outbounds.proxy_node_names());
         let selections = outbounds.default_selections();
         Arc::new(Self {
-            policy: ArcSwap::from_pointee(CompiledPolicy { rules, outbounds }),
+            policy: ArcSwap::from_pointee(CompiledPolicy::new(rules, outbounds)),
             selections: RwLock::new(selections),
             dns: RwLock::new(None),
             tls_roots: RwLock::new(roots),
@@ -366,7 +396,7 @@ impl ProxyRuntime {
             }
             *selections = next;
             self.policy
-                .store(Arc::new(CompiledPolicy { rules, outbounds }));
+                .store(Arc::new(CompiledPolicy::new(rules, outbounds)));
         }
         Ok(())
     }
@@ -440,6 +470,90 @@ impl ProxyRuntime {
             .map(|(name, _)| name.to_owned())
     }
 
+    /// Classify an opening packet without I/O, before smoltcp can ACK it or DNS hijack can answer.
+    pub(crate) fn drop_tun_open(
+        &self,
+        destination: SocketAddr,
+        src_port: u16,
+        network: &str,
+    ) -> bool {
+        let policy = self.policy.load();
+        if !policy.can_drop {
+            return false;
+        }
+        let domain = self
+            .dns
+            .read()
+            .as_ref()
+            .and_then(|d| d.lookup_fake_ip_domain(destination.ip()));
+        let address = if domain.is_some() {
+            None
+        } else {
+            Some(destination.ip())
+        };
+        let Decision::Matched { target, .. } = policy.rules.evaluate(&Query {
+            domain: domain.as_deref(),
+            destination: address,
+            dst_port: Some(destination.port()),
+            src_port: Some(src_port),
+            network: Some(network),
+            ..Query::default()
+        }) else {
+            return false;
+        };
+        if !policy.outbounds.can_drop(target) {
+            return false;
+        }
+        let host = domain
+            .as_deref()
+            .map_or(TargetHost::Ip(destination.ip()), TargetHost::Domain);
+        let hash = hash_target_addr(TargetAddr {
+            host,
+            port: destination.port(),
+        });
+        let candidates = policy.outbounds.resolve_candidates_hashed(
+            target,
+            &self.selections.read(),
+            &self.telemetry,
+            hash,
+        );
+        let drop = candidates
+            .into_iter()
+            .find(|(_, action)| network != "udp" || action.supports_udp())
+            .is_some_and(|(_, action)| matches!(action, RouteAction::RejectDrop));
+        if drop {
+            self.telemetry.record_rejected();
+        }
+        drop
+    }
+
+    /// A raw-IP client may wait for CONNECT success before sending SNI. With a pending
+    /// domain drop, require those bytes before acknowledging rather than bypassing the rule.
+    pub(crate) fn sniff_reply_policy(&self, request: &Request, src_port: u16) -> (bool, bool) {
+        let policy = self.policy.load();
+        let Host::Ip(ip) = &request.host else {
+            return (false, false);
+        };
+        if !policy.can_drop {
+            return (false, false);
+        }
+        let decision = policy.rules.evaluate(&Query {
+            destination: Some(*ip),
+            dst_port: Some(request.port),
+            src_port: Some(src_port),
+            network: Some("tcp"),
+            ..Query::default()
+        });
+        let Decision::Matched { index, target, .. } = decision else {
+            return (true, policy.first_domain_drop.is_some());
+        };
+        let require_prefix = policy.first_domain_drop.is_some_and(|i| i < index);
+        (
+            require_prefix || policy.outbounds.can_drop(target),
+            require_prefix,
+        )
+    }
+
     pub(crate) async fn dial_named_target(
         &self,
         policy: &CompiledPolicy,
@@ -465,6 +579,7 @@ impl ProxyRuntime {
         let mut saw_reject = false;
         for (node_name, action) in candidates {
             match action {
+                RouteAction::RejectDrop => return Err(ProbeError::Rejected),
                 RouteAction::Reject => {
                     saw_reject = true;
                 }
@@ -530,6 +645,8 @@ impl ProxyRuntime {
             self.policy.store(Arc::new(CompiledPolicy {
                 rules: Arc::clone(&policy.rules),
                 outbounds: Arc::new(outbounds),
+                can_drop: policy.can_drop,
+                first_domain_drop: policy.first_domain_drop,
             }));
         }
         Ok(())
@@ -692,6 +809,12 @@ impl ProxyRuntime {
         let mut last_failure = Reply::NotAllowed;
         for (node_name, action) in candidates {
             match action {
+                RouteAction::RejectDrop => {
+                    self.telemetry.record_rejected();
+                    // Both stream ingress paths own the handshake timeout and cancellation.
+                    // Keeping this future idle emits neither a protocol reply nor an early FIN.
+                    return std::future::pending().await;
+                }
                 RouteAction::Reject => {
                     self.telemetry.record_rejected();
                     return Err(Reply::NotAllowed);
@@ -863,6 +986,7 @@ impl ProxyRuntime {
                     RouteAction::Tail(_) => unreachable!(),
                     RouteAction::Direct
                     | RouteAction::Reject
+                    | RouteAction::RejectDrop
                     | RouteAction::WireGuard(..)
                     | RouteAction::Ssh(_)
                     | RouteAction::Tuic(_)
@@ -958,7 +1082,10 @@ impl ProxyRuntime {
                 #[cfg(feature = "direct_edition")]
                 let detour_candidates = policy.outbounds.isolate_tail(detour_candidates, hop_target, None);
                 for (detour_name, detour_action) in detour_candidates {
-                    if matches!(detour_action, RouteAction::Direct | RouteAction::Reject) {
+                    if matches!(
+                        detour_action,
+                        RouteAction::Direct | RouteAction::Reject | RouteAction::RejectDrop
+                    ) {
                         last_err = DialFailure {
                             reply: Reply::NotAllowed,
                             kind: FailureKind::PermissionDenied,
@@ -1362,7 +1489,7 @@ impl ProxyRuntime {
             }
             // Try only the UDP-capable candidates permitted by the selected group.
             match action {
-                RouteAction::Reject => {
+                RouteAction::Reject | RouteAction::RejectDrop => {
                     self.telemetry.record_rejected();
                     return Err(Reply::NotAllowed);
                 }
@@ -1498,7 +1625,7 @@ impl ProxyRuntime {
                 continue;
             }
             match action {
-                RouteAction::Reject => {
+                RouteAction::Reject | RouteAction::RejectDrop => {
                     self.telemetry.record_rejected();
                     return Err(Reply::NotAllowed);
                 }

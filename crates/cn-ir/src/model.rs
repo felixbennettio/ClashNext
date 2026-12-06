@@ -573,6 +573,16 @@ impl OutboundNode {
         }
     }
 
+    pub fn reject_drop() -> Self {
+        Self {
+            name: "REJECT-DROP".into(),
+            settings: OutboundSettings::Reject {
+                drop_silently: true,
+            },
+            ..Self::reject()
+        }
+    }
+
     pub fn kind(&self) -> ProtocolKind {
         match &self.settings {
             OutboundSettings::Direct => ProtocolKind::Direct,
@@ -963,7 +973,11 @@ impl Default for IrProfile {
             controller_secret: None,
             dns: DnsConfig::default(),
             tun: TunConfig::default(),
-            nodes: vec![OutboundNode::direct(), OutboundNode::reject()],
+            nodes: vec![
+                OutboundNode::direct(),
+                OutboundNode::reject(),
+                OutboundNode::reject_drop(),
+            ],
             groups: Vec::new(),
             rules: vec![RuleSpec {
                 rule_type: RuleType::Match,
@@ -982,6 +996,10 @@ impl IrProfile {
         }
         if !self.nodes.iter().any(|n| n.name == "REJECT") {
             self.nodes.insert(1.min(self.nodes.len()), OutboundNode::reject());
+        }
+        if !self.nodes.iter().any(|n| n.name == "REJECT-DROP") {
+            self.nodes
+                .insert(2.min(self.nodes.len()), OutboundNode::reject_drop());
         }
     }
 

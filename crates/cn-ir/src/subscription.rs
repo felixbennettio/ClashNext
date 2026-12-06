@@ -175,7 +175,7 @@ pub fn import_subscription(input: &str) -> Result<Vec<OutboundNode>, ImportError
     Ok(profile
         .nodes
         .into_iter()
-        .filter(|n| !matches!(n.name.as_str(), "DIRECT" | "REJECT"))
+        .filter(|n| !matches!(n.name.as_str(), "DIRECT" | "REJECT" | "REJECT-DROP"))
         .collect())
 }
 

@@ -266,6 +266,12 @@ impl Stack {
                     {
                         return;
                     }
+                    if self
+                        .runtime
+                        .drop_tun_open(key.destination, key.source.port(), "tcp")
+                    {
+                        return;
+                    }
                     let mut socket = Socket::new(
                         SocketBuffer::new(vec![0; TCP_BUFFER]),
                         SocketBuffer::new(vec![0; TCP_BUFFER]),
@@ -321,6 +327,12 @@ impl Stack {
                 }
                 return;
             }
+        }
+        if self
+            .runtime
+            .drop_tun_open(key.destination, key.source.port(), "udp")
+        {
+            return;
         }
         self.udp.remove(&key);
         if self.udp.len() == UDP_LIMIT {

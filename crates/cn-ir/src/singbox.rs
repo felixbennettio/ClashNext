@@ -1058,7 +1058,16 @@ fn parse_singbox_rule(
     let action = f.optional::<String>("action")?;
     let outbound = match (action.as_deref(), f.optional::<String>("outbound")?) {
         (None | Some("route"), Some(tag)) if !tag.trim().is_empty() => tag,
-        (Some("reject"), None) => "REJECT".to_string(),
+        (Some("reject"), None) => match f.optional::<String>("method")?.as_deref() {
+            None | Some("default") => "REJECT".to_string(),
+            Some("drop") => "REJECT-DROP".to_string(),
+            _ => {
+                return Err(import_err(
+                    format!("{path}.method"),
+                    "unsupported reject method",
+                ))
+            }
+        },
         _ => {
             return Err(import_err(
                 path,
@@ -1126,6 +1135,10 @@ fn parse_singbox_rule(
     }
 
     f.finish()?;
+    if matched_kinds == 0 && outbound == "REJECT-DROP" && action.as_deref() == Some("reject") {
+        extracted.push((RuleType::Match, String::new()));
+        matched_kinds = 1;
+    }
     if matched_kinds != 1 || extracted.is_empty() {
         return Err(import_err(
             path,
@@ -1167,9 +1180,23 @@ pub fn export_singbox_json(profile: &IrProfile) -> Result<String, ExportError> {
 
     let mut outbounds = Vec::new();
     for (idx, node) in profile.nodes.iter().enumerate() {
-        outbounds.push(export_singbox_node(node, idx)?);
+        if node.dialer_proxy.as_deref() == Some("REJECT-DROP") {
+            return Err(ExportError::new(
+                format!("nodes[{idx}].detour"),
+                "Sing-box reject/drop cannot be an outbound detour",
+            ));
+        }
+        if node != &OutboundNode::reject_drop() {
+            outbounds.push(export_singbox_node(node, idx)?);
+        }
     }
     for (idx, group) in profile.groups.iter().enumerate() {
+        if group.proxies.iter().any(|p| p == "REJECT-DROP") {
+            return Err(ExportError::new(
+                format!("groups[{idx}].proxies"),
+                "Sing-box reject/drop is a route action and cannot be a group member",
+            ));
+        }
         outbounds.push(export_singbox_group(group, idx)?);
     }
 
@@ -1178,7 +1205,11 @@ pub fn export_singbox_json(profile: &IrProfile) -> Result<String, ExportError> {
     for (i, rule) in profile.rules.iter().enumerate() {
         if rule.rule_type == RuleType::Match {
             if i + 1 == profile.rules.len() {
-                final_tag = Some(rule.target.clone());
+                if rule.target == "REJECT-DROP" {
+                    rules_json.push(json!({"action": "reject", "method": "drop"}));
+                } else {
+                    final_tag = Some(rule.target.clone());
+                }
                 break;
             } else {
                 return Err(ExportError::new(
@@ -1268,7 +1299,17 @@ fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, Expor
     let prefix = format!("nodes[{index}]");
     match &node.settings {
         OutboundSettings::Direct => return Ok(json!({"type": "direct", "tag": node.name})),
-        OutboundSettings::Reject { .. } => return Ok(json!({"type": "block", "tag": node.name})),
+        OutboundSettings::Reject {
+            drop_silently: false,
+        } => return Ok(json!({"type": "block", "tag": node.name})),
+        OutboundSettings::Reject {
+            drop_silently: true,
+        } => {
+            return Err(ExportError::new(
+                prefix,
+                "named silent-drop outbound cannot be exported to Sing-box",
+            ))
+        }
         _ => {}
     }
 
@@ -1884,7 +1925,12 @@ fn export_singbox_rule(rule: &RuleSpec, index: usize) -> Result<Value, ExportErr
     if rule.no_resolve {
         m.insert("no_resolve".into(), Value::Bool(true));
     }
-    m.insert("outbound".into(), Value::String(rule.target.clone()));
+    if rule.target == "REJECT-DROP" {
+        m.insert("action".into(), json!("reject"));
+        m.insert("method".into(), json!("drop"));
+    } else {
+        m.insert("outbound".into(), Value::String(rule.target.clone()));
+    }
     Ok(Value::Object(m))
 }
 
@@ -2105,18 +2151,30 @@ mod tests {
     fn shadowtls_singbox_export_rejects_udp_insecure_or_conflicting_tls() {
         let profile = import_singbox_json(&json!({"outbounds": [shadowtls_singbox_outbound()]}).to_string()).unwrap();
         let mut edited = profile.clone();
-        edited.nodes[2].udp = true;
-        assert_eq!(edited.nodes[2].engine_tier(), EngineTier::BridgeProvider);
-        assert_eq!(export_singbox_json(&edited).unwrap_err().path, "nodes[2].network");
+        edited.nodes[3].udp = true;
+        assert_eq!(edited.nodes[3].engine_tier(), EngineTier::BridgeProvider);
+        assert_eq!(
+            export_singbox_json(&edited).unwrap_err().path,
+            "nodes[3].network"
+        );
         edited = profile.clone();
-        edited.nodes[2].tls = None;
-        assert_eq!(export_singbox_json(&edited).unwrap_err().path, "nodes[2].tls");
+        edited.nodes[3].tls = None;
+        assert_eq!(
+            export_singbox_json(&edited).unwrap_err().path,
+            "nodes[3].tls"
+        );
         edited = profile.clone();
-        edited.nodes[2].tls.as_mut().unwrap().skip_cert_verify = true;
-        assert_eq!(export_singbox_json(&edited).unwrap_err().path, "nodes[2].tls.insecure");
+        edited.nodes[3].tls.as_mut().unwrap().skip_cert_verify = true;
+        assert_eq!(
+            export_singbox_json(&edited).unwrap_err().path,
+            "nodes[3].tls.insecure"
+        );
         edited = profile;
-        edited.nodes[2].tls.as_mut().unwrap().sni = Some("conflicting.example.org".into());
-        assert_eq!(export_singbox_json(&edited).unwrap_err().path, "nodes[2].tls.server_name");
+        edited.nodes[3].tls.as_mut().unwrap().sni = Some("conflicting.example.org".into());
+        assert_eq!(
+            export_singbox_json(&edited).unwrap_err().path,
+            "nodes[3].tls.server_name"
+        );
     }
 
     #[test]
@@ -2259,7 +2317,7 @@ proxies:
         assert_eq!(serde_json::to_value(&node.settings).unwrap(), legacy);
         assert_eq!(
             export_singbox_json(&clash).unwrap_err().path,
-            "nodes[2].network"
+            "nodes[3].network"
         );
         let exported = export_clash_yaml(&clash).unwrap();
         assert_eq!(
@@ -2355,7 +2413,7 @@ proxies:
             );
             assert_eq!(
                 export_singbox_json(&invalid).unwrap_err().path,
-                format!("nodes[2].{singbox_field}")
+                format!("nodes[3].{singbox_field}")
             );
         }
     }
@@ -2497,7 +2555,7 @@ proxies:
             );
             assert_eq!(
                 export_singbox_json(&profile).unwrap_err().path,
-                format!("nodes[2].{field}")
+                format!("nodes[3].{field}")
             );
         }
     }
@@ -2515,7 +2573,7 @@ proxies:
         ));
         let exported = export_clash_yaml(&profile).unwrap();
         assert_eq!(import_clash_yaml(&exported).unwrap(), profile);
-        assert_eq!(export_singbox_json(&profile).unwrap_err().path, "nodes[2].version");
+        assert_eq!(export_singbox_json(&profile).unwrap_err().path, "nodes[3].version");
         for mode in ["native", "quic"] {
             let input = yaml.replace("token: legacy-fixture", &format!("token: legacy-fixture, udp: true, udp-relay-mode: {mode}"));
             let profile = import_clash_yaml(&input).unwrap();
@@ -2701,7 +2759,7 @@ proxies:
         );
         assert_eq!(
             export_singbox_json(&profile).unwrap_err().path,
-            "nodes[2].network"
+            "nodes[3].network"
         );
 
         profile.nodes[edge].udp = false;
@@ -2712,7 +2770,7 @@ proxies:
         );
         assert_eq!(
             export_singbox_json(&profile).unwrap_err().path,
-            "nodes[2].tls"
+            "nodes[3].tls"
         );
     }
 

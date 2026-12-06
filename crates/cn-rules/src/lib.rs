@@ -67,6 +67,11 @@ impl RuleTable {
         self.0.raw_bytes()
     }
 
+    /// Ordered route targets, including those loaded from an external CNRB.
+    pub fn rule_targets(&self) -> impl Iterator<Item = (RuleType, &str)> {
+        self.0.rule_targets()
+    }
+
     pub fn evaluate(&self, q: &Query<'_>) -> Decision<'_> {
         self.0.evaluate(q)
     }

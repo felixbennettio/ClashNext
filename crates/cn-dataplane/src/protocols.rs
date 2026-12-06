@@ -151,10 +151,10 @@ fn parse_outbound_endpoint(
                 "dialer-proxy must not be blank",
             ));
         }
-        if matches!(via_trimmed, "DIRECT" | "REJECT") {
+        if matches!(via_trimmed, "DIRECT" | "REJECT" | "REJECT-DROP") {
             return Err(ConfigError::new(
                 format!("{prefix}.dialer-proxy"),
-                "dialer-proxy must reference a proxy node or group, not DIRECT or REJECT",
+                "dialer-proxy must reference a proxy node or group, not DIRECT or REJECT/REJECT-DROP",
             ));
         }
         let host = if let Ok(ip) = server.parse::<IpAddr>() {

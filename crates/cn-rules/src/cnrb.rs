@@ -693,6 +693,18 @@ impl CnrbView {
         })
     }
 
+    pub(crate) fn rule_targets(&self) -> impl Iterator<Item = (RuleType, &str)> {
+        let bytes = self.backing.as_slice();
+        (0..self.offsets.rule_count as usize).map(move |i| {
+            let row = self.offsets.dir_off + i * 12;
+            let kind = code_to_kind(bytes[row]).expect("validated rule kind");
+            (
+                kind,
+                self.arena_str(read_u32(bytes, row + 4), read_u32(bytes, row + 8)),
+            )
+        })
+    }
+
     fn arena_str(&self, off: u32, len: u32) -> &str {
         let bytes = self.backing.as_slice();
         let start = self.offsets.arena_off + off as usize;

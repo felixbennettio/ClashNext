@@ -95,7 +95,7 @@ pub struct MixedServer {
 pub type Socks5Server = MixedServer;
 
 impl MixedServer {
-    /// Bind a native loopback address with `DIRECT` (loopback-only) and `REJECT`.
+    /// Bind a native loopback address with loopback-only `DIRECT`, `REJECT`, and `REJECT-DROP`.
     /// Port zero selects an ephemeral port.
     pub async fn bind(addr: SocketAddr, rules: Arc<RuleTable>, limits: Limits) -> io::Result<Self> {
         Self::bind_with_outbounds(addr, rules, Arc::new(OutboundTable::direct_only()), limits).await
@@ -425,37 +425,41 @@ async fn handshake_socks5(
         Ok(Socks5Command::Connect(request)) => {
             let should_sniff = runtime.sniff_enabled()
                 && matches!(&request.host, Host::Ip(ip) if !runtime.is_fake_ip(*ip));
+            let (mut prefix, mut sniffed) = (Vec::new(), None);
+            let mut acknowledged = false;
             if should_sniff {
-                send_reply(client, Reply::Succeeded, None).await?;
-                let (peeked, sniffed) = sniff::peek_and_sniff(
+                let (defer_reply, require_prefix) = runtime.sniff_reply_policy(&request, src_port);
+                if !defer_reply {
+                    send_reply(client, Reply::Succeeded, None).await?;
+                    acknowledged = true;
+                } else if require_prefix && client.peek(&mut [0; 1]).await? == 0 {
+                    return Ok(None);
+                }
+                (prefix, sniffed) = sniff::peek_and_sniff(
                     client,
                     sniff::DEFAULT_SNIFF_MAX_BYTES,
                     sniff::DEFAULT_SNIFF_TIMEOUT,
                 )
                 .await?;
-                match runtime
-                    .connect_request_with_sniff(request, sniffed.as_deref(), src_port, guard)
-                    .await
-                {
-                    Ok((upstream, _)) => Ok(Some(SessionMode::Stream {
-                        initial_client_bytes: peeked,
-                        upstream,
-                    })),
-                    Err(_) => Ok(None),
-                }
-            } else {
-                match runtime.connect_request(request, src_port, guard).await {
-                    Ok((upstream, local)) => {
+            }
+            match runtime
+                .connect_request_with_sniff(request, sniffed.as_deref(), src_port, guard)
+                .await
+            {
+                Ok((upstream, local)) => {
+                    if !acknowledged {
                         send_reply(client, Reply::Succeeded, local).await?;
-                        Ok(Some(SessionMode::Stream {
-                            initial_client_bytes: Vec::new(),
-                            upstream,
-                        }))
                     }
-                    Err(reply) => {
+                    Ok(Some(SessionMode::Stream {
+                        initial_client_bytes: prefix,
+                        upstream,
+                    }))
+                }
+                Err(reply) => {
+                    if !acknowledged {
                         send_reply(client, reply, None).await?;
-                        Ok(None)
                     }
+                    Ok(None)
                 }
             }
         }
@@ -524,64 +528,53 @@ async fn handshake_http(
     match parsed {
         ParsedHttpProxy::Connect { request, leftover } => {
             let is_raw_ip = matches!(&request.host, Host::Ip(ip) if !runtime.is_fake_ip(*ip));
-            if is_raw_ip && !leftover.is_empty() {
-                let sniffed = sniff::sniff_domain(&leftover);
-                match runtime
-                    .connect_request_with_sniff(request, sniffed.as_deref(), src_port, guard)
-                    .await
-                {
-                    Ok((upstream, _)) => {
-                        client
-                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                            .await?;
-                        client.flush().await?;
-                        Ok(Some(SessionMode::Stream {
-                            initial_client_bytes: leftover,
-                            upstream,
-                        }))
-                    }
-                    Err(reply) => {
-                        let _ = send_http_error(client, http_status_for_reply(reply)).await;
-                        Ok(None)
-                    }
+            let mut acknowledged = false;
+            let (prefix, sniffed) = if is_raw_ip && leftover.is_empty() && runtime.sniff_enabled() {
+                let (defer_reply, require_prefix) = runtime.sniff_reply_policy(&request, src_port);
+                if !defer_reply {
+                    client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await?;
+                    client.flush().await?;
+                    acknowledged = true;
+                } else if require_prefix && client.peek(&mut [0; 1]).await? == 0 {
+                    return Ok(None);
                 }
-            } else if is_raw_ip && runtime.sniff_enabled() {
-                client
-                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                    .await?;
-                client.flush().await?;
-                let (peeked, sniffed) = sniff::peek_and_sniff(
+                sniff::peek_and_sniff(
                     client,
                     sniff::DEFAULT_SNIFF_MAX_BYTES,
                     sniff::DEFAULT_SNIFF_TIMEOUT,
                 )
-                .await?;
-                match runtime
-                    .connect_request_with_sniff(request, sniffed.as_deref(), src_port, guard)
-                    .await
-                {
-                    Ok((upstream, _)) => Ok(Some(SessionMode::Stream {
-                        initial_client_bytes: peeked,
-                        upstream,
-                    })),
-                    Err(_) => Ok(None),
-                }
+                .await?
             } else {
-                match runtime.connect_request(request, src_port, guard).await {
-                    Ok((upstream, _)) => {
+                let domain = if is_raw_ip {
+                    sniff::sniff_domain(&leftover)
+                } else {
+                    None
+                };
+                (leftover, domain)
+            };
+            match runtime
+                .connect_request_with_sniff(request, sniffed.as_deref(), src_port, guard)
+                .await
+            {
+                Ok((upstream, _)) => {
+                    if !acknowledged {
                         client
                             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                             .await?;
                         client.flush().await?;
-                        Ok(Some(SessionMode::Stream {
-                            initial_client_bytes: leftover,
-                            upstream,
-                        }))
                     }
-                    Err(reply) => {
-                        let _ = send_http_error(client, http_status_for_reply(reply)).await;
-                        Ok(None)
+                    Ok(Some(SessionMode::Stream {
+                        initial_client_bytes: prefix,
+                        upstream,
+                    }))
+                }
+                Err(reply) => {
+                    if !acknowledged {
+                        send_http_error(client, http_status_for_reply(reply)).await?;
                     }
+                    Ok(None)
                 }
             }
         }
@@ -994,6 +987,63 @@ mod tests {
             client.read_to_end(&mut echoed).await.unwrap();
             assert_eq!(echoed.as_slice(), b"loopback echo");
             echo_task.await.unwrap();
+            stop.send(()).unwrap();
+            task.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn named_ir_rejects_keep_their_distinct_actions() {
+        use cn_ir::model::{IrProfile, OutboundNode};
+        let mut profile = IrProfile::default();
+        for (mut node, name) in [
+            (OutboundNode::reject(), "fast"),
+            (OutboundNode::reject_drop(), "silent"),
+        ] {
+            node.name = name.into();
+            profile.nodes.push(node);
+        }
+        profile.rules = vec![
+            rule(RuleType::Domain, "localhost", "fast"),
+            rule(RuleType::Match, "", "silent"),
+        ];
+        let runtime = ProxyRuntime::from_profile(&profile).unwrap();
+        let proxies = runtime.proxies_json();
+        assert_eq!(proxies["fast"]["type"], "Reject");
+        assert_eq!(proxies["silent"]["type"], "RejectDrop");
+    }
+
+    #[tokio::test]
+    async fn dropped_handshake_expires_and_releases_its_only_slot() {
+        timeout(TEST_TIMEOUT, async {
+            let rules = RuleTable::compile(&[rule(RuleType::Match, "", "REJECT-DROP")]).unwrap();
+            let server = MixedServer::bind(
+                (Ipv4Addr::LOCALHOST, 0).into(),
+                Arc::new(rules),
+                Limits {
+                    max_connections: NonZeroUsize::new(1).unwrap(),
+                    handshake_timeout: Duration::from_millis(500),
+                },
+            )
+            .await
+            .unwrap();
+            let addr = server.local_addr().unwrap();
+            let (stop, shutdown) = oneshot::channel();
+            let task = tokio::spawn(server.serve(async {
+                let _ = shutdown.await;
+            }));
+            let mut first = negotiate(addr).await;
+            first
+                .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, 0, 80])
+                .await
+                .unwrap();
+            assert!(timeout(Duration::from_millis(100), first.read_u8())
+                .await
+                .is_err());
+            assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
+            let _next = negotiate(addr).await;
             stop.send(()).unwrap();
             task.await.unwrap().unwrap();
         })

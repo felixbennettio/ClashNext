@@ -342,7 +342,7 @@ Socks = socks5, 2001:db8::1, 1080, user, fixture-secret, udp-relay=true\n\
 DOMAIN-SUFFIX, example.org, Main\n\
 IP-CIDR, 192.0.2.0/24, DIRECT, no-resolve\n\
 FINAL, REJECT\n").unwrap();
-        assert_eq!(p.nodes.len(), 4);
+        assert_eq!(p.nodes.len(), 5);
         assert_eq!(p.groups[0].proxies, ["Auto", "Backup", "DIRECT", "REJECT"]);
         assert_eq!(p.groups[1].kind, GroupKind::UrlTest);
         assert_eq!(p.groups[1].interval_secs, 60);

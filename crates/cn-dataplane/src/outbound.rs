@@ -586,6 +586,8 @@ pub(crate) enum RouteAction {
     Juicity(JuicityUpstream),
     AnyTls(AnyTlsUpstream),
     ShadowTls(ShadowTls),
+    #[cfg(feature = "direct_edition")]
+    Tail(Arc<crate::tail::Tail>),
     WireGuard(WireGuardOutbound, Option<Arc<OutboundNode>>),
 }
 
@@ -610,6 +612,8 @@ impl RouteAction {
             Self::Juicity(u) => Some(u.upstream_endpoint()),
             Self::AnyTls(u) => Some(u.upstream_endpoint()),
             Self::ShadowTls(u) => Some(u.upstream_endpoint()),
+            #[cfg(feature = "direct_edition")]
+            Self::Tail(_) => None,
             Self::WireGuard(u, _) => Some(u.upstream_endpoint()),
         }
     }
@@ -635,6 +639,8 @@ impl RouteAction {
             Self::Juicity(u) => u.supports_udp(),
             Self::AnyTls(u) => u.supports_udp(),
             Self::ShadowTls(_) => false,
+            #[cfg(feature = "direct_edition")]
+            Self::Tail(u) => u.udp,
             Self::WireGuard(u, _) => u.udp_enabled(),
             Self::Http(_) | Self::Naive(_) | Self::Socks4(_) | Self::Ssh(_) => false,
         }
@@ -692,6 +698,8 @@ impl fmt::Debug for RouteAction {
                 .debug_tuple("AnyTLS")
                 .field(u.upstream_endpoint())
                 .finish(),
+            #[cfg(feature = "direct_edition")]
+            Self::Tail(_) => f.write_str("Tailscale"),
             Self::WireGuard(u, _) => f
                 .debug_tuple("WireGuard")
                 .field(u.upstream_endpoint())
@@ -840,7 +848,7 @@ impl OutboundTable {
         })
     }
 
-    fn compile_profile(
+    pub(crate) fn compile_profile(
         profile: &IrProfile,
         all_outbounds: bool,
         mut compile: impl FnMut(&OutboundNode) -> Result<RouteAction, ConfigError>,
@@ -1194,6 +1202,8 @@ impl OutboundTable {
                 RouteAction::Juicity(_) => "JUICITY",
                 RouteAction::AnyTls(_) => "AnyTLS",
                 RouteAction::ShadowTls(_) => "ShadowTLS",
+                #[cfg(feature = "direct_edition")]
+                RouteAction::Tail(_) => "Tailscale",
                 RouteAction::WireGuard(..) => "WireGuard",
             };
             let udp = action.supports_udp();
@@ -1287,6 +1297,40 @@ impl OutboundTable {
             );
         }
         map
+    }
+
+    #[cfg(feature = "direct_edition")]
+    pub(crate) fn tail(&self) -> Option<&Arc<crate::tail::Tail>> {
+        self.nodes.values().find_map(|a| match a {
+            RouteAction::Tail(t) => Some(t),
+            _ => None,
+        })
+    }
+
+    #[cfg(feature = "direct_edition")]
+    pub(crate) fn isolate_tail<'a>(
+        &self,
+        mut candidates: Vec<(&'a str, &'a RouteAction)>,
+        target: TargetAddr<'_>,
+        original: Option<IpAddr>,
+    ) -> Vec<(&'a str, &'a RouteAction)> {
+        if let Some(tail) = self.tail() {
+            let private = match target.host {
+                TargetHost::Domain(name) => tail.owns_name(name),
+                TargetHost::Ip(ip) => crate::tail::overlay(ip),
+            };
+            if private
+                || original.is_some_and(crate::tail::overlay)
+                || candidates
+                    .iter()
+                    .any(|(_, action)| matches!(action, RouteAction::Tail(_)))
+            {
+                candidates.retain(|(_, action)| {
+                    matches!(action, RouteAction::Tail(_) | RouteAction::Reject)
+                });
+            }
+        }
+        candidates
     }
 
     pub(crate) fn resolve_candidates<'a>(
@@ -1596,7 +1640,10 @@ impl OutboundTable {
     }
 }
 
-fn compile_node(node: &OutboundNode, roots: &RootCertStore) -> Result<RouteAction, ConfigError> {
+pub(crate) fn compile_node(
+    node: &OutboundNode,
+    roots: &RootCertStore,
+) -> Result<RouteAction, ConfigError> {
     match &node.settings {
         OutboundSettings::Direct => {
             if node.dialer_proxy.is_some()

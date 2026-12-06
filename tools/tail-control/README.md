@@ -13,6 +13,18 @@ The helper fetches `/key?v=115` using the system TLS trust store, upgrades `/ts2
 
 Rust publishes a fresh snapshot through a Tokio watch channel. Apply a snapshot atomically. Discard peer state when the watch value becomes `None` or the channel closes. Reconnect by creating a new session after backoff. Frames are bounded at 4 MiB, with at most 2,048 peers. Link loss, malformed data, identity mismatch and expiry withdraw the snapshot. The parser merges peer replacements, patches, removals, DNSConfig, and named packet filters. `primary_routes` contains the intersection of `PrimaryRoutes` and `AllowedIPs`. `exit_routes` contains control-approved default prefixes. Selecting an exit node is a separate caller decision.
 
+## Running `cn proxy`
+
+Build `cn` with `--features direct_edition`. Use a trusted absolute helper path when starting a profile that routes to a `tailscale` node.
+
+```sh
+cn proxy --profile profile.yaml --tail-control /absolute/path/to/tail-control --enable-dns
+```
+
+The node needs an `auth-key`. The CLI creates fresh machine and WireGuard keys for one ephemeral registration. TCP is available by default. Add `udp: true` for UDP, `accept-routes: true` for control-approved primary subnets and `exit-node: <stable-id>` for an approved exit. The Rust stack uses the assigned overlay IPv4 and optional IPv6 address. It selects the first usable numeric endpoint for each peer. This outbound-only mode advertises no local endpoint and requires a directly reachable peer.
+
+MagicDNS answers come from the current authenticated map when control enables MagicDNS and the name falls within the configured `x-clashnext-magic-domain`. Other hostnames on a Tailscale outbound fail closed. The shared DNS listener returns zero-TTL A/AAAA records. ACL checks match the source address, destination address, port and IP protocol. Unsupported filter rules grant no access. Each replacement map closes the previous generation’s flows. Restart `cn proxy` to register again after loss of control. The CLI supports one routed tailnet per process.
+
 ## Current boundary
 
 The snapshot supplies routing candidates and raw filter rules. Forwarding must remain disabled until a consumer enforces the applicable tailnet ACLs. This helper does not implement DERP relaying, disco/STUN, interactive login, tailnet lock, or endpoint roaming. Tailnet-lock maps fail closed. Direct WG requires a reachable endpoint. No Store helper binary, OS VPN or system routing component is included.

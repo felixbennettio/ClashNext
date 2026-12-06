@@ -49,6 +49,11 @@ pub(crate) struct WireGuardOutbound {
     settings: Arc<OutboundPeerConfig>,
     commands: Arc<Mutex<Option<mpsc::Sender<Command>>>>,
     udp_enabled: bool,
+    #[cfg(feature = "direct_edition")]
+    generation: Option<(
+        cn_mesh::tail_control::ControlUpdates,
+        tokio::sync::watch::Receiver<()>,
+    )>,
 }
 
 impl fmt::Debug for WireGuardOutbound {
@@ -72,6 +77,8 @@ impl WireGuardOutbound {
             settings: Arc::new(settings),
             commands: Arc::new(Mutex::new(None)),
             udp_enabled: node.udp,
+            #[cfg(feature = "direct_edition")]
+            generation: None,
         })
     }
 
@@ -83,7 +90,23 @@ impl WireGuardOutbound {
         self.udp_enabled
     }
 
-    fn local_ip(&self, target: SocketAddr) -> Result<IpAddr, DialFailure> {
+    #[cfg(feature = "direct_edition")]
+    pub(crate) fn controlled(
+        settings: OutboundPeerConfig,
+        udp_enabled: bool,
+        updates: cn_mesh::tail_control::ControlUpdates,
+        owner: tokio::sync::watch::Receiver<()>,
+    ) -> Self {
+        Self {
+            endpoint: UpstreamEndpoint::Direct(settings.endpoint),
+            settings: Arc::new(settings),
+            commands: Arc::default(),
+            udp_enabled,
+            generation: Some((updates, owner)),
+        }
+    }
+
+    pub(crate) fn local_ip(&self, target: SocketAddr) -> Result<IpAddr, DialFailure> {
         if target.port() == 0
             || target.ip().is_unspecified()
             || target.ip().is_multicast()
@@ -111,6 +134,12 @@ impl WireGuardOutbound {
         outer: impl Future<Output = Result<OuterSocket, DialFailure>> + Send,
     ) -> Result<mpsc::Sender<Command>, DialFailure> {
         let mut commands = self.commands.lock().await;
+        #[cfg(feature = "direct_edition")]
+        if let Some((updates, owner)) = &self.generation {
+            if !matches!(updates.has_changed(), Ok(false)) || owner.has_changed().is_err() {
+                return Err(denied());
+            }
+        }
         if let Some(commands) = commands.as_ref().filter(|entry| !entry.is_closed()) {
             return Ok(commands.clone());
         }
@@ -121,10 +150,26 @@ impl WireGuardOutbound {
         let addresses =
             std::iter::once(self.settings.ipv4.into()).chain(self.settings.ipv6.map(IpAddr::V6));
         let stack = IpStack::new(usize::from(self.settings.mtu), addresses, seed);
+        #[cfg(feature = "direct_edition")]
+        let stack = IpStack {
+            controlled: self.generation.is_some(),
+            ..stack
+        };
         let outer = outer.await?;
         let (sender, receiver) = mpsc::channel(COMMAND_LIMIT);
         let remote = self.settings.endpoint.ip();
-        tokio::spawn(stack.run_wireguard(receiver, peer, remote, outer));
+        let run = stack.run_wireguard(receiver, peer, remote, outer);
+        #[cfg(feature = "direct_edition")]
+        let generation = self.generation.clone();
+        tokio::spawn(async move {
+            #[cfg(feature = "direct_edition")]
+            if let Some((mut map, mut owner)) = generation {
+                // Dropping the stack closes all live streams and datagram channels.
+                tokio::select! { biased; _ = map.changed() => (), _ = owner.changed() => (), _ = run => () }
+                return;
+            }
+            run.await;
+        });
         *commands = Some(sender.clone());
         Ok(sender)
     }
@@ -472,6 +517,8 @@ struct UdpFlow {
 }
 
 pub(crate) struct IpStack {
+    #[cfg(feature = "direct_edition")]
+    controlled: bool,
     interface: Interface,
     device: QueueDevice,
     packets: mpsc::Receiver<Vec<u8>>,
@@ -503,6 +550,8 @@ impl IpStack {
             }
         });
         Self {
+            #[cfg(feature = "direct_edition")]
+            controlled: false,
             interface,
             device,
             packets,
@@ -767,11 +816,43 @@ impl IpStack {
             self.drive_streams(&waker);
             self.poll();
             while let Ok(packet) = self.packets.try_recv() {
+                #[cfg(feature = "direct_edition")]
+                if self.controlled && !self.permits_flow_packet(&packet, false) {
+                    continue;
+                }
                 let result = OwnedOutput::from_peer(peer.send(&packet));
                 if self.emit(result, &mut peer, &outer).await.is_err() {
                     break 'actor;
                 }
             }
+        }
+    }
+
+    /// Admit only the exact bidirectional tuples of locally authorized flows. In
+    /// particular, an exit peer's broad AllowedIPs cannot inject unrelated traffic.
+    #[cfg(feature = "direct_edition")]
+    fn permits_flow_packet(&self, packet: &[u8], incoming: bool) -> bool {
+        let Some((proto, source, destination)) = crate::tail::packet_tuple(packet) else {
+            return false;
+        };
+        let (local, remote) = if incoming {
+            (destination, source)
+        } else {
+            (source, destination)
+        };
+        match proto {
+            6 => self.tcp.get(&local.port()).is_some_and(|flow| {
+                let socket = self.sockets.get::<tcp::Socket>(flow.socket);
+                socket.local_endpoint() == Some(local.into())
+                    && socket.remote_endpoint() == Some(remote.into())
+            }),
+            17 => self.udp.values().any(|flow| {
+                let bound = self.sockets.get::<udp::Socket>(flow.socket).endpoint();
+                bound.port == local.port()
+                    && bound.addr == Some(local.ip().into())
+                    && flow.target == remote.into()
+            }),
+            _ => false,
         }
     }
 
@@ -784,6 +865,10 @@ impl IpStack {
         match result {
             OwnedOutput::Idle => (),
             OwnedOutput::Tunnel(packet) => {
+                #[cfg(feature = "direct_edition")]
+                if self.controlled && !self.permits_flow_packet(&packet, true) {
+                    return Ok(());
+                }
                 self.device.frame = Some(packet);
                 self.poll();
             }

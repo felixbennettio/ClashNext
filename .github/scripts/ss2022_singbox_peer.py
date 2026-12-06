@@ -1,6 +1,7 @@
 """Exercise native SS-2022 multiuser TCP and UDP against the pinned sing-box peer."""
 
 import base64
+import errno
 import json
 import os
 import re
@@ -35,7 +36,12 @@ def reject_tcp(listener, echo):
             # SS can acknowledge local CONNECT before the peer authenticates the request.
             try:
                 stream.sendall(b"rejected TCP probe")
-                stream.shutdown(socket.SHUT_WR)
+                try:
+                    stream.shutdown(socket.SHUT_WR)
+                except OSError as exc:
+                    # Linux can finish the peer's close before this half-close.
+                    if exc.errno != errno.ENOTCONN:
+                        raise
                 assert stream.recv(1) == b"", "rejected TCP probe received data"
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass

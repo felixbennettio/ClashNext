@@ -54,8 +54,7 @@ RELEASES = {
 }
 PASSWORD = "ssr-peer-fixture"
 IV_SIZE = 16
-# For AES-128-CFB the legacy EVP_BytesToKey key is the first MD5 block.
-SSR_KEY = hashlib.md5(PASSWORD.encode("ascii"), usedforsecurity=False).digest()
+KEY_BYTES = {"aes-128-cfb": 16, "aes-192-cfb": 24, "aes-256-cfb": 32}
 MAX_EXECUTABLE_SIZE = 64 * 1024 * 1024
 
 
@@ -98,13 +97,21 @@ def fetch_mihomo(directory):
     return binary
 
 
-def serve_ssr(listener, target_port):
+def cipher_key(cipher):
+    # Legacy EVP_BytesToKey uses unsalted, chained MD5 blocks.
+    password = PASSWORD.encode("ascii")
+    first = hashlib.md5(password, usedforsecurity=False).digest()
+    second = hashlib.md5(first + password, usedforsecurity=False).digest()
+    return (first + second)[:KEY_BYTES[cipher]]
+
+
+def serve_ssr(listener, target_port, key):
     # SSR origin/plain adds no framing to the classic Shadowsocks TCP stream.
     connection, _ = listener.accept()
     with connection:
         connection.settimeout(TIMEOUT)
         incoming_iv = read_exact(connection, IV_SIZE)
-        decrypt = Cipher(algorithms.AES(SSR_KEY), CFB(incoming_iv)).decryptor()
+        decrypt = Cipher(algorithms.AES(key), CFB(incoming_iv)).decryptor()
         expected = target(target_port)
         address = decrypt.update(read_exact(connection, len(expected)))
         assert address == expected, "unexpected SSR destination"
@@ -114,16 +121,16 @@ def serve_ssr(listener, target_port):
             destination.sendall(request)
             response = read_exact(destination, len(b"tcp pong"))
         outgoing_iv = os.urandom(IV_SIZE)
-        encrypt = Cipher(algorithms.AES(SSR_KEY), CFB(outgoing_iv)).encryptor()
+        encrypt = Cipher(algorithms.AES(key), CFB(outgoing_iv)).encryptor()
         connection.sendall(outgoing_iv + encrypt.update(response) + encrypt.finalize())
 
 
-def serve_ssr_udp(upstream, target_port):
+def serve_ssr_udp(upstream, target_port, key):
     # Each origin/plain datagram has its own IV, encrypted address and payload.
     packet, sender = upstream.recvfrom(65535)
     address = target(target_port)
     assert sender[0] == LOOPBACK and len(packet) == IV_SIZE + len(address) + len(b"udp ping")
-    decrypt = Cipher(algorithms.AES(SSR_KEY), CFB(packet[:IV_SIZE])).decryptor()
+    decrypt = Cipher(algorithms.AES(key), CFB(packet[:IV_SIZE])).decryptor()
     message = decrypt.update(packet[IV_SIZE:]) + decrypt.finalize()
     assert message == address + b"udp ping", "wrong SSR UDP destination or payload"
     with socket.socket(type=socket.SOCK_DGRAM) as destination:
@@ -133,7 +140,7 @@ def serve_ssr_udp(upstream, target_port):
         response = destination.recv(65535)
         assert response == b"udp pong", "wrong UDP echo response"
     iv = os.urandom(IV_SIZE)
-    encrypt = Cipher(algorithms.AES(SSR_KEY), CFB(iv)).encryptor()
+    encrypt = Cipher(algorithms.AES(key), CFB(iv)).encryptor()
     upstream.sendto(iv + encrypt.update(address + response) + encrypt.finalize(), sender)
 
 
@@ -203,13 +210,13 @@ def stop_cn(proxy, binary, verify_shutdown):
 
 
 @contextmanager
-def run_cn(directory, binary, upstream_port, ssr_port, direct_port, *, udp=False):
+def run_cn(directory, binary, upstream_port, ssr_port, direct_port, cipher, *, udp=False):
     profile = directory / "ssr.yaml"
     # JSON is a subset of YAML. Limit the rules to the two fixture ports.
     profile.write_text(json.dumps({
         "proxies": [{
             "name": "edge", "type": "ssr", "server": LOOPBACK, "port": upstream_port,
-            "cipher": "aes-128-cfb", "password": PASSWORD, "protocol": "origin",
+            "cipher": cipher, "password": PASSWORD, "protocol": "origin",
             "obfs": "plain", "udp": udp,
         }],
         "rules": [f"DST-PORT,{ssr_port},edge", f"DST-PORT,{direct_port},DIRECT", "MATCH,REJECT"],
@@ -248,7 +255,7 @@ def check_udp_unavailable(port, echo, *, upstream=None):
         assert not select.select(watched, [], [], 0.5)[0], "unavailable SSR UDP route leaked traffic"
 
 
-def run_udp_case(directory, binary):
+def run_udp_case(directory, binary, cipher):
     with (socket.socket(type=socket.SOCK_DGRAM) as upstream,
           socket.socket(type=socket.SOCK_DGRAM) as ssr_echo,
           socket.socket(type=socket.SOCK_DGRAM) as direct_echo,
@@ -259,8 +266,8 @@ def run_udp_case(directory, binary):
         upstream_port = upstream.getsockname()[1]
         ssr_port = ssr_echo.getsockname()[1]
         direct_port = direct_echo.getsockname()[1]
-        with run_cn(directory, binary, upstream_port, ssr_port, direct_port, udp=True) as (port, cn_pid):
-            peer = worker.submit(serve_ssr_udp, upstream, ssr_port)
+        with run_cn(directory, binary, upstream_port, ssr_port, direct_port, cipher, udp=True) as (port, cn_pid):
+            peer = worker.submit(serve_ssr_udp, upstream, ssr_port, cipher_key(cipher))
             exercise_udp(port, ssr_echo)
             peer.result(timeout=TIMEOUT)
             exercise_udp(port, direct_echo)
@@ -269,25 +276,22 @@ def run_udp_case(directory, binary):
             exercise_udp(port, direct_echo)
         # Restart with a live bridge and an unreachable SSR upstream.
         upstream.close()
-        with run_cn(directory, binary, upstream_port, ssr_port, direct_port, udp=True) as (port, cn_pid):
+        with run_cn(directory, binary, upstream_port, ssr_port, direct_port, cipher, udp=True) as (port, cn_pid):
             check_udp_unavailable(port, ssr_echo)
             exercise_udp(port, direct_echo)
             assert len(mihomo_pids(binary, parent=cn_pid)) == 1, "expected a live child before shutdown"
-        print(f"SSR origin/plain AES-128-CFB UDP through Mihomo {VERSION}, "
+        print(f"SSR origin/plain {cipher.upper()} UDP through Mihomo {VERSION}, "
               "upstream outage, bridge exit and unaffected DIRECT: ok", flush=True)
 
 
-def main():
-    with (tempfile.TemporaryDirectory(prefix="clashnext-ssr-") as temp,
-          socket.socket() as upstream, socket.socket() as ssr_echo,
+def run_tcp_case(directory, binary, cipher):
+    with (socket.socket() as upstream, socket.socket() as ssr_echo,
           socket.socket() as direct_echo, ThreadPoolExecutor(max_workers=1) as worker):
-        directory = Path(temp).resolve()
-        binary = fetch_mihomo(directory)
         upstream_port = listen_tcp(upstream)
         ssr_port = listen_tcp(ssr_echo)
         direct_port = listen_tcp(direct_echo)
-        with run_cn(directory, binary, upstream_port, ssr_port, direct_port) as (port, cn_pid):
-            peer = worker.submit(serve_ssr, upstream, ssr_port)
+        with run_cn(directory, binary, upstream_port, ssr_port, direct_port, cipher) as (port, cn_pid):
+            peer = worker.submit(serve_ssr, upstream, ssr_port, cipher_key(cipher))
             exercise_tcp(port, ssr_echo)
             peer.result(timeout=TIMEOUT)
             exercise_tcp(port, direct_echo)
@@ -310,11 +314,19 @@ def main():
                 assert reply != 0, "SSR route stayed available after bridge exit"
             assert not select.select([ssr_echo], [], [], 0.25)[0], "SSR route fell back to target"
             exercise_tcp(port, direct_echo)
-        with run_cn(directory, binary, upstream_port, ssr_port, direct_port) as (_, cn_pid):
+        with run_cn(directory, binary, upstream_port, ssr_port, direct_port, cipher) as (_, cn_pid):
             assert len(mihomo_pids(binary, parent=cn_pid)) == 1, "expected a live child before shutdown"
-        print(f"SSR origin/plain AES-128-CFB TCP through Mihomo {VERSION}, "
+        print(f"SSR origin/plain {cipher.upper()} TCP through Mihomo {VERSION}, "
               "upstream outage, bridge exit and unaffected DIRECT: ok", flush=True)
-        run_udp_case(directory, binary)
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="clashnext-ssr-") as temp:
+        directory = Path(temp).resolve()
+        binary = fetch_mihomo(directory)
+        for cipher in KEY_BYTES:
+            run_tcp_case(directory, binary, cipher)
+            run_udp_case(directory, binary, cipher)
 
 
 if __name__ == "__main__":

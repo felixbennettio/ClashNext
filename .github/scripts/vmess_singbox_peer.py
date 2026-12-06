@@ -49,9 +49,18 @@ def fetch_singbox(directory):
     platform, extension, size, digest = RELEASES[sys.platform]
     name = f"sing-box-{VERSION}-{platform}"
     url = f"https://github.com/SagerNet/sing-box/releases/download/v{VERSION}/{name}{extension}"
-    with urllib.request.urlopen(url, timeout=30) as response:
-        archive = response.read(size + 1)
-    assert len(archive) == size and hashlib.sha256(archive).hexdigest() == digest
+    runner_directory = os.environ.get("RUNNER_TEMP")
+    cache = Path(runner_directory or directory) / f"{name}{extension}"
+    if cache.is_file():
+        with cache.open("rb") as stream:
+            archive = stream.read(size + 1)
+    else:
+        with urllib.request.urlopen(url, timeout=30) as response:
+            archive = response.read(size + 1)
+    if len(archive) != size or hashlib.sha256(archive).hexdigest() != digest:
+        raise ValueError(f"invalid pinned archive: {name}")
+    if runner_directory and not cache.exists():
+        cache.write_bytes(archive)
     binary = directory / ("sing-box.exe" if sys.platform == "win32" else "sing-box")
     member = f"{name}/{binary.name}"
     if extension == ".zip":

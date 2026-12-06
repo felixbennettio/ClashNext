@@ -301,10 +301,17 @@ fn random_password() -> io::Result<String> {
 
 fn reserve_ss_ingress() -> io::Result<(TcpListener, UdpSocket)> {
     for _ in 0..16 {
-        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        match UdpSocket::bind(tcp.local_addr()?) {
-            Ok(udp) => return Ok((tcp, udp)),
-            Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+        // Start with the UDP ephemeral range. Windows can exclude different
+        // ranges for TCP and UDP, and exclusive binds can report WSAEACCES.
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        match TcpListener::bind(udp.local_addr()?) {
+            Ok(tcp) => return Ok((tcp, udp)),
+            Err(e)
+                if e.kind() == io::ErrorKind::AddrInUse
+                    || (cfg!(windows) && e.raw_os_error() == Some(10013)) =>
+            {
+                continue
+            }
             Err(e) => return Err(e),
         }
     }

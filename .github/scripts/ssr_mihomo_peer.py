@@ -58,13 +58,18 @@ KEY_BYTES = {"aes-128-cfb": 16, "aes-192-cfb": 24, "aes-256-cfb": 32}
 MAX_EXECUTABLE_SIZE = 64 * 1024 * 1024
 
 
-def fetch_mihomo(directory):
-    name, size, digest = RELEASES[sys.platform]
-    url = f"https://github.com/MetaCubeX/mihomo/releases/download/{VERSION}/{name}"
+def fetch_pinned(url, size, digest):
     with urllib.request.urlopen(url, timeout=30) as response:
         archive = response.read(size + 1)
     if len(archive) != size or hashlib.sha256(archive).hexdigest() != digest:
-        raise ValueError(f"unexpected length or SHA-256 for {name}")
+        raise ValueError(f"unexpected length or SHA-256 for {url}")
+    return archive
+
+
+def fetch_mihomo(directory, *, version=VERSION, releases=RELEASES):
+    name, size, digest = releases[sys.platform]
+    url = f"https://github.com/MetaCubeX/mihomo/releases/download/{version}/{name}"
+    archive = fetch_pinned(url, size, digest)
 
     windows = sys.platform == "win32"
     binary = directory / ("mihomo.exe" if windows else "mihomo")
@@ -72,7 +77,7 @@ def fetch_mihomo(directory):
         member_names = {
             binary.name,
             f"{name.removesuffix('.zip')}.exe",
-            f"{name.removesuffix(f'-{VERSION}.zip')}.exe",
+            f"{name.removesuffix(f'-{version}.zip')}.exe",
         }
         with zipfile.ZipFile(io.BytesIO(archive)) as package:
             members = [entry for entry in package.infolist() if entry.orig_filename in member_names]

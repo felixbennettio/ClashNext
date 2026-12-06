@@ -274,6 +274,8 @@ pub enum OutboundSettings {
         /// Omitted hosts use the obfuscator's default (`bing.com` in Mihomo).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         obfs_host: Option<String>,
+        #[serde(default)]
+        reuse: bool,
     },
     Vmess {
         uuid: String,

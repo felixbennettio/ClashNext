@@ -118,11 +118,11 @@ def serve(listener, target_port, version, udp, wrong_psk):
 
 
 @contextmanager
-def run_cn(directory, binary, peer_port, target_port, version, udp, wrong_psk):
+def run_cn(directory, binary, peer_port, target_port, version, udp, wrong_psk, *, psk=PSK):
     profile = directory / "snell.yaml"
     profile.write_text(json.dumps({
         "proxies": [{"name": "edge", "type": "snell", "server": LOOPBACK, "port": peer_port,
-                     "version": version, "psk": WRONG_PSK if wrong_psk else PSK, "udp": udp}],
+                     "version": version, "psk": WRONG_PSK if wrong_psk else psk, "udp": udp}],
         "rules": [f"DST-PORT,{target_port},edge", "MATCH,REJECT"],
     }), encoding="utf-8")
     command = [os.environ["CLASHNEXT_TEST_CN"], "proxy", "--listen", f"{LOOPBACK}:0",
@@ -151,6 +151,7 @@ def blocked(port, echo, peer, udp):
             reply, host, relay = socks_request(control, 3, b"\x01" + bytes(6))
             assert (reply, host) == (0, socket.inet_aton(LOOPBACK)) and relay > 0
             with socket.socket(type=socket.SOCK_DGRAM) as client:
+                client.bind((LOOPBACK, 0))
                 client.sendto(bytes(3) + destination + b"udp ping", (LOOPBACK, relay))
                 peer.result(timeout=TIMEOUT)
                 assert not select.select([echo, client], [], [], 1)[0], "wrong-PSK UDP leaked traffic"

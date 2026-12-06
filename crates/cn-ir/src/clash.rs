@@ -343,6 +343,7 @@ pub(crate) fn validate_clash_snell(node: &OutboundNode, path: &str) -> Result<()
         version,
         obfs,
         obfs_host,
+        reuse,
     } = &node.settings
     else {
         return Ok(());
@@ -351,11 +352,17 @@ pub(crate) fn validate_clash_snell(node: &OutboundNode, path: &str) -> Result<()
     if psk.trim().is_empty() {
         return Err(invalid("psk", "must not be blank"));
     }
-    if !(1..=3).contains(version) {
-        return Err(invalid("version", "expected Snell version 1, 2, or 3"));
+    if !(1..=5).contains(version) {
+        return Err(invalid("version", "expected Snell version 1 through 5"));
     }
-    if node.udp && *version != 3 {
-        return Err(invalid("udp", "Snell UDP requires version 3"));
+    if *reuse && *version < 4 {
+        return Err(invalid(
+            "reuse",
+            "explicit Snell reuse requires version 4 or 5",
+        ));
+    }
+    if node.udp && *version < 3 {
+        return Err(invalid("udp", "Snell UDP requires version 3 or later"));
     }
     if node.tls.is_some() {
         return Err(invalid("tls", "Snell does not support outer TLS"));
@@ -500,6 +507,7 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
             opts.finish()?;
             OutboundSettings::Snell {
                 psk: f.text("psk")?,
+                reuse: f.optional("reuse")?.unwrap_or(false),
                 version,
                 obfs,
                 obfs_host,

@@ -112,13 +112,15 @@ def issue_certificates(directory):
 
 
 @contextmanager
-def run(command, parse_port):
+def run(command, parse_port, *, observe=None):
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           text=True, encoding="utf-8", errors="replace") as process:
         output = queue.Queue()
 
         def collect_output():
             for line in process.stdout:
+                if observe is not None:
+                    observe(line)
                 output.put(line.rstrip())
             output.put(None)
 

@@ -1,6 +1,6 @@
 # P4.4h 出站回归矩阵
 
-基线为主线 `34b5a8f`。以下证据对应 CI 中运行的配置与对端。`cn proxy` 用例通过回环入站发起请求。表中的 TCP 和 UDP 指有效载荷，外层传输另列。配置导入与导出由 [Clash IR 测试](../crates/cn-ir/src/clash_tests.rs)、[Sing-box IR 测试](../crates/cn-ir/src/singbox.rs) 和 [CLI 转换测试](../bins/cn/tests/convert.rs) 覆盖。
+基线为主线 `0c3b65b`。以下证据对应 CI 中运行的配置与对端。`cn proxy` 用例通过回环入站发起请求。表中的 TCP 和 UDP 指有效载荷，外层传输另列。配置导入与导出由 [Clash IR 测试](../crates/cn-ir/src/clash_tests.rs)、[Sing-box IR 测试](../crates/cn-ir/src/singbox.rs) 和 [CLI 转换测试](../bins/cn/tests/convert.rs) 覆盖。
 
 | 出站与配置 | 转发证据 | 失败路径或覆盖边界 | 对端与入口 |
 |---|---|---|---|
@@ -25,6 +25,7 @@
 | MASQUE CONNECT-UDP、CONNECT-IP | H3 DATAGRAM 与 Capsule、IP 路由授权后的 TCP | 认证状态、消息边界、IPv6 MTU、来源检查、路由撤回 | [CONNECT-UDP](../crates/cn-dataplane/src/masque/tests.rs) · [CONNECT-IP](../crates/cn-dataplane/src/masque/tests/connect_ip.rs) |
 | Juicity v0 | 经验证 QUIC 上的 TCP 和按目标分流的 UDP | 密码、CA 和证书链固定值错误 | [独立 v0.5.0](../.github/scripts/juicity_peer.py) |
 | SSR `origin/plain`，AES-128/192/256-CFB | 直装版 TCP 与显式 UDP | 上游离线、子进程退出、独立 DIRECT 继续转发 | [Mihomo 与受控 SSR 对端](../.github/scripts/ssr_mihomo_peer.py) |
+| Mieru | Mihomo v1.19.15 转发 TCP 和显式启用的 UDP，支持端口或端口范围 | Ubuntu 和 Windows 对错误凭据均拒绝 TCP 与 UDP | [回环脚本](../.github/scripts/mieru_mihomo_peer.py) · [基于 Mieru v3.20.0 库的对端](../.github/scripts/mieru_peer/main.go) |
 | Snell v1/v2/v3 | 直装版三个版本的 TCP 与 v3 UDP | 错误 PSK、无直连回退，v1/v2 拒绝 UDP 配置 | [Mihomo 与受控 Snell 对端](../.github/scripts/snell_mihomo_peer.py) |
 | WireGuard、AmneziaWG 1.5、WARP | 标准 WireGuard Linux 内核对端 TCP/UDP，AWG 配对转发，WARP reserved 字段 | AllowedIPs 拒绝；真实 WARP 服务需要授权 | [内核互通](../.github/workflows/wireguard-interop.yml) · [AWG 配对](../crates/cn-dataplane/src/wg_outbound/tests.rs) |
 

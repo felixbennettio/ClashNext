@@ -269,6 +269,17 @@ impl ProxyRuntime {
     }
 
     pub fn attach_dns(&self, dns: Option<SharedDns>) {
+        #[cfg(feature = "direct_edition")]
+        if let (Some(dns), Some(tail)) = (&dns, self.policy.load().outbounds.tail()) {
+            let weak = Arc::downgrade(tail);
+            let zone = tail.suffix.clone();
+            dns.set_magic_lookup(Arc::new(move |name| {
+                crate::tail::in_zone(name, &zone).then(|| {
+                    weak.upgrade()
+                        .map_or_else(Vec::new, |tail| tail.addresses(name))
+                })
+            }));
+        }
         *self.dns.write() = dns;
     }
 
@@ -329,6 +340,14 @@ impl ProxyRuntime {
         rules: Arc<RuleTable>,
         outbounds: Arc<OutboundTable>,
     ) -> Result<(), RuntimeError> {
+        #[cfg(feature = "direct_edition")]
+        if self.policy.load().outbounds.tail().is_some() {
+            return Err(ConfigError::new(
+                "tail-control",
+                "restart the control session to change profiles",
+            )
+            .into());
+        }
         if let Some(bound) = *self.listener_addr.read() {
             outbounds.ensure_not_listener(bound)?;
         }
@@ -437,6 +456,8 @@ impl ProxyRuntime {
                 hash_key,
             )
         };
+        #[cfg(feature = "direct_edition")]
+        let candidates = policy.outbounds.isolate_tail(candidates, target_addr, None);
         if candidates.is_empty() {
             return Err(ProbeError::Rejected);
         }
@@ -575,6 +596,12 @@ impl ProxyRuntime {
             }
         };
         let domain = domain_owned.as_deref();
+        #[cfg(feature = "direct_edition")]
+        if let (Some(name), Some(tail)) = (domain, policy.outbounds.tail()) {
+            if tail.owns_name(name) && destination.is_none() {
+                destination = Some(*tail.addresses(name).first().ok_or(Reply::HostUnreachable)?);
+            }
+        }
 
         let mut decision = policy.rules.evaluate(&Query {
             domain,
@@ -645,6 +672,10 @@ impl ProxyRuntime {
                 hash_key,
             )
         };
+        #[cfg(feature = "direct_edition")]
+        let candidates = policy
+            .outbounds
+            .isolate_tail(candidates, target_addr, destination);
         if candidates.is_empty() {
             self.telemetry.record_rejected();
             return Err(Reply::NotAllowed);
@@ -762,13 +793,16 @@ impl ProxyRuntime {
             if hop_num > MAX_CHAIN_HOPS {
                 return Err(DialFailure::protocol());
             }
-            let endpoint = action.upstream_endpoint().ok_or(DialFailure {
-                reply: Reply::NotAllowed,
-                kind: FailureKind::PermissionDenied,
-            })?;
-
             let started = Instant::now();
             let opened = async {
+                #[cfg(feature = "direct_edition")]
+                if let RouteAction::Tail(tail) = action {
+                    return Ok((tail.tcp(target).await?, None, Vec::new()));
+                }
+                let endpoint = action.upstream_endpoint().ok_or(DialFailure {
+                    reply: Reply::NotAllowed,
+                    kind: FailureKind::PermissionDenied,
+                })?;
                 if let RouteAction::WireGuard(upstream, _) = action {
                     let remote = self.resolve_ip_tunnel_target(target, destination).await?;
                     let outer = self.open_wireguard_outer(policy, endpoint, hop_num);
@@ -825,6 +859,8 @@ impl ProxyRuntime {
                         matches!(action, RouteAction::Shadowsocks(_) | RouteAction::Shadowsocks2022(_)))
                     .await?;
                 let stream = match action {
+                    #[cfg(feature = "direct_edition")]
+                    RouteAction::Tail(_) => unreachable!(),
                     RouteAction::Direct
                     | RouteAction::Reject
                     | RouteAction::WireGuard(..)
@@ -1164,6 +1200,11 @@ impl ProxyRuntime {
                     let session = upstream.open_udp(target).await?;
                     Ok((UdpFlowTransport::Proxy(ProxyUdpSession::Tuic(session)), Vec::new()))
                 }
+                #[cfg(feature = "direct_edition")]
+                RouteAction::Tail(tail) => Ok((
+                    UdpFlowTransport::Tunnel(tail.udp(target).await?),
+                    Vec::new(),
+                )),
                 RouteAction::WireGuard(upstream, _) if upstream.udp_enabled() => {
                     let remote = self.resolve_ip_tunnel_target(target, destination).await?;
                     let outer =
@@ -1207,6 +1248,12 @@ impl ProxyRuntime {
             }
         };
 
+        #[cfg(feature = "direct_edition")]
+        if let (Some(name), Some(tail)) = (domain, policy.outbounds.tail()) {
+            if tail.owns_name(name) && destination.is_none() {
+                destination = Some(*tail.addresses(name).first().ok_or(Reply::HostUnreachable)?);
+            }
+        }
         let mut decision = policy.rules.evaluate(&Query {
             domain,
             destination,
@@ -1296,6 +1343,10 @@ impl ProxyRuntime {
                 hash_target_addr(target_addr),
             )
         };
+        #[cfg(feature = "direct_edition")]
+        let candidates = policy
+            .outbounds
+            .isolate_tail(candidates, target_addr, destination);
         if candidates.is_empty() {
             self.telemetry.record_rejected();
         }
@@ -1428,6 +1479,10 @@ impl ProxyRuntime {
                 hash_key,
             )
         };
+        #[cfg(feature = "direct_edition")]
+        let candidates = policy
+            .outbounds
+            .isolate_tail(candidates, target_addr, destination);
         if candidates.is_empty() {
             self.telemetry.record_rejected();
             return Err(Reply::NotAllowed);
@@ -1560,16 +1615,14 @@ impl ProxyRuntime {
                         }
                     }
                 }
-                RouteAction::WireGuard(..)
-                | RouteAction::Vmess(_)
-                | RouteAction::Vless(_)
-                | RouteAction::Hysteria1(_)
-                | RouteAction::Hysteria2(_)
-                | RouteAction::Masque(_)
-                | RouteAction::Tuic(_)
-                | RouteAction::Juicity(_)
-                | RouteAction::AnyTls(_)
-                | RouteAction::Shadowsocks2022(_) => {
+                RouteAction::Http(_)
+                | RouteAction::Naive(_)
+                | RouteAction::Socks4(_)
+                | RouteAction::ShadowTls(_)
+                | RouteAction::Ssh(_) => {
+                    last_failure = Reply::CommandNotSupported;
+                }
+                _ => {
                     let started = Instant::now();
                     let exchange = async {
                         let (transport, _leases) = self
@@ -1606,13 +1659,6 @@ impl ProxyRuntime {
                             last_failure = Reply::GeneralFailure;
                         }
                     }
-                }
-                RouteAction::Http(_)
-                | RouteAction::Naive(_)
-                | RouteAction::Socks4(_)
-                | RouteAction::ShadowTls(_)
-                | RouteAction::Ssh(_) => {
-                    last_failure = Reply::CommandNotSupported;
                 }
             }
             #[cfg(feature = "direct_edition")]
@@ -1797,7 +1843,7 @@ async fn pump_wireguard_outer(
     }
 }
 
-async fn connect_udp(remote: SocketAddr) -> io::Result<UdpSocket> {
+pub(crate) async fn connect_udp(remote: SocketAddr) -> io::Result<UdpSocket> {
     let socket = UdpSocket::bind(bind_udp_matching(remote)).await?;
     socket.connect(remote).await?;
     Ok(socket)

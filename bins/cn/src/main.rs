@@ -179,6 +179,10 @@ struct Proxy {
     #[cfg(feature = "direct_edition")]
     #[arg(long, conflicts_with_all = ["control", "http_controller"])]
     bridge_mihomo: Option<PathBuf>,
+    /// Absolute path to a trusted TS2021 control helper. Rust forwards through direct peer endpoints.
+    #[cfg(feature = "direct_edition")]
+    #[arg(long, conflicts_with_all = ["control", "http_controller", "bridge_mihomo"])]
+    tail_control: Option<PathBuf>,
 }
 #[derive(Subcommand)]
 enum SyncAction {
@@ -513,6 +517,7 @@ fn run() -> Result<Option<Value>, String> {
                     let mut stop = args
                         .bridge_mihomo
                         .as_ref()
+                        .or(args.tail_control.as_ref())
                         .map(|_| bridge_shutdown())
                         .transpose()?;
                     #[cfg(feature = "direct_edition")]
@@ -527,6 +532,17 @@ fn run() -> Result<Option<Value>, String> {
                             .await
                             .map_err(io::Error::other)?;
                         (runtime, Some(bridge))
+                    } else if let Some(path) = &args.tail_control {
+                        (
+                            ProxyRuntime::with_tail_control(
+                                &ir,
+                                path,
+                                args.cnrb.as_deref(),
+                                roots.clone(),
+                            )
+                            .map_err(io::Error::other)?,
+                            None,
+                        )
                     } else {
                         (native_runtime()?, None)
                     };

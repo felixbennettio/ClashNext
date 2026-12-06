@@ -9,8 +9,11 @@ use crate::{
 };
 use cn_ir::model::DnsConfig;
 use hickory_proto::{
-    op::{Message, MessageType},
-    rr::RecordType,
+    op::{Message, MessageType, ResponseCode},
+    rr::{
+        rdata::{A, AAAA},
+        DNSClass, RData, Record, RecordType,
+    },
 };
 use parking_lot::Mutex;
 use rustls::RootCertStore;
@@ -168,6 +171,7 @@ impl ConfiguredDns {
             fake: self.fake,
             ipv6: self.ipv6,
             next_query_id: AtomicU16::new(1),
+            magic_lookup: Mutex::new(None),
         }))
     }
 
@@ -230,7 +234,11 @@ impl ConfiguredDns {
     }
 }
 
+/// Returns None outside the owned zone and an empty list for a missing or withdrawn name.
+pub type MagicLookup = Arc<dyn Fn(&str) -> Option<Vec<IpAddr>> + Send + Sync>;
+
 struct SharedDnsInner {
+    magic_lookup: Mutex<Option<MagicLookup>>,
     listen: SocketAddr,
     magic: Option<UpstreamEndpoint>,
     domestic: UpstreamEndpoint,
@@ -253,6 +261,18 @@ impl SharedDns {
 
     pub fn from_config_with_roots(c: &DnsConfig, roots: RootCertStore) -> io::Result<Self> {
         Ok(ConfiguredDns::from_config_with_roots(c, roots)?.into_shared())
+    }
+
+    /// Use live local records for an authenticated MagicDNS zone. Never forward a miss.
+    pub fn set_magic_lookup(&self, lookup: MagicLookup) {
+        *self.0.magic_lookup.lock() = Some(lookup);
+    }
+
+    fn magic_addresses(&self, name: &str) -> Option<Vec<IpAddr>> {
+        let lookup = self.0.magic_lookup.lock().clone()?;
+        lookup(name).or_else(|| {
+            (self.0.classifier.classify_suffix(name) == DnsRoute::MagicDns).then(Vec::new)
+        })
     }
 
     /// Looks up the canonical hostname assigned to `ip` in the Fake-IP pool, if any.
@@ -280,6 +300,9 @@ impl SharedDns {
     /// by [`DnsClassifier`], never falling back across domestic/upstream/MagicDNS routes.
     pub async fn resolve_ip_for_routing(&self, domain: &str) -> io::Result<Option<IpAddr>> {
         let normalized = normalize_domain(domain).map_err(|_| invalid("invalid DNS hostname"))?;
+        if let Some(ips) = self.magic_addresses(&normalized) {
+            return Ok(ips.into_iter().find(|ip| ip.is_ipv4() || self.0.ipv6));
+        }
         let route = self.0.classifier.classify_suffix(&normalized);
         let endpoint = match route {
             DnsRoute::Upstream => &self.0.upstream,
@@ -331,6 +354,42 @@ impl SharedDns {
 
     fn prepare(&self, q: &[u8]) -> io::Result<(Prepared, Message)> {
         let request = wire::parse_request(q).map_err(|_| invalid("invalid DNS request"))?;
+        let question = &request.queries()[0];
+        let name = question
+            .name()
+            .to_ascii()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if let Some(ips) = self.magic_addresses(&name) {
+            let mut reply = Message::new();
+            reply
+                .set_id(request.id())
+                .set_message_type(MessageType::Response)
+                .set_recursion_desired(request.recursion_desired())
+                .set_recursion_available(true)
+                .add_query(question.clone());
+            if ips.is_empty() {
+                reply.set_response_code(ResponseCode::NXDomain);
+            }
+            for ip in ips {
+                let data = match (question.query_class(), question.query_type(), ip) {
+                    (DNSClass::IN, RecordType::A, IpAddr::V4(v)) => RData::A(A(v)),
+                    (DNSClass::IN, RecordType::AAAA, IpAddr::V6(v)) if self.0.ipv6 => {
+                        RData::AAAA(AAAA(v))
+                    }
+                    _ => continue,
+                };
+                reply.add_answer(Record::from_rdata(question.name().clone(), 0, data));
+            }
+            return Ok((
+                Prepared::Reply(
+                    reply
+                        .to_vec()
+                        .map_err(|_| invalid("cannot encode MagicDNS response"))?,
+                ),
+                request,
+            ));
+        }
         let action = {
             let mut pool = self.0.pool.lock();
             wire::handle_policy(

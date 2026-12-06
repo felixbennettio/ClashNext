@@ -35,6 +35,8 @@ mod shadowtls;
 mod socks4;
 mod ss2022;
 mod ssh;
+#[cfg(feature = "direct_edition")]
+mod tail;
 pub mod telemetry;
 mod tuic;
 mod juicity;

@@ -62,6 +62,13 @@ fn accept_until(listener: &TcpListener) -> io::Result<(TcpStream, SocketAddr)> {
 }
 
 fn spawn_proxy(cfg: &Profile, extra_args: &[&str]) -> (Server, SocketAddr) {
+    let (server, ready) = spawn_proxy_with_status(cfg, extra_args);
+    let addr: SocketAddr = ready["listening"].as_str().unwrap().parse().unwrap();
+    assert!(addr.ip().is_loopback());
+    (server, addr)
+}
+
+fn spawn_proxy_with_status(cfg: &Profile, extra_args: &[&str]) -> (Server, Value) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cn"));
     cmd.args(["proxy", "--profile"])
         .arg(&cfg.0)
@@ -79,10 +86,7 @@ fn spawn_proxy(cfg: &Profile, extra_args: &[&str]) -> (Server, SocketAddr) {
         .expect("timed out waiting for cn proxy readiness")
         .expect("cn proxy exited before binding")
         .unwrap();
-    let ready: Value = serde_json::from_str(&line).unwrap();
-    let addr: SocketAddr = ready["listening"].as_str().unwrap().parse().unwrap();
-    assert!(addr.ip().is_loopback());
-    (server, addr)
+    (server, serde_json::from_str(&line).unwrap())
 }
 
 fn socks5_connect(proxy: SocketAddr, atyp_and_addr: &[u8], port: u16) -> (TcpStream, u8) {

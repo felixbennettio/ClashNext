@@ -390,10 +390,6 @@ impl Socks5Upstream {
         target: TargetAddr<'_>,
         payload: &[u8],
     ) -> Result<Vec<u8>, DialFailure> {
-        #[cfg(feature = "direct_edition")]
-        if let Some((ss, alive)) = self.udp_ingress() {
-            return crate::bridge::while_worker_alive(alive, ss.exchange_udp(target, payload)).await;
-        }
         if payload.len() > 65_000 {
             return Err(DialFailure {
                 reply: Reply::CommandNotSupported,

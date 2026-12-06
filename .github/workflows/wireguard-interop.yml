@@ -8,34 +8,6 @@ on:
 permissions:
   contents: read
 jobs:
-  controlled-tail-cli:
-    name: Controlled tail map / CLI to Linux kernel peer
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - run: cargo build -p cn --features direct_edition
-      - name: Exercise authorization and revoke live CLI flows
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends wireguard-tools
-          ns="cn-tail-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          sudo ip netns add "$ns"
-          trap 'sudo ip netns del "$ns"' EXIT
-          sudo ip -n "$ns" link set lo up
-          # Production rejects 127/8 peer endpoints. Both /32s live only on lo
-          # in this namespace, which has no veth, uplink or default route.
-          sudo ip -n "$ns" addr add 192.0.2.1/32 dev lo
-          sudo ip -n "$ns" addr add 100.64.0.2/32 dev lo
-          sudo ip -n "$ns" link add wg0 type wireguard
-          sudo ip netns exec "$ns" bash -euo pipefail -c 'wg genkey | wg set wg0 listen-port 51820 private-key /dev/stdin'
-          sudo ip -n "$ns" link set wg0 up
-          sudo ip -n "$ns" route add 100.64.0.1/32 dev wg0 src 100.64.0.2
-          sudo ip netns exec "$ns" sudo -u "$(id -un)" python3 -I .github/scripts/tail_kernel_cli.py "$PWD/target/debug/cn"
   kernel-peer:
     name: WireGuard kernel peer
     runs-on: ubuntu-latest
@@ -80,3 +52,21 @@ jobs:
           sudo ip netns exec "$ns" sudo -u "$(id -un)" python3 -I .github/scripts/wg_proxy.py "$PWD/target/debug/cn" "$fixture"
       - name: Exchange packets with independent AmneziaWG
         run: bash .github/scripts/awg_interop.sh
+      - run: cargo build -p cn --features direct_edition
+      - name: Exercise authorization and revoke live CLI flows
+        shell: bash
+        run: |
+          set -euo pipefail
+          ns="cn-tail-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          sudo ip netns add "$ns"
+          trap 'sudo ip netns del "$ns"' EXIT
+          sudo ip -n "$ns" link set lo up
+          # Production rejects 127/8 peer endpoints. Both /32s live only on lo
+          # in this namespace, which has no veth, uplink or default route.
+          sudo ip -n "$ns" addr add 192.0.2.1/32 dev lo
+          sudo ip -n "$ns" addr add 100.64.0.2/32 dev lo
+          sudo ip -n "$ns" link add wg0 type wireguard
+          sudo ip netns exec "$ns" bash -euo pipefail -c 'wg genkey | wg set wg0 listen-port 51820 private-key /dev/stdin'
+          sudo ip -n "$ns" link set wg0 up
+          sudo ip -n "$ns" route add 100.64.0.1/32 dev wg0 src 100.64.0.2
+          sudo ip netns exec "$ns" sudo -u "$(id -un)" python3 -I .github/scripts/tail_kernel_cli.py "$PWD/target/debug/cn"

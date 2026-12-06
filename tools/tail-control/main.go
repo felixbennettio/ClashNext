@@ -222,7 +222,9 @@ func run(ctx context.Context, cfg config, out io.Writer, roots *x509.CertPool) e
 	defer stop()
 	watchdog := time.AfterFunc(120*time.Second, stop)
 	defer watchdog.Stop()
-	body, e = post(stream, cc, u+"/machine/map", cfg.NodeKey, &tailcfg.MapRequest{Version: version, NodeKey: cfg.NodeKey, Hostinfo: host, Stream: true, KeepAlive: true})
+	// Match controlclient: servers may ignore streaming endpoint metadata, but
+	// those that still consume it must not see our just-published endpoints vanish.
+	body, e = post(stream, cc, u+"/machine/map", cfg.NodeKey, &tailcfg.MapRequest{Version: version, NodeKey: cfg.NodeKey, Hostinfo: host, Endpoints: cfg.Endpoints, Stream: true, KeepAlive: true})
 	if e != nil {
 		return e
 	}

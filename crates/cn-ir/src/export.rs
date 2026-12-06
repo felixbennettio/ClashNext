@@ -551,8 +551,14 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
             }
             true
         }
-        OutboundSettings::Hysteria { auth_str, auth_base64, obfs, up_mbps, down_mbps } => {
+        OutboundSettings::Hysteria { auth_str, auth_base64, obfs, up_mbps, down_mbps, port_hopping, hop_interval_secs } => {
             put(&mut m, "type", "hysteria");
+            if let Some(ports) = port_hopping {
+                put(&mut m, "ports", ports.clone());
+            }
+            if let Some(interval) = hop_interval_secs {
+                put(&mut m, "hop-interval", u64::from(*interval));
+            }
             if let Some(encoded) = auth_base64 {
                 if !auth_str.is_empty() {
                     return Err(ExportError::new(&prefix, "choose one Hysteria 1 authentication field"));

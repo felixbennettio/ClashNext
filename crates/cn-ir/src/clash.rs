@@ -474,7 +474,7 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
                     return Err(error(format!("{}.{key}", f.path), "Hysteria 1 requires UDP as its QUIC transport"));
                 }
             }
-            for key in ["ports", "hop-interval", "fast-open", "fingerprint", "certificate", "private-key", "ech-opts", "up-speed", "down-speed", "recv-window-conn", "recv-window", "disable-mtu-discovery"] {
+            for key in ["fast-open", "fingerprint", "certificate", "private-key", "ech-opts", "up-speed", "down-speed", "recv-window-conn", "recv-window", "disable-mtu-discovery"] {
                 if f.optional::<Value>(key)?.is_some() {
                     return Err(error(format!("{}.{key}", f.path), "unsupported Hysteria 1 option"));
                 }
@@ -485,6 +485,8 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
                 return Err(error(&f.path, "choose one Hysteria 1 authentication field"));
             }
             OutboundSettings::Hysteria {
+                port_hopping: f.optional("ports")?,
+                hop_interval_secs: f.optional("hop-interval")?,
                 auth_str: auth_str.unwrap_or_default(),
                 auth_base64,
                 obfs: f.optional("obfs")?,

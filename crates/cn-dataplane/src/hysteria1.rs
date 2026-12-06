@@ -1,5 +1,7 @@
 //! Hysteria 1 TCP on the protocol v3 QUIC control and request streams.
 
+mod brutal;
+mod pacing;
 mod quic;
 mod udp;
 pub(crate) use udp::Hysteria1Udp;
@@ -44,6 +46,8 @@ pub(crate) struct Hysteria1Upstream {
     udp_enabled: bool,
     udp_slots: Arc<Semaphore>,
     packet_mask: Option<PacketMask>,
+    upload_bps: u64,
+    hopping: Option<quic_obfs::PortHopping>,
 }
 
 struct Session {
@@ -64,6 +68,8 @@ impl Hysteria1Upstream {
             obfs,
             up_mbps,
             down_mbps,
+            port_hopping,
+            hop_interval_secs,
         } = &node.settings
         else {
             return Err(err("type", "expected Hysteria 1 settings"));
@@ -81,6 +87,17 @@ impl Hysteria1Upstream {
         if *up_mbps == 0 || *down_mbps == 0 {
             return Err(err("bandwidth", "Hysteria 1 requires nonzero rates"));
         }
+        let hopping = quic_obfs::PortHopping::parse(port_hopping.as_deref(), *hop_interval_secs)
+            .map_err(|reason| {
+                err(
+                    if matches!(hop_interval_secs, Some(1..=7)) {
+                        "hop-interval"
+                    } else {
+                        "ports"
+                    },
+                    reason,
+                )
+            })?;
         let endpoint = parse_node_endpoint(node, "Hysteria 1")?;
         let auth = Zeroizing::new(match auth_base64 {
             Some(encoded) if auth_str.is_empty() && encoded.len() <= 4 * MAX_AUTH.div_ceil(3) => {
@@ -134,19 +151,12 @@ impl Hysteria1Upstream {
         tls.alpn_protocols = alpn;
         let crypto = QuicClientConfig::try_from(tls)
             .map_err(|_| err("tls", "could not configure Hysteria 1 TLS"))?;
-        let mut transport = quinn::TransportConfig::default();
-        transport
-            .max_concurrent_bidi_streams(0u32.into())
-            .max_concurrent_uni_streams(0u32.into())
-            .datagram_receive_buffer_size(node.udp.then_some(128 * 1024))
-            .datagram_send_buffer_size(if node.udp { 128 * 1024 } else { 0 });
         let crypto = Arc::new(crypto);
-        let mut config = if node.udp {
+        let config = if node.udp {
             quinn::ClientConfig::new(Arc::new(quic::LegacyDatagrams(crypto)))
         } else {
             quinn::ClientConfig::new(crypto)
         };
-        config.transport_config(Arc::new(transport));
         Ok(Self {
             endpoint,
             server_name,
@@ -156,6 +166,8 @@ impl Hysteria1Upstream {
             udp_enabled: node.udp,
             udp_slots: Arc::new(Semaphore::new(32)),
             packet_mask,
+            hopping,
+            upload_bps: u64::from(*up_mbps) * 125_000,
         })
     }
 
@@ -181,10 +193,34 @@ impl Hysteria1Upstream {
             .endpoint
             .direct_socket_addr()
             .ok_or_else(DialFailure::protocol)?;
-        let endpoint = quic_obfs::endpoint(bind_udp_matching(remote), self.packet_mask.clone())
-            .map_err(|_| DialFailure::general())?;
+        let socket = quic_obfs::hysteria1_socket(
+            bind_udp_matching(remote),
+            self.packet_mask.clone(),
+            remote,
+            self.hopping.clone(),
+        )
+        .map_err(|_| DialFailure::general())?;
+        let brutal = brutal::BrutalConfig::new(self.upload_bps);
+        let signal = brutal.clone();
+        let socket = pacing::PacedSocket::new(socket, move || signal.pacing_rate());
+        let endpoint = Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .map_err(|_| DialFailure::general())?;
+        let mut transport = quinn::TransportConfig::default();
+        transport
+            .max_concurrent_bidi_streams(0u32.into())
+            .max_concurrent_uni_streams(0u32.into())
+            .datagram_receive_buffer_size(self.udp_enabled.then_some(128 * 1024))
+            .datagram_send_buffer_size(if self.udp_enabled { 128 * 1024 } else { 0 })
+            .congestion_controller_factory(brutal.clone());
+        let mut config = self.config.clone();
+        config.transport_config(Arc::new(transport));
         let connection = endpoint
-            .connect_with(self.config.clone(), remote, &self.server_name)
+            .connect_with(config, remote, &self.server_name)
             .map_err(|_| DialFailure::general())?
             .await
             .map_err(|_| DialFailure::general())?;
@@ -210,6 +246,8 @@ impl Hysteria1Upstream {
             _ => return Err(DialFailure::protocol()),
         }
         discard_message(&mut recv, [response[17], response[18]]).await?;
+        let recv_bps = u64::from_be_bytes(response[9..17].try_into().unwrap());
+        brutal.set_rate(recv_bps);
         let _ = send.finish();
         Ok(Session {
             connection,

@@ -1,5 +1,6 @@
 """Exercise native Hysteria 1 TCP and UDP against the pinned v1.3.5 peer."""
 
+from contextlib import contextmanager, ExitStack
 import base64
 import hashlib
 import json
@@ -9,6 +10,8 @@ import select
 import socket
 import sys
 import tempfile
+import threading
+import time
 import urllib.request
 from pathlib import Path
 
@@ -60,7 +63,7 @@ def issue_certificates(directory):
     return ca.rename(directory / "fixture_root.der"), cert, key
 
 
-def run_peer(binary, directory, cert, key, *, obfs=""):
+def run_peer(binary, directory, cert, key, *, obfs="", down_mbps=0):
     config = directory / "hysteria-server.json"
     with bind_peer_udp(0) as port:
         address = f"{LOOPBACK}:{port}"
@@ -70,6 +73,7 @@ def run_peer(binary, directory, cert, key, *, obfs=""):
             "key": str(key),
             "auth": {"mode": "password", "config": {"password": PASSWORD}},
             "disable_udp": False,
+            "down_mbps": down_mbps,
             "obfs": obfs,
         }), encoding="utf-8")
 
@@ -81,7 +85,7 @@ def run_peer(binary, directory, cert, key, *, obfs=""):
     return run([str(binary), "-c", str(config), "server"], ready)
 
 
-def run_cn(binary, directory, server_port, password, ca=None, *, auth_field="auth-str", udp=False, obfs=""):
+def run_cn(binary, directory, server_port, password, ca=None, *, auth_field="auth-str", udp=False, obfs="", hopping=None):
     profile = directory / "hysteria-client.yaml"
     # JSON syntax is accepted in Clash YAML profiles.
     profile.write_text(json.dumps({
@@ -89,6 +93,7 @@ def run_cn(binary, directory, server_port, password, ca=None, *, auth_field="aut
             "type": "hysteria", "name": "edge", "server": LOOPBACK, "port": server_port,
             auth_field: password, "up": "25 Mbps", "down": "50 Mbps", "sni": SNI, "udp": udp,
             "obfs": obfs,
+            **({"ports": hopping, "hop-interval": 8} if hopping else {}),
         }],
         "rules": ["MATCH,edge"],
     }), encoding="utf-8")
@@ -140,6 +145,99 @@ def exercise_fragmented_udp(listener):
             assert client.recv(4096) == header + response
 
 
+@contextmanager
+def hopping_relay(server_port):
+    # Model two DNAT ports without requiring OS firewall privileges. The
+    # official peer owns all QUIC, authentication and stream handling.
+    with ExitStack() as stack:
+        def udp_socket():
+            sock = stack.enter_context(socket.socket(type=socket.SOCK_DGRAM))
+            sock.bind((LOOPBACK, 0))
+            return sock
+
+        fronts = [udp_socket(), udp_socket()]
+        back = udp_socket()
+        back.connect((LOOPBACK, server_port))
+        ports = [s.getsockname()[1] for s in fronts]
+        stop = threading.Event()
+        hopped = threading.Event()
+        errors = []
+
+        def forward():
+            last = None
+            seen = set()
+            try:
+                while not stop.is_set():
+                    for sock in select.select([*fronts, back], [], [], 0.1)[0]:
+                        if sock is back:
+                            data = back.recv(65535)
+                            if last is not None:
+                                front, client = last
+                                front.sendto(data, client)
+                        else:
+                            data, client = sock.recvfrom(65535)
+                            if client[0] != LOOPBACK:
+                                continue
+                            last = sock, client
+                            seen.add(sock)
+                            back.send(data)
+                            if len(seen) == 2:
+                                hopped.set()
+            except OSError as error:
+                errors.append(error)
+
+        thread = threading.Thread(target=forward)
+        thread.start()
+        try:
+            yield ports, hopped
+        finally:
+            stop.set()
+            thread.join()
+            if errors:
+                raise errors[0]
+
+
+def exercise_negotiated_rate(listener, echo):
+    with socket.create_connection((LOOPBACK, listener), timeout=TIMEOUT) as stream:
+        reply, _, _ = socks_request(stream, 1, target(echo.getsockname()[1]))
+        assert reply == 0
+        upstream, _ = echo.accept()
+        with upstream:
+            upstream.settimeout(TIMEOUT)
+            payload = bytes(range(256)) * 2048
+            start = time.monotonic()
+            stream.sendall(payload)
+            assert read_exact(upstream, len(payload)) == payload
+            elapsed = time.monotonic() - start
+            # 1 Mbps takes about 4.2 seconds. Allow burst credit and CI jitter.
+            assert 3 <= elapsed <= 20, f"unexpected upload duration {elapsed:.2f}s"
+            return elapsed
+
+
+def exercise_hopping(listener, echo, hopped):
+    with socket.create_connection((LOOPBACK, listener), timeout=TIMEOUT) as stream:
+        reply, _, _ = socks_request(stream, 1, target(echo.getsockname()[1]))
+        assert reply == 0
+        upstream, _ = echo.accept()
+        with upstream:
+            upstream.settimeout(TIMEOUT)
+            deadline = time.monotonic() + 20
+            seq = 0
+            while True:
+                # Complete a fresh exchange after observing the second port.
+                after_hop = hopped.is_set()
+                payload = f"hop {seq}".encode("ascii")
+                stream.sendall(payload)
+                assert read_exact(upstream, len(payload)) == payload
+                upstream.sendall(payload[::-1])
+                assert read_exact(stream, len(payload)) == payload[::-1]
+                if after_hop:
+                    return
+                assert time.monotonic() < deadline, "only one relay port received QUIC packets"
+                seq += 1
+                time.sleep(0.1)
+
+
 def main():
     cn = Path(os.environ["CLASHNEXT_TEST_CN"]).resolve(strict=True)
     with (tempfile.TemporaryDirectory(prefix="clashnext-hysteria1-") as temp,
@@ -173,11 +271,18 @@ def main():
             print(f"Hysteria v{VERSION} UDP forwarding, 3500-byte fragments and source filtering: ok", flush=True)
 
         obfs = "hysteria1-xplus-fixture"
-        with run_peer(peer, directory, cert, key, obfs=obfs) as server_port:
+        with run_peer(peer, directory, cert, key, obfs=obfs, down_mbps=1) as server_port:
             with run_cn(cn, directory, server_port, PASSWORD, ca, udp=True, obfs=obfs) as listener:
                 exercise_tcp(listener, tcp_echo)
+                elapsed = exercise_negotiated_rate(listener, tcp_echo)
+                print(f"Hysteria v{VERSION} 512 KiB upload at negotiated 1 Mbps: {elapsed:.2f}s", flush=True)
                 exercise_fragmented_udp(listener)
             print(f"Hysteria v{VERSION} XPlus TCP and fragmented UDP forwarding: ok", flush=True)
+            with hopping_relay(server_port) as (ports, hopped):
+                hopping = ",".join(map(str, ports))
+                with run_cn(cn, directory, ports[0], PASSWORD, ca, obfs=obfs, hopping=hopping) as listener:
+                    exercise_hopping(listener, tcp_echo, hopped)
+            print(f"Hysteria v{VERSION} XPlus TCP stream survived a hop across two observed UDP ports: ok", flush=True)
             with run_cn(cn, directory, server_port, PASSWORD, ca, obfs="wrong-fixture-key") as listener:
                 exercise_rejected_tcp(listener, tcp_echo, "the wrong XPlus key", allow_eof=True)
             print(f"Hysteria v{VERSION} wrong XPlus key blocks the TCP target: ok", flush=True)

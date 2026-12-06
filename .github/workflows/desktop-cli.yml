@@ -42,6 +42,8 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then
             export CLASHNEXT_TEST_CN="$CLASHNEXT_TEST_CN.exe"
           fi
+          cargo +stable test -p cn-dataplane --lib dropped_handshake_expires_and_releases_its_only_slot
+          cargo +stable test -p cn-dataplane --lib drop_group_discards_syn_and_udp_before_allocating_flows
           cargo +stable test -p cn-dataplane --lib cli_proxy_forwards -- --ignored
           python -m pip install paramiko==4.0.0 psutil==7.0.0
           python -I .github/scripts/ssh_proxy.py

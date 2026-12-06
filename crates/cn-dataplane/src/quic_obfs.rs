@@ -6,7 +6,7 @@ pub(crate) use hopping::PortHopping;
 use blake2::{digest::consts::U32, Blake2b, Digest};
 use quinn::{
     udp::{RecvMeta, Transmit},
-    AsyncUdpSocket, Endpoint, EndpointConfig, Runtime, TokioRuntime, UdpPoller,
+    AsyncUdpSocket, Runtime, TokioRuntime, UdpPoller,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use sha2::Sha256;
@@ -45,20 +45,6 @@ impl PacketMask {
             }
         }
     }
-}
-
-pub(crate) fn endpoint(
-    bind: SocketAddr,
-    mask: Option<PacketMask>,
-    remote: SocketAddr,
-    hopping: Option<PortHopping>,
-) -> io::Result<Endpoint> {
-    Endpoint::new_with_abstract_socket(
-        EndpointConfig::default(),
-        None,
-        hysteria_socket(bind, mask, remote, hopping)?,
-        Arc::new(TokioRuntime),
-    )
 }
 
 /// `remote` is the stable peer address passed to Quinn's `connect_with`.

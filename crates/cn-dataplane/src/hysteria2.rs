@@ -1,6 +1,7 @@
 //! Native Hysteria 2 over authenticated QUIC with HTTP/3 authentication.
 
 use crate::{
+    hysteria_cc::{BrutalConfig, PacedSocket},
     outbound::{ConfigError, DialFailure, TargetAddr, TargetHost},
     protocols::{bind_udp_matching, parse_node_endpoint, BoxStream, UpstreamEndpoint},
     quic_obfs::{self, PacketMask},
@@ -54,6 +55,8 @@ pub struct Hysteria2Upstream {
     server_name: String,
     config: quinn::ClientConfig,
     auth: HeaderValue,
+    upload_bps: u64,
+    download_bps: u64,
     salamander: Option<Arc<[u8]>>,
     hopping: Option<quic_obfs::PortHopping>,
     udp_enabled: bool,
@@ -97,12 +100,6 @@ impl Hysteria2Upstream {
             ));
         }
         let endpoint = parse_node_endpoint(node, "Hysteria 2")?;
-        if up_mbps.is_some() || down_mbps.is_some() {
-            return Err(err(
-                "bandwidth",
-                "Hysteria 2 bandwidth settings are unsupported",
-            ));
-        }
         let hopping =
             quic_obfs::PortHopping::hysteria2(port_hopping.as_deref(), *hop_interval_secs)
                 .map_err(|reason| err("ports", reason))?;
@@ -155,19 +152,13 @@ impl Hysteria2Upstream {
         tls.alpn_protocols = vec![b"h3".to_vec()];
         let crypto = QuicClientConfig::try_from(tls)
             .map_err(|_| err("tls", "could not configure QUIC TLS"))?;
-        let mut transport = quinn::TransportConfig::default();
-        transport
-            .max_concurrent_bidi_streams(0u32.into())
-            .datagram_receive_buffer_size(node.udp.then_some(256 * 1024))
-            .datagram_send_buffer_size(256 * 1024);
-        let mut config = quinn::ClientConfig::new(Arc::new(crypto));
-        config.transport_config(Arc::new(transport));
-
         Ok(Self {
             endpoint,
             server_name,
-            config,
+            config: quinn::ClientConfig::new(Arc::new(crypto)),
             auth,
+            upload_bps: u64::from(up_mbps.unwrap_or(0)) * 125_000,
+            download_bps: u64::from(down_mbps.unwrap_or(0)) * 125_000,
             salamander: obfs_salamander
                 .as_ref()
                 .map(|key| Arc::from(key.as_bytes())),
@@ -196,15 +187,37 @@ impl Hysteria2Upstream {
 
     async fn establish(&self) -> Result<Session, DialFailure> {
         let remote = self.direct_endpoint().ok_or_else(DialFailure::protocol)?;
-        let endpoint = quic_obfs::endpoint(
+        let socket = quic_obfs::hysteria_socket(
             bind_udp_matching(remote),
             self.salamander.clone().map(PacketMask::Salamander),
             remote,
             self.hopping.clone(),
         )
         .map_err(|_| DialFailure::general())?;
+        let rate = BrutalConfig::hysteria2(self.upload_bps);
+        let socket: Arc<dyn quinn::AsyncUdpSocket> = if self.upload_bps > 0 {
+            let signal = rate.clone();
+            PacedSocket::new(socket, move || signal.pacing_rate())
+        } else {
+            socket
+        };
+        let endpoint = Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .map_err(|_| DialFailure::general())?;
+        let mut transport = quinn::TransportConfig::default();
+        transport
+            .max_concurrent_bidi_streams(0u32.into())
+            .datagram_receive_buffer_size(self.udp_enabled.then_some(256 * 1024))
+            .datagram_send_buffer_size(256 * 1024)
+            .congestion_controller_factory(rate.clone());
+        let mut config = self.config.clone();
+        config.transport_config(Arc::new(transport));
         let connection = endpoint
-            .connect_with(self.config.clone(), remote, &self.server_name)
+            .connect_with(config, remote, &self.server_name)
             .map_err(|_| DialFailure::general())?
             .await
             .map_err(|_| DialFailure::general())?;
@@ -221,7 +234,7 @@ impl Hysteria2Upstream {
         }));
         let request = Request::post(AUTH_URI)
             .header("hysteria-auth", self.auth.clone())
-            .header("hysteria-cc-rx", "0")
+            .header("hysteria-cc-rx", self.download_bps.to_string())
             .header("hysteria-padding", random_auth_padding()?)
             .body(())
             .map_err(|_| DialFailure::protocol())?;
@@ -245,11 +258,8 @@ impl Hysteria2Upstream {
             "false" => false,
             _ => return Err(DialFailure::protocol()),
         };
-        match response_header(response.headers(), "hysteria-cc-rx")? {
-            "auto" | "0" => (),
-            // Fixed-rate congestion control is unsupported.
-            _ => return Err(DialFailure::protocol()),
-        }
+        let server_rx = response_header(response.headers(), "hysteria-cc-rx")?;
+        rate.negotiate_hysteria2(parse_server_rx(server_rx)?);
         pending.0 = None;
         drop(pending);
 
@@ -350,6 +360,17 @@ impl Hysteria2Upstream {
             }),
         })
     }
+}
+
+// The wire format is an unsigned decimal byte rate or the exact token "auto".
+fn parse_server_rx(value: &str) -> Result<Option<u64>, DialFailure> {
+    if value == "auto" {
+        return Ok(None);
+    }
+    if !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(DialFailure::protocol());
+    }
+    value.parse().map(Some).map_err(|_| DialFailure::protocol())
 }
 
 fn response_header<'a>(

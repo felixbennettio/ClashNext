@@ -17,7 +17,7 @@ use std::{
 };
 use tokio::time::{sleep_until, Instant, Sleep};
 
-pub(super) struct PacedSocket {
+pub(crate) struct PacedSocket {
     inner: Arc<dyn AsyncUdpSocket>,
     bytes_per_second: Box<dyn Fn() -> u64 + Send + Sync>,
     // Virtual finish time of the most recently transmitted bytes.
@@ -25,7 +25,7 @@ pub(super) struct PacedSocket {
 }
 
 impl PacedSocket {
-    pub(super) fn new(
+    pub(crate) fn new(
         inner: Arc<dyn AsyncUdpSocket>,
         rate: impl Fn() -> u64 + Send + Sync + 'static,
     ) -> Arc<Self> {

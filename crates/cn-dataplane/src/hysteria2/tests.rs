@@ -58,6 +58,7 @@ async fn authenticate(
     status: u16,
     udp: Option<&'static str>,
     cc_rx: Option<&'static str>,
+    expected_rx: &str,
 ) -> (
     quinn::Connection,
     h3::server::Connection<h3_quinn::Connection, Bytes>,
@@ -73,7 +74,7 @@ async fn authenticate(
     assert_eq!(request.uri().authority().unwrap().as_str(), "hysteria");
     assert_eq!(request.uri().path_and_query().unwrap().as_str(), "/auth");
     assert!(request.headers()["hysteria-auth"] == AUTH);
-    assert_eq!(request.headers()["hysteria-cc-rx"], "0");
+    assert_eq!(request.headers()["hysteria-cc-rx"], expected_rx);
     assert!(!request.headers()["hysteria-padding"].is_empty());
     assert!(stream.recv_data().await.unwrap().is_none());
     let mut response = Response::builder().status(status);
@@ -117,7 +118,8 @@ async fn tcp_reuses_authenticated_quic_and_parses_both_reply_statuses() {
         let upstream =
             Hysteria2Upstream::from_node(&node(peer.local_addr().unwrap(), None), &roots).unwrap();
         let server = async {
-            let (connection, _http3) = authenticate(&peer, 233, Some("true"), Some("auto")).await;
+            let (connection, _http3) =
+                authenticate(&peer, 233, Some("true"), Some("auto"), "0").await;
             let (mut send, mut recv) = accept_tcp(&connection, DOMAIN_ADDR).await;
             send.write_all(b"\x00\x02ok\x04junkready").await.unwrap();
             assert_eq!(recv.read_to_end(16).await.unwrap(), b"ping");
@@ -172,7 +174,7 @@ async fn auth_status_headers_and_datagram_negotiation() {
         (
             233,
             Some("true"),
-            Some("1000"),
+            Some("18446744073709551616"),
             true,
             FailureKind::ProtocolError,
         ),
@@ -197,7 +199,7 @@ async fn auth_status_headers_and_datagram_negotiation() {
                 Hysteria2Upstream::from_node(&node(peer.local_addr().unwrap(), None), &roots)
                     .unwrap();
             let server = async {
-                let (connection, _http3) = authenticate(&peer, status, udp, cc_rx).await;
+                let (connection, _http3) = authenticate(&peer, status, udp, cc_rx, "0").await;
                 // The client must not open a tunnel in these cases.
                 assert!(connection.accept_bi().await.is_err());
             };
@@ -367,11 +369,20 @@ async fn salamander_udp_fragments_and_demultiplexes_shared_connection() {
             socket,
             peer.local_addr().unwrap(),
         )));
-        let upstream = Hysteria2Upstream::from_node(&node(addr, Some(OBFS)), &roots).unwrap();
+        let mut config = node(addr, Some(OBFS));
+        if let OutboundSettings::Hysteria2 {
+            up_mbps, down_mbps, ..
+        } = &mut config.settings
+        {
+            *up_mbps = Some(8);
+            *down_mbps = Some(16);
+        }
+        let upstream = Hysteria2Upstream::from_node(&config, &roots).unwrap();
         let long_payload: Vec<u8> = (0..3000).map(|n| (n % 251) as u8).collect();
         let server_payload = long_payload.clone();
         let server = async {
-            let (connection, _http3) = authenticate(&peer, 233, Some("true"), Some("0")).await;
+            let (connection, _http3) =
+                authenticate(&peer, 233, Some("true"), Some("125000"), "2000000").await;
             relay_datagrams(&connection, &server_payload).await;
             connection.closed().await;
         };
@@ -391,6 +402,33 @@ async fn salamander_udp_fragments_and_demultiplexes_shared_connection() {
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn requires_unambiguous_decimal_server_rate_or_auto() {
+    for invalid in [
+        "",
+        "-1",
+        "+1",
+        "1 Mbps",
+        " 1",
+        "1.0",
+        "AUTO",
+        "1,2",
+        "18446744073709551616",
+    ] {
+        assert!(parse_server_rx(invalid).is_err());
+    }
+    assert_eq!(parse_server_rx("auto").unwrap(), None);
+    assert_eq!(parse_server_rx("0").unwrap(), Some(0));
+    assert_eq!(
+        parse_server_rx("18446744073709551615").unwrap(),
+        Some(u64::MAX)
+    );
+    let mut headers = http::HeaderMap::new();
+    headers.append("hysteria-cc-rx", HeaderValue::from_static("123"));
+    headers.append("hysteria-cc-rx", HeaderValue::from_static("0"));
+    assert!(response_header(&headers, "hysteria-cc-rx").is_err());
 }
 
 #[test]
@@ -416,11 +454,6 @@ fn rejects_unsupported_configuration() {
     config = original.clone();
     config.server = TEST_NAME.to_string();
     check(&config, ".server");
-    config = original.clone();
-    if let OutboundSettings::Hysteria2 { up_mbps, .. } = &mut config.settings {
-        *up_mbps = Some(10);
-    }
-    check(&config, ".bandwidth");
     config = original;
     if let OutboundSettings::Hysteria2 { port_hopping, .. } = &mut config.settings {
         *port_hopping = Some("1234-0".to_string());
@@ -444,7 +477,7 @@ async fn cli_proxy_forwards_hysteria2_tcp_and_udp() {
         );
         let (done, finished) = tokio::sync::oneshot::channel();
         let server = async {
-            let (connection, _http3) = authenticate(&peer, 233, Some("true"), Some("auto")).await;
+            let (connection, _http3) = authenticate(&peer, 233, Some("true"), Some("auto"), "0").await;
             let (mut send, mut recv) = accept_tcp(&connection, DOMAIN_ADDR).await;
             send.write_all(b"\x00\x00\x00").await.unwrap();
             let mut ping = [0; 8];

@@ -195,6 +195,11 @@ async fn encrypted_tcp_udp_close_on_filter_replacement_or_control_loss() {
                 .connect_tcp(target, async { Ok(OuterSocket::direct(socket)) })
                 .await
                 .unwrap();
+            let probe = b"live TCP probe";
+            tcp.write_all(probe).await.unwrap();
+            let mut response = [0; 14];
+            tcp.read_exact(&mut response).await.unwrap();
+            assert_eq!(&response, probe);
             let (udp_peer, remote) = tail.authorize(ip("10.77.0.1"), 17).unwrap();
             let udp = udp_peer
                 .connect_udp(remote, async {

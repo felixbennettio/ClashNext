@@ -75,6 +75,10 @@ pub(crate) async fn mock_peer(socket: UdpSocket, mut peer: Peer) {
             })
             .unwrap();
         }
+        if tcp_payload == b"live TCP probe" && tcp.can_send() {
+            assert_eq!(tcp.send_slice(&tcp_payload).unwrap(), tcp_payload.len());
+            tcp_payload.clear();
+        }
         if tcp.state() == tcp::State::CloseWait && tcp.can_send() {
             assert_eq!(tcp_payload, b"through TCP");
             assert_eq!(tcp.send_slice(&tcp_payload).unwrap(), tcp_payload.len());

@@ -108,9 +108,8 @@ def denied(proxy, destination, expected):
         assert connect(client, destination) == expected, "unexpected SOCKS authorization result"
 
 
-def wg(*args, data=None):
-    # Key-bearing data stays out of argv, diagnostics and CI logs.
-    return subprocess.run(["sudo", "-n", "wg", *args], input=data, capture_output=True,
+def wg(*args):
+    return subprocess.run(["sudo", "-n", "wg", *args], stdin=subprocess.DEVNULL, capture_output=True,
                           check=True, timeout=TIMEOUT).stdout
 
 
@@ -154,9 +153,8 @@ def exercise(binary, mode):
         node = control.recv(64)
         assert len(node) == 32
         peer = base64.b64decode(wg("show", "wg0", "public-key").strip(), validate=True)
-        node_b64 = base64.b64encode(node)
-        wg("addconf", "wg0", "/dev/stdin", data=b"[Peer]\nPublicKey=" + node_b64 +
-           b"\nAllowedIPs=" + LOCAL.encode() + b"/32\n")
+        node_b64 = base64.b64encode(node).decode("ascii")
+        wg("set", "wg0", "peer", node_b64, "allowed-ips", f"{LOCAL}/32")
         publish(control, netmap(node, peer, port(tcp), port(udp)))
         wait_dns(dns_addr, True)
 

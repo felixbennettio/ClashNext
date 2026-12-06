@@ -1,7 +1,8 @@
 //! Opt-in, process-isolated compatibility outbounds.
 
 use crate::{
-    outbound::{ConfigError, OutboundTable, Socks5Upstream},
+    outbound::{ConfigError, DialFailure, OutboundTable, Socks5Upstream},
+    protocols::ShadowsocksUpstream,
     runtime::{ProxyRuntime, RuntimeError},
 };
 use cn_ir::model::{IrProfile, OutboundNode, OutboundSettings};
@@ -12,7 +13,7 @@ use serde_json::json;
 use std::{
     collections::HashMap,
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket},
     path::Path,
     process::Stdio,
     sync::Arc,
@@ -44,6 +45,7 @@ pub struct BridgeSupervisor {
 struct PendingWorker {
     // Keep the address reserved through rule validation and until just before spawn.
     reservation: TcpListener,
+    ss_reservation: Option<(TcpListener, UdpSocket)>,
     config: Zeroizing<Vec<u8>>,
     ingress: Socks5Upstream,
     alive: watch::Sender<()>,
@@ -117,11 +119,16 @@ impl BridgeSupervisor {
     async fn start_worker(&mut self, executable: &Path, worker: PendingWorker) -> io::Result<()> {
         let PendingWorker {
             reservation,
+            ss_reservation,
             config,
             ingress,
             alive,
         } = worker;
         let address = reservation.local_addr()?;
+        let ss_address = ss_reservation
+            .as_ref()
+            .map(|(tcp, _)| tcp.local_addr())
+            .transpose()?;
         let state = tempfile::Builder::new()
             .prefix("cn-mihomo-")
             .tempdir()
@@ -148,6 +155,7 @@ impl BridgeSupervisor {
             .stderr(Stdio::null())
             .kill_on_drop(true);
         drop(reservation);
+        drop(ss_reservation);
         let mut child = command
             .spawn()
             .map_err(|_| bridge_error("cannot start Mihomo"))?;
@@ -161,13 +169,13 @@ impl BridgeSupervisor {
                 .await
                 .map_err(|_| bridge_error("cannot deliver Mihomo configuration"))?;
             drop(stdin);
-            wait_for_ingress(&mut child, address, &ingress).await
+            wait_for_ingress(&mut child, address, &ingress, ss_address).await
         })
         .await;
         let error = match ready {
             Ok(Ok(())) => None,
             Ok(Err(error)) => Some(error),
-            Err(_) => Some(bridge_error("Mihomo SOCKS5 startup timed out")),
+            Err(_) => Some(bridge_error("Mihomo ingress startup timed out")),
         };
         if let Some(error) = error {
             let _ = child.kill().await;
@@ -199,21 +207,32 @@ impl PendingWorker {
         let outbound = mihomo_ssr(node, &path)?;
         let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let addr = reservation.local_addr()?;
-        let mut secret = Zeroizing::new([0u8; 32]);
-        SystemRandom::new()
-            .fill(&mut *secret)
-            .map_err(|_| bridge_error("cannot generate Mihomo SOCKS5 credentials"))?;
-        let password = hex::encode(&*secret);
+        let password = random_password()?;
         let (alive, active) = watch::channel(());
+        let mut listeners = vec![json!({
+            "type": "socks", "name": "clashnext-in", "listen": "127.0.0.1",
+            "port": addr.port().to_string(), "udp": false,
+            "users": [{ "username": INBOUND_USER, "password": &password }],
+        })];
+        let (ss_reservation, bridge_udp) = if node.udp {
+            let sockets = reserve_ss_ingress()?;
+            let ss_addr = sockets.0.local_addr()?;
+            let ss_password = Zeroizing::new(random_password()?);
+            listeners.push(json!({
+                "type": "shadowsocks", "name": "clashnext-udp", "listen": "127.0.0.1",
+                "port": ss_addr.port().to_string(), "udp": true,
+                "cipher": "aes-128-gcm", "password": ss_password.as_str(),
+            }));
+            let udp = ShadowsocksUpstream::bridge_udp(ss_addr, ss_password.as_bytes());
+            (Some(sockets), Some(Arc::new(udp)))
+        } else {
+            (None, None)
+        };
         // A single fixed MATCH target keeps unrelated profile and routing data out
         // of the child. A failed compatibility dial cannot use Mihomo's DIRECT.
         let config = json!({
             "allow-lan": false,
-            "listeners": [{
-                "type": "socks", "name": "clashnext-in", "listen": "127.0.0.1",
-                "port": addr.port().to_string(), "udp": false,
-                "users": [{ "username": INBOUND_USER, "password": &password }],
-            }],
+            "listeners": listeners,
             "mode": "rule",
             "log-level": "silent",
             "geo-auto-update": false,
@@ -227,10 +246,53 @@ impl PendingWorker {
             .map_err(|_| bridge_error("cannot encode Mihomo configuration"))?;
         Ok(Self {
             reservation,
+            ss_reservation,
             config: Zeroizing::new(config),
-            ingress: Socks5Upstream::bridged(addr, INBOUND_USER.into(), password, active),
+            ingress: Socks5Upstream::bridged(
+                addr,
+                INBOUND_USER.into(),
+                password,
+                active,
+                bridge_udp,
+            ),
             alive,
         })
+    }
+}
+
+fn random_password() -> io::Result<String> {
+    let mut secret = Zeroizing::new([0u8; 32]);
+    SystemRandom::new()
+        .fill(&mut *secret)
+        .map_err(|_| bridge_error("cannot generate Mihomo ingress credentials"))?;
+    Ok(hex::encode(&*secret))
+}
+
+fn reserve_ss_ingress() -> io::Result<(TcpListener, UdpSocket)> {
+    for _ in 0..16 {
+        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        match UdpSocket::bind(tcp.local_addr()?) {
+            Ok(udp) => return Ok((tcp, udp)),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(bridge_error("cannot reserve Mihomo Shadowsocks ingress"))
+}
+
+pub(crate) async fn while_worker_alive<T>(
+    alive: &watch::Receiver<()>,
+    operation: impl std::future::Future<Output = Result<T, DialFailure>>,
+) -> Result<T, DialFailure> {
+    // The supervisor never sends a value. Closure signals exit or shutdown.
+    if alive.has_changed().is_err() {
+        return Err(DialFailure::general());
+    }
+    let mut alive = alive.clone();
+    tokio::select! {
+        biased;
+        _ = alive.changed() => Err(DialFailure::general()),
+        result = operation => result,
     }
 }
 
@@ -261,8 +323,7 @@ fn mihomo_ssr(node: &OutboundNode, path: &str) -> Result<serde_json::Value, Conf
             "invalid Mihomo SSR endpoint or settings",
         ));
     }
-    if node.udp
-        || node.tls.is_some()
+    if node.tls.is_some()
         || node.dialer_proxy.is_some()
         || node.tfo
         || node.mptcp
@@ -271,13 +332,13 @@ fn mihomo_ssr(node: &OutboundNode, path: &str) -> Result<serde_json::Value, Conf
     {
         return Err(ConfigError::new(
             path,
-            "Mihomo SSR bridge requires TCP without TLS, detour or socket overrides",
+            "Mihomo SSR bridge does not support TLS, detour or socket overrides",
         ));
     }
     Ok(json!({
         "name": OUTBOUND_NAME, "type": "ssr", "server": ip.to_string(), "port": node.port,
         "cipher": cipher, "password": password, "protocol": protocol, "protocol-param": protocol_param,
-        "obfs": obfs, "obfs-param": obfs_param, "udp": false,
+        "obfs": obfs, "obfs-param": obfs_param, "udp": node.udp,
     }))
 }
 
@@ -285,15 +346,23 @@ async fn wait_for_ingress(
     child: &mut Child,
     address: SocketAddr,
     ingress: &Socks5Upstream,
+    ss_address: Option<SocketAddr>,
 ) -> io::Result<()> {
     loop {
         if child.try_wait()?.is_some() {
             return Err(bridge_error("Mihomo exited before SOCKS5 readiness"));
         }
-        if matches!(
-            timeout(PROBE_TIMEOUT, ingress.probe_bridge(address)).await,
-            Ok(Ok(()))
-        ) {
+        let probe = async {
+            ingress.probe_bridge(address).await?;
+            // Pinned Mihomo binds UDP before TCP on a Shadowsocks listener.
+            if let Some(ss_address) = ss_address {
+                tokio::net::TcpStream::connect(ss_address)
+                    .await
+                    .map_err(|_| DialFailure::general())?;
+            }
+            Ok::<(), DialFailure>(())
+        };
+        if matches!(timeout(PROBE_TIMEOUT, probe).await, Ok(Ok(()))) {
             return if child.try_wait()?.is_none() {
                 Ok(())
             } else {
@@ -306,4 +375,51 @@ async fn wait_for_ingress(
 
 fn bridge_error(message: &'static str) -> io::Error {
     io::Error::other(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn udp_opt_in_keeps_socks_tcp_only_and_uses_separate_credentials() {
+        let profile = cn_ir::clash::import_clash_yaml(
+            "proxies: [{name: test, type: ssr, server: 127.0.0.1, port: 8000, cipher: aes-128-cfb, password: secret, protocol: auth_aes128_sha1, obfs: http_simple}]\nrules: ['MATCH,test']",
+        ).unwrap();
+        let mut node = profile.find_node("test").unwrap().clone();
+        for udp in [false, true] {
+            node.udp = udp;
+            let worker = PendingWorker::new(&node).unwrap();
+            let config: serde_json::Value = serde_json::from_slice(&worker.config).unwrap();
+            let listeners = config["listeners"].as_array().unwrap();
+            assert_eq!(listeners.len(), if udp { 2 } else { 1 });
+            assert_eq!(config["proxies"][0]["udp"], udp);
+            assert_eq!(config["rules"], json!([format!("MATCH,{OUTBOUND_NAME}")]));
+            assert_eq!(listeners[0]["type"], "socks");
+            assert_eq!(listeners[0]["udp"], false);
+            assert_eq!(listeners[0]["listen"], "127.0.0.1");
+            let socks_password = listeners[0]["users"][0]["password"].as_str().unwrap();
+            assert!(!format!("{:?}", worker.ingress).contains(socks_password));
+            assert_eq!(worker.ingress.supports_udp(), udp);
+            if udp {
+                assert_eq!(listeners[1]["type"], "shadowsocks");
+                assert_eq!(listeners[1]["listen"], "127.0.0.1");
+                assert_eq!(listeners[1]["udp"], true);
+                assert_eq!(listeners[1]["cipher"], "aes-128-gcm");
+                assert_ne!(listeners[0]["port"], listeners[1]["port"]);
+                let ss_password = listeners[1]["password"].as_str().unwrap();
+                assert!(ss_password.len() == 64 && ss_password != socks_password);
+                assert!(!format!("{:?}", worker.ingress).contains(ss_password));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn exited_worker_rejects_before_polling_ingress_io() {
+        let (worker, alive) = watch::channel(());
+        drop(worker);
+        let result =
+            while_worker_alive::<()>(&alive, async { panic!("polled dead ingress") }).await;
+        assert_eq!(result, Err(DialFailure::general()));
+    }
 }

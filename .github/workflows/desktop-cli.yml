@@ -56,5 +56,6 @@ jobs:
           fi
           export CLASHNEXT_TEST_CN="$cn"
           python -I -c 'import os, pathlib, subprocess; p = os.environ["CLASHNEXT_TEST_CN"]; assert b"--bridge-mihomo" not in subprocess.check_output([p, "proxy", "--help"]); assert b"cannot start Mihomo" not in pathlib.Path(p).read_bytes(); print("default edition excludes Mihomo option and bridge startup code", flush=True)'
+          cargo +stable test -p cn-dataplane --lib --features direct_edition bridge::tests
           cargo +stable build -p cn --bin cn --features direct_edition
           python -I .github/scripts/ssr_mihomo_peer.py

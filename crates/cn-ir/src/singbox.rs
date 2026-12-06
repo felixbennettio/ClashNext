@@ -2433,6 +2433,35 @@ proxies:
     }
 
     #[test]
+    fn ss2022_multiuser_keys_round_trip_between_singbox_and_clash() {
+        for (method, password) in [
+            (
+                "2022-blake3-aes-128-gcm",
+                "AQEBAQEBAQEBAQEBAQEBAQ==:AgICAgICAgICAgICAgICAg==",
+            ),
+            (
+                "2022-blake3-aes-256-gcm",
+                "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=:AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+            ),
+        ] {
+            let json = json!({"outbounds": [{
+                "type": "shadowsocks", "tag": "edge", "server": "127.0.0.1", "server_port": 8388,
+                "method": method, "password": password,
+            }]});
+            let profile = import_singbox_json(&json.to_string()).unwrap();
+            let edge = profile.find_node("edge").unwrap();
+            assert!(edge.udp);
+            assert!(matches!(&edge.settings, OutboundSettings::Shadowsocks {
+                cipher, password: keys, plugin: None, ..
+            } if cipher == method && keys == password));
+            let clash = import_clash_yaml(&export_clash_yaml(&profile).unwrap()).unwrap();
+            assert_eq!(clash.find_node("edge"), Some(edge));
+            let back = import_singbox_json(&export_singbox_json(&clash).unwrap()).unwrap();
+            assert_eq!(back.find_node("edge"), Some(edge));
+        }
+    }
+
+    #[test]
     fn socks4a_round_trip_keeps_remote_dns_and_tcp_only() {
         let json = r#"{"outbounds":[{"type":"socks","tag":"edge","server":"127.0.0.1","server_port":1080,"version":"4a","username":"alice"}]}"#;
         let profile = import_singbox_json(json).unwrap();

@@ -490,3 +490,6 @@ pub(crate) fn packet_tuple(packet: &[u8]) -> Option<(u8, SocketAddr, SocketAddr)
         )
     })
 }
+
+#[cfg(test)]
+mod tests;

@@ -805,3 +805,18 @@ fn mieru_legacy_ir_defaults_and_invalid_ir_export() {
     profile.nodes[index].port = 0;
     assert!(crate::export::export_clash_yaml(&profile).is_err());
 }
+
+#[test]
+fn tailnet_config_round_trip_and_redacted_invalid_origin() {
+    let source = "proxies:\n  - {name: mesh, type: tailscale, hostname: laptop, auth-key: fixture-secret, control-url: 'https://mesh.example:8443', exit-node: node-id, accept-routes: true, x-clashnext-magic-dns: false, udp: true}\nrules: ['MATCH,mesh']";
+    let profile = import_clash_yaml(source).unwrap();
+    let node = profile.find_node("mesh").unwrap();
+    assert!(node.udp && node.server.is_empty() && node.port == 0);
+    let restored = import_clash_yaml(&crate::export::export_clash_yaml(&profile).unwrap()).unwrap();
+    assert_eq!(restored.find_node("mesh"), Some(node));
+    for bad in ["http://mesh.example", "https://secret@mesh.example", "https://mesh.example/?secret"] {
+        let err = import_clash_yaml(&source.replace("https://mesh.example:8443", bad)).unwrap_err();
+        assert_eq!(err.path, "proxies[0].control-url");
+        assert!(!err.to_string().contains("secret"));
+    }
+}

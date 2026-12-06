@@ -333,6 +333,24 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
     let mut m = Mapping::new();
     put(&mut m, "name", node.name.clone());
 
+    if let OutboundSettings::Tailscale { control_url, auth_key, hostname, exit_node, accept_routes, magic_dns } = &node.settings {
+        crate::clash::validate_tail_settings(&node.settings, &prefix)
+            .map_err(|e| ExportError::new(e.path, e.reason))?;
+        if node.port != 0 || !node.server.is_empty() || node.tls.is_some() || node.tfo || node.mptcp
+            || node.dialer_proxy.is_some() || node.interface_name.is_some() || node.routing_mark.is_some() {
+            return Err(ExportError::new(&prefix, "unsupported Tailscale endpoint options"));
+        }
+        put(&mut m, "type", "tailscale");
+        put(&mut m, "control-url", control_url.clone());
+        put(&mut m, "hostname", hostname.clone());
+        put(&mut m, "accept-routes", *accept_routes);
+        put(&mut m, "udp", node.udp);
+        if !*magic_dns { put(&mut m, "x-clashnext-magic-dns", false); }
+        if let Some(key) = auth_key { put(&mut m, "auth-key", key.clone()); }
+        if let Some(exit) = exit_node { put(&mut m, "exit-node", exit.clone()); }
+        return Ok(m);
+    }
+
     let implicit_tls = matches!(
         node.settings,
         OutboundSettings::Tuic { .. } | OutboundSettings::AnyTls { .. }

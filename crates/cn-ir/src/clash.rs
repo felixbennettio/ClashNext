@@ -450,9 +450,49 @@ pub fn validate_mieru(node: &OutboundNode, path: &str) -> std::result::Result<()
     Ok(())
 }
 
+pub(crate) fn validate_tail_settings(settings: &OutboundSettings, path: &str) -> Result<()> {
+    let OutboundSettings::Tailscale { control_url, hostname, auth_key, exit_node, .. } = settings else {
+        return Err(error(path, "expected Tailscale settings"));
+    };
+    let invalid_url = || error(format!("{path}.control-url"), "expected HTTPS control origin");
+    let url = url::Url::parse(control_url).map_err(|_| invalid_url())?;
+    if url.scheme() != "https" || !url.has_host() || !url.username().is_empty()
+        || url.password().is_some() || url.query().is_some() || url.fragment().is_some()
+        || url.path() != "/" || url.port_or_known_default() == Some(0) {
+        return Err(invalid_url());
+    }
+    if hostname.is_empty() || hostname.len() > 63 || hostname.starts_with('-') || hostname.ends_with('-')
+        || !hostname.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err(error(format!("{path}.hostname"), "expected DNS label"));
+    }
+    for (field, value) in [("auth-key", auth_key), ("exit-node", exit_node)] {
+        if value.as_deref().is_some_and(|v| v.is_empty() || v.len() > 4096 || v.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())) {
+            return Err(error(format!("{path}.{field}"), "invalid field value"));
+        }
+    }
+    Ok(())
+}
+
 fn node(mut f: Fields) -> Result<OutboundNode> {
     let name = f.text("name")?;
     let kind = f.text("type")?;
+    if kind == "tailscale" {
+        let settings = OutboundSettings::Tailscale {
+            control_url: f.optional("control-url")?.unwrap_or_else(default_tailscale_control),
+            hostname: f.optional("hostname")?.unwrap_or_else(|| "clashnext".into()),
+            auth_key: f.optional("auth-key")?,
+            exit_node: f.optional("exit-node")?,
+            accept_routes: f.optional("accept-routes")?.unwrap_or(false),
+            magic_dns: f.optional("x-clashnext-magic-dns")?.unwrap_or(true),
+        };
+        validate_tail_settings(&settings, &f.path)?;
+        let udp = f.optional("udp")?.unwrap_or(false);
+        f.finish()?;
+        return Ok(OutboundNode {
+            name, settings, udp, server: String::new(), port: 0, tls: None,
+            tfo: false, mptcp: false, dialer_proxy: None, interface_name: None, routing_mark: None,
+        });
+    }
     let settings = match kind.as_str() {
         "http" => OutboundSettings::Http {
             username: f.optional("username")?,

@@ -3,6 +3,10 @@ name = "cn-mesh"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+
+[features]
+direct_edition = ["tokio/process", "dep:zeroize"]
 
 [dependencies]
 blake2 = "0.10"
@@ -12,6 +16,11 @@ cn-ir.workspace = true
 boringtun.workspace = true
 ipnet.workspace = true
 tokio.workspace = true
+chrono.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize = { version = "1.8", optional = true }
 
 [dev-dependencies]
 base64.workspace = true

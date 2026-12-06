@@ -6,7 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-direct_edition = ["tokio/process", "dep:tempfile", "dep:argon2"]
+direct_edition = ["tokio/process", "dep:tempfile", "dep:argon2", "cn-mesh/direct_edition"]
 
 [dependencies]
 aes = "0.8"

@@ -46,6 +46,12 @@ cn sync pull --output profile.yaml --target https://sync.example.org/vault --pas
 ```
 
 `proxy` binds a loopback Mixed listener (auto-detecting `SOCKS5` TCP/UDP, `HTTP CONNECT`, and plain HTTP proxy requests on the same port) and routes sessions using `profile.rules` or a memory-mapped `--cnrb` blob. Supported targets are `socks5` (TCP/UDP), `http` (plain or TLS), `trojan` (TCP/UDP over TLS or `ws`), `ss` (TCP/UDP `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`), `vless` (TCP, TLS, `ws`, or `httpupgrade`), multi-hop `dialer-proxy` (`detour`) chains, `select` / `fallback` / `url-test` policy groups, loopback `DIRECT`, and `REJECT`. `--http-controller` serves loopback Clash-compatible REST endpoints (`/version`, `/proxies`, `/rules`, `/traffic`, `/configs`, `/memory-warning`) protected by constant-time Bearer `secret` verification. `sync` encrypts and authenticates vaults locally (`XChaCha20-Poly1305` + `Argon2id`) before storing or pushing over `https://` with optional `If-Match` concurrency checks.
+## Diagnose a profile and update its rules
+
+Run `cn doctor --profile profile.yaml --cnrb rules.cnrb` to parse the profile and verify the compiled rules. Pass `--control 127.0.0.1:9091` to read Fake-IP usage from a proxy started with the same `--control` address. `--dns-name` queries the selected resolver. `--probe-url` measures a complete HTTP(S) probe through the selected `--node`. Direct-edition builds accept a trusted engine path with `--bridge-mihomo`, `--bridge-singbox` or `--bridge-xray` to read its version.
+
+Install a publisher's signed CNRB with `cn update-rules --manifest manifest.json --public-key "$PUBLIC_KEY_HEX" --state-dir rules-state`. Obtain the 32-byte Ed25519 public key separately from the publisher. For HTTPS, replace `--manifest` with `--manifest-url`. The JSON result gives the installed `active_path` after ten seconds of on-disk health checks. Supply this path to `cn proxy --cnrb` when starting the proxy.
+
 ## Platform concept previews
 
 ### iOS and Android preview

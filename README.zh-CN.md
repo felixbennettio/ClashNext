@@ -6,6 +6,12 @@
 
 ClashNext 使用 Rust 共享路由核心，并为 Apple 和 Android 提供原生客户端。目前可以检查与互转静态 Clash/Surge/Sing-box 配置、编译并内存映射 `CNRB` v1 二进制规则索引、解释规则命中原因、运行分流 DNS 解析器（支持 `tls://` DoT 加密上游）、通过 `CNS1` 零知识加密容器同步配置，以及在回环 Mixed（`SOCKS5` + `SOCKS5 UDP ASSOCIATE` + `HTTP CONNECT` + 明文 HTTP）同端口监听器上通过 `SOCKS5`（TCP/UDP）、`HTTP(S) CONNECT`、`Trojan`（TLS/WSS TCP 与 UDP）、`Shadowsocks AEAD`（TCP/UDP，`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`）、`VLESS`（TCP/TLS/WS/HTTPUpgrade）出站、`dialer-proxy`（`detour`）多跳代理链及 `Select` / `Fallback` / `UrlTest` 策略组转发会话，具备 Fake-IP 域名还原、逐跳实时遥测、不断流原子热重载与回环 Clash 兼容 HTTP REST 控制面。Apple 宿主已嵌入单对端 WireGuard 扩展，仅为一个私有 IPv4 主机（`/32`）设置路由。**尚未在已签名的 Mac 或 iPhone 上验证系统 VPN 转发。** 能导入某种未实现协议或传输层的节点，不等于已经能用该节点转发流量。
 
+## 配置诊断与签名规则更新
+
+运行 `cn doctor --profile profile.yaml --cnrb rules.cnrb` 解析配置并校验规则文件。若代理启动时指定了 `--control 127.0.0.1:9091`，给 `doctor` 传入相同地址即可读取 Fake-IP 池使用量。`--dns-name` 向分流选定的解析器查询，`--probe-url` 通过 `--node` 指定的出站测量完整 HTTP(S) 请求耗时。直连版可通过 `--bridge-mihomo`、`--bridge-singbox` 或 `--bridge-xray` 读取指定可信程序的版本。
+
+使用 `cn update-rules --manifest manifest.json --public-key "$PUBLIC_KEY_HEX" --state-dir rules-state` 安装签名规则。通过独立渠道获取发布者的 32 字节 Ed25519 公钥。远程 HTTPS 清单使用 `--manifest-url`。持续十秒的磁盘健康检查通过后，JSON 的 `active_path` 给出可供 `cn proxy --cnrb` 启动使用的文件。
+
 ## macOS 桌面 GUI 概念预览
 
 [![macOS 桌面 GUI 概念图，展示实时信号流、流量曲线、命中解释和连接表](docs/screenshots/desktop-preview.png)](docs/screenshots/desktop-preview.png)

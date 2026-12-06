@@ -70,6 +70,14 @@ def main():
         bridge["listen_tcp"](direct)
         with xray["run_xray"](peer, directory, {"network": "raw"}, {"id": xray["USER"]}, (routed_port,)) as upstream:
             with client(directory, binary, upstream, routed_port, xray["USER"]) as (port, pid):
+                report = json.loads(subprocess.check_output([
+                    os.environ["CLASHNEXT_TEST_CN"], "doctor", "--profile", str(directory / "bridge.json"),
+                    "--bridge-xray", str(binary),
+                ], timeout=TIMEOUT))
+                assert report["checks"]["outbounds"]["engines"] == [
+                    {"engine": "Xray", "status": "observed", "version": "25.10.15"}
+                ]
+                print("Doctor observed pinned Xray 25.10.15", flush=True)
                 xray["exercise_tcp"](port, routed)
                 xray["exercise_tcp"](port, direct)
                 bridge["kill_bridge"](binary, pid)

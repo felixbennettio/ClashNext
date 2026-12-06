@@ -1,3 +1,6 @@
+mod doctor;
+mod update_rules;
+
 use clap::{Parser, Subcommand, ValueEnum};
 use cn_dataplane::{
     controller::{ControllerConfig, HttpControllerServer},
@@ -43,6 +46,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Inspect profile integrity, DNS, TLS, outbounds, and the running controller.
+    Doctor(doctor::Args),
+    /// Verify and install a signed rule update.
+    UpdateRules(update_rules::Args),
     /// Explain the first rule matching a destination, without issuing DNS queries.
     Why(Why),
     /// Compile profile rules into a deterministic, SHA-256-verified `CNRB` v1 binary blob.
@@ -314,6 +321,7 @@ async fn handle_control_client(
         }
         let response = match serde_json::from_str::<Value>(&line) {
             Ok(cmd) => match cmd.get("op").and_then(Value::as_str) {
+                Some("diagnostics") => doctor::live(&runtime),
                 Some("stats") => json!({
                     "ok": true,
                     "stats": runtime.snapshot(),
@@ -372,6 +380,8 @@ async fn serve_control(
 
 fn run() -> Result<Option<Value>, String> {
     match Cli::parse().command {
+        Command::Doctor(args) => doctor::run(args).map(Some),
+        Command::UpdateRules(args) => update_rules::run(args).map(Some),
         Command::Why(args) => {
             if let Some(cnrb_path) = &args.cnrb {
                 let table = RuleTable::mmap_cnrb(cnrb_path, true).map_err(|e| e.to_string())?;

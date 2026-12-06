@@ -383,6 +383,57 @@ fn mihomo_mieru(node: &OutboundNode, path: &str) -> Result<serde_json::Value, Co
     Ok(outbound)
 }
 
+fn validate_ssr_modes(
+    cipher: &str,
+    protocol: &str,
+    obfs: &str,
+    path: &str,
+) -> Result<String, ConfigError> {
+    // The v1.19.15 SSR adapter accepts legacy stream methods and none/dummy.
+    // Its Shadowsocks AEAD methods are only valid for the separate UDP ingress.
+    let cipher = cipher.to_ascii_lowercase();
+    if !matches!(
+        cipher.as_str(),
+        "aes-128-cfb"
+            | "aes-192-cfb"
+            | "aes-256-cfb"
+            | "aes-128-ctr"
+            | "aes-192-ctr"
+            | "aes-256-ctr"
+            | "rc4-md5"
+            | "chacha20"
+            | "chacha20-ietf"
+            | "xchacha20"
+            | "none"
+            | "dummy"
+    ) {
+        return Err(ConfigError::new(path, "unsupported Mihomo SSR cipher"));
+    }
+    if !matches!(
+        protocol,
+        "origin"
+            | "auth_sha1_v4"
+            | "auth_aes128_md5"
+            | "auth_aes128_sha1"
+            | "auth_chain_a"
+            | "auth_chain_b"
+    ) {
+        return Err(ConfigError::new(path, "unsupported Mihomo SSR protocol"));
+    }
+    if !matches!(
+        obfs,
+        "plain"
+            | "http_simple"
+            | "http_post"
+            | "random_head"
+            | "tls1.2_ticket_auth"
+            | "tls1.2_ticket_fastauth"
+    ) {
+        return Err(ConfigError::new(path, "unsupported Mihomo SSR obfs"));
+    }
+    Ok(cipher)
+}
+
 fn mihomo_outbound(node: &OutboundNode, path: &str) -> Result<serde_json::Value, ConfigError> {
     if matches!(node.settings, OutboundSettings::Mieru { .. }) {
         return mihomo_mieru(node, path);
@@ -421,6 +472,7 @@ fn mihomo_outbound(node: &OutboundNode, path: &str) -> Result<serde_json::Value,
             {
                 return Err(ConfigError::new(path, "invalid Mihomo SSR settings"));
             }
+            let cipher = validate_ssr_modes(cipher, protocol, obfs, path)?;
             Ok(json!({
                 "name": OUTBOUND_NAME, "type": "ssr", "server": ip.to_string(), "port": node.port,
                 "cipher": cipher, "password": password, "protocol": protocol, "protocol-param": protocol_param,
@@ -734,6 +786,60 @@ mod tests {
                 let ss_password = listeners[1]["password"].as_str().unwrap();
                 assert!(ss_password.len() == 64 && ss_password != socks_password);
                 assert!(!format!("{:?}", worker.ingress).contains(ss_password));
+            }
+        }
+    }
+
+    #[test]
+    fn validates_ssr_settings_before_reserving_or_starting_a_worker() {
+        for (cipher, protocol, obfs, expected) in [
+            (
+                "AES-192-CTR",
+                "auth_chain_b",
+                "tls1.2_ticket_fastauth",
+                None,
+            ),
+            (
+                "aes-128-gcm",
+                "origin",
+                "plain",
+                Some("unsupported Mihomo SSR cipher"),
+            ),
+            (
+                "table",
+                "origin",
+                "plain",
+                Some("unsupported Mihomo SSR cipher"),
+            ),
+            (
+                "none",
+                "auth_chain_c",
+                "plain",
+                Some("unsupported Mihomo SSR protocol"),
+            ),
+            (
+                "rc4-md5",
+                "origin",
+                "http",
+                Some("unsupported Mihomo SSR obfs"),
+            ),
+        ] {
+            let yaml = format!("proxies: [{{name: test, type: ssr, server: 127.0.0.1, port: 8000, cipher: {cipher}, password: fixture, protocol: {protocol}, protocol-param: '42:peer', obfs: {obfs}, obfs-param: localhost}}]\nrules: ['MATCH,test']");
+            let profile = cn_ir::clash::import_clash_yaml(&yaml).unwrap();
+            let result = mihomo_outbound(profile.find_node("test").unwrap(), "proxies[test]");
+            if let Some(reason) = expected {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    (error.path.as_str(), error.reason),
+                    ("proxies[test]", reason)
+                );
+            } else {
+                let outbound = result.unwrap();
+                assert_eq!(outbound["cipher"], "aes-192-ctr");
+                assert_eq!(outbound["protocol"], protocol);
+                assert_eq!(outbound["protocol-param"], "42:peer");
+                assert_eq!(outbound["obfs"], obfs);
+                assert_eq!(outbound["obfs-param"], "localhost");
             }
         }
     }

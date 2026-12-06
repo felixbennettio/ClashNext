@@ -1,6 +1,6 @@
 # P4.4h 出站回归矩阵
 
-基线为主线 `0c3b65b`。以下证据对应 CI 中运行的配置与对端。`cn proxy` 用例通过回环入站发起请求。表中的 TCP 和 UDP 指有效载荷，外层传输另列。配置导入与导出由 [Clash IR 测试](../crates/cn-ir/src/clash_tests.rs)、[Sing-box IR 测试](../crates/cn-ir/src/singbox.rs) 和 [CLI 转换测试](../bins/cn/tests/convert.rs) 覆盖。
+基线为主线 `24237b1c`。以下证据对应 CI 中运行的配置与对端。`cn proxy` 用例通过回环入站发起请求。表中的 TCP 和 UDP 指有效载荷，外层传输另列。配置导入与导出由 [Clash IR 测试](../crates/cn-ir/src/clash_tests.rs)、[Sing-box IR 测试](../crates/cn-ir/src/singbox.rs) 和 [CLI 转换测试](../bins/cn/tests/convert.rs) 覆盖。
 
 | 出站与配置 | 转发证据 | 失败路径或覆盖边界 | 对端与入口 |
 |---|---|---|---|
@@ -33,9 +33,9 @@
 
 Ubuntu、Windows 的 CLI 任务运行协议对端。Rust 与 Apple 工作流覆盖工作区与未签名应用构建，Android 任务覆盖离线配置检查器，WireGuard 任务在 Linux 网络命名空间内运行。签名 NetworkExtension 转发由授权设备另行验收。[桌面工作流](../.github/workflows/desktop-cli.yml) · [Rust 与 Apple](../.github/workflows/cn-ir.yml) · [Android](../.github/workflows/android.yml)
 
-### 后续 PR 的回归用例
+### 兼容协议与路由策略回归
 
-这些条目跟踪最终提交需要复核的用例。合入状态和四项主线检查随顺序验收更新。
+下列用例已在各 PR 最终提交上复核，主线运行记录见文末。
 
 | 配置 | 转发与拒绝用例 | 对端与范围 |
 |---|---|---|
@@ -53,3 +53,22 @@ Ubuntu、Windows 的 CLI 任务运行协议对端。Rust 与 Apple 工作流覆�
 | TUIC v4 Windows IPv4 | token 认证，`native` 与 `quic` UDP 回环及来源过滤 | [Mihomo v1.19.15 替代对端](../.github/scripts/tuic4_peer.py)。官方 0.8.5 提供 Windows IPv6 和 Ubuntu 双栈证据 |
 
 完整阶段要求见[协议路线图](PROTOCOL-COVERAGE.md)。
+
+### 最终提交与主线检查
+
+| PR | 测试提交 | 主线提交 | 推送工作流 |
+|---|---|---|---|
+| [#59](https://github.com/felixbennettio/ClashNext/pull/59) | `db66a27c` | `0c3b65b9` | [Android debug inspector](https://github.com/felixbennettio/ClashNext/actions/runs/47597037688) · [Desktop CLI](https://github.com/felixbennettio/ClashNext/actions/runs/47597037703) · [Rust and Apple](https://github.com/felixbennettio/ClashNext/actions/runs/47597037745) · [WireGuard kernel interop](https://github.com/felixbennettio/ClashNext/actions/runs/47597037687) |
+| [#60](https://github.com/felixbennettio/ClashNext/pull/60) | `9719ca12` | `7e1b5c74` | [Android debug inspector](https://github.com/felixbennettio/ClashNext/actions/runs/47599982876) · [Desktop CLI](https://github.com/felixbennettio/ClashNext/actions/runs/47599982967) · [Rust and Apple](https://github.com/felixbennettio/ClashNext/actions/runs/47599982857) · [WireGuard kernel interop](https://github.com/felixbennettio/ClashNext/actions/runs/47599982961) |
+| [#61](https://github.com/felixbennettio/ClashNext/pull/61) | `cafc21fb` | `0b1ffab4` | [Android debug inspector](https://github.com/felixbennettio/ClashNext/actions/runs/47605550754) · [Desktop CLI](https://github.com/felixbennettio/ClashNext/actions/runs/47605550808) · [Rust and Apple](https://github.com/felixbennettio/ClashNext/actions/runs/47605550833) · [WireGuard kernel interop](https://github.com/felixbennettio/ClashNext/actions/runs/47605550802) |
+| [#62](https://github.com/felixbennettio/ClashNext/pull/62) | `e0791664` | `ce38e408` | [Android debug inspector](https://github.com/felixbennettio/ClashNext/actions/runs/47614888419) · [Desktop CLI](https://github.com/felixbennettio/ClashNext/actions/runs/47614888422) · [Rust and Apple](https://github.com/felixbennettio/ClashNext/actions/runs/47614888467) · [WireGuard kernel interop](https://github.com/felixbennettio/ClashNext/actions/runs/47614888429) |
+| [#63](https://github.com/felixbennettio/ClashNext/pull/63) | `cc497e4d` | `ec918190` | [Android debug inspector](https://github.com/felixbennettio/ClashNext/actions/runs/47617527733) · [Desktop CLI](https://github.com/felixbennettio/ClashNext/actions/runs/47617527751) · [Rust and Apple](https://github.com/felixbennettio/ClashNext/actions/runs/47617527709) · [WireGuard kernel interop](https://github.com/felixbennettio/ClashNext/actions/runs/47617527750) |
+| [#64](https://github.com/felixbennettio/ClashNext/pull/64) | `3dca60b9` | `6f2727db` | [Android debug inspector](https://github.com/felixbennettio/ClashNext/actions/runs/47620290323) · [Desktop CLI](https://github.com/felixbennettio/ClashNext/actions/runs/47620290361) · [Rust and Apple](https://github.com/felixbennettio/ClashNext/actions/runs/47620290370) · [WireGuard kernel interop](https://github.com/felixbennettio/ClashNext/actions/runs/47620290430) |
+| [#65](https://github.com/felixbennettio/ClashNext/pull/65) | `573ac6d3` | `ea8779b5` | [Android debug inspector](https://github.com/felixbennettio/ClashNext/actions/runs/47622771048) · [Desktop CLI](https://github.com/felixbennettio/ClashNext/actions/runs/47622771032) · [Rust and Apple](https://github.com/felixbennettio/ClashNext/actions/runs/47622771024) · [WireGuard kernel interop](https://github.com/felixbennettio/ClashNext/actions/runs/47622770978) |
+| [#66](https://github.com/felixbennettio/ClashNext/pull/66) | `7c6934b4` | `ab255400` | [Android debug inspector](https://github.com/felixbennettio/ClashNext/actions/runs/47626065898) · [Desktop CLI](https://github.com/felixbennettio/ClashNext/actions/runs/47626065886) · [Rust and Apple](https://github.com/felixbennettio/ClashNext/actions/runs/47626065989) · [WireGuard kernel interop](https://github.com/felixbennettio/ClashNext/actions/runs/47626065859) |
+| [#67](https://github.com/felixbennettio/ClashNext/pull/67) | `2b45f690` | `f9e2399e` | [Android debug inspector](https://github.com/felixbennettio/ClashNext/actions/runs/47629494265) · [Desktop CLI](https://github.com/felixbennettio/ClashNext/actions/runs/47629494205) · [Rust and Apple](https://github.com/felixbennettio/ClashNext/actions/runs/47629494264) · [WireGuard kernel interop](https://github.com/felixbennettio/ClashNext/actions/runs/47629494273) |
+| [#68](https://github.com/felixbennettio/ClashNext/pull/68) | `423bed58` | `244bbb59` | [Android debug inspector](https://github.com/felixbennettio/ClashNext/actions/runs/47633623739) · [Desktop CLI](https://github.com/felixbennettio/ClashNext/actions/runs/47633623733) · [Rust and Apple](https://github.com/felixbennettio/ClashNext/actions/runs/47633623754) · [WireGuard kernel interop](https://github.com/felixbennettio/ClashNext/actions/runs/47633623738) |
+| [#69](https://github.com/felixbennettio/ClashNext/pull/69) | `610d3e75` | `311e70d7` | [Android debug inspector](https://github.com/felixbennettio/ClashNext/actions/runs/47638058532) · [Desktop CLI](https://github.com/felixbennettio/ClashNext/actions/runs/47638058498) · [Rust and Apple](https://github.com/felixbennettio/ClashNext/actions/runs/47638058618) · [WireGuard kernel interop](https://github.com/felixbennettio/ClashNext/actions/runs/47638058570) |
+| [#70](https://github.com/felixbennettio/ClashNext/pull/70) | `bbb51138` | `4a154d73` | [Android debug inspector](https://github.com/felixbennettio/ClashNext/actions/runs/47642210138) · [Desktop CLI](https://github.com/felixbennettio/ClashNext/actions/runs/47642210203) · [Rust and Apple](https://github.com/felixbennettio/ClashNext/actions/runs/47642210088) · [WireGuard kernel interop](https://github.com/felixbennettio/ClashNext/actions/runs/47642210208) |
+| [#71](https://github.com/felixbennettio/ClashNext/pull/71) | `5731b436` | `0d1e8a3c` | [Android debug inspector](https://github.com/felixbennettio/ClashNext/actions/runs/47646631848) · [Desktop CLI](https://github.com/felixbennettio/ClashNext/actions/runs/47646631844) · [Rust and Apple](https://github.com/felixbennettio/ClashNext/actions/runs/47646631787) · [WireGuard kernel interop](https://github.com/felixbennettio/ClashNext/actions/runs/47646631839) |
+| [#72](https://github.com/felixbennettio/ClashNext/pull/72) | `225a6977` | `24237b1c` | [Android debug inspector](https://github.com/felixbennettio/ClashNext/actions/runs/47652137458) · [Desktop CLI](https://github.com/felixbennettio/ClashNext/actions/runs/47652137407) · [Rust and Apple](https://github.com/felixbennettio/ClashNext/actions/runs/47652137400) · [WireGuard kernel interop](https://github.com/felixbennettio/ClashNext/actions/runs/47652137432) |

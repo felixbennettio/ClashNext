@@ -21,7 +21,7 @@ const PORT: u16 = 8000;
 const WAIT: Duration = Duration::from_secs(6);
 const MTU: u16 = 1420;
 
-async fn mock_peer(socket: UdpSocket, mut peer: Peer) {
+pub(crate) async fn mock_peer(socket: UdpSocket, mut peer: Peer) {
     let (output, mut packets) = mpsc::channel(32);
     let mut device = QueueDevice {
         mtu: usize::from(MTU),

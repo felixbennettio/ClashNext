@@ -65,6 +65,8 @@ Ubuntu / Windows 的 Desktop CLI 夹具使用带校验和的 sing-box v1.12.13�
 
 Hysteria 1 原生出站支持协议 v3 的 TCP 流和 UDP 数据报，使用经过证书校验的 QUIC TLS 1.3，并支持可选 XPlus 外层混淆。Clash YAML 保留文本或 Base64 认证、SNI、ALPN 和握手带宽字段。运行时要求数字 IP 端点。UDP 按目标保留独立会话和控制流，支持有界分片重组并校验会话、来源和端口。`ports` 支持逗号分隔的端口和闭区间，最多 4096 个不同端口。`hop-interval` 默认 10 秒，最短 8 秒。端口轮换可与 XPlus 组合使用。Brutal 按服务端协商的上传速率、平滑 RTT 和近期交付比例调整发送窗口与发包节奏。
 
+Desktop CLI 的 TUIC v4 回环验收要求 `native`（QUIC 数据报）和 `quic`（QUIC 单向流）均完成 SOCKS5 UDP 往返，并丢弃源端口不符的响应。官方 TUIC 0.8.5 发行版用于两平台的 TCP、IPv6 UDP 和 Ubuntu 的 IPv4 UDP。该版 UDP 中继绑定 IPv6 通配地址，在 Windows 上发送到 IPv4 目标会返回 `WSAEFAULT`。Windows 的 IPv4 用例另启 Mihomo v1.19.15 官方发行版，以 `token` 入站接收原生 `cn` 的流量，并将目标限制到 `127.0.0.1`。脚本复用现有下载器校验发行包大小和 SHA-256。验收时核对两种模式各自的对端、目标地址和来源过滤日志。[TUIC v4 用例](../.github/scripts/tuic4_peer.py) · [Mihomo 发行包固定值](../.github/scripts/ssr_mihomo_peer.py)
+
 在各子阶段内按协议或依赖拆分 PR，合并后核对 `main` 的四条 GitHub Actions 工作流。验收从 `cn proxy` 或统一 TUN 走实际路由，按协议能力检查 TCP、UDP、IPv4/IPv6、认证失败以及配置转换。CI 记录区分字节向量、仓库内对端与独立实现。运行时遵守回环 DIRECT 限制、证书验证和失败后无直连降级的约束。
 
 外部引擎桥随 P4.4f 交付。P4.5 交付签名规则更新、回滚和 `cn doctor`，并在 `cn doctor` 中加入桥接诊断。签名 Apple 系统转发按 Mac、iPhone 的顺序验收。

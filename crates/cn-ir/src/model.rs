@@ -511,7 +511,7 @@ fn default_wg_mtu() -> u16 {
 fn default_wg_keepalive() -> u16 {
     25
 }
-fn default_tailscale_control() -> String {
+pub(crate) fn default_tailscale_control() -> String {
     "https://controlplane.tailscale.com".to_string()
 }
 

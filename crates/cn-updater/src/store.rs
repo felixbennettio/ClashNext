@@ -1,9 +1,13 @@
-use crate::{probe, source::read_file, Installed, Manifest, MAX_ASSET};
+use crate::{
+    probe,
+    source::{open_file, read_file},
+    Installed, Manifest, MAX_ASSET,
+};
 use anyhow::{bail, ensure, Context, Result};
 use cn_rules::RuleTable;
 use std::{
     fs::{self, File, OpenOptions},
-    io::{ErrorKind, Write},
+    io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -43,6 +47,57 @@ impl Slot {
     }
 }
 
+fn marker(dir: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+    let path = dir.join(name);
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+        Ok(_) => Ok(Some(read_file(&path, 1)?)),
+    }
+}
+
+fn committed_slot(dir: &Path) -> Result<Slot> {
+    ensure!(
+        fs::symlink_metadata(dir)?.is_dir(),
+        "invalid state directory"
+    );
+    // After an interruption the journal names the last committed slot, including
+    // '-' when the first installation never committed. Only the updater repairs it.
+    let bytes = match marker(dir, JOURNAL)? {
+        Some(previous) => previous,
+        None => marker(dir, ACTIVE)?.context("missing active slot")?,
+    };
+    ensure!(bytes != b"-", "no committed rule slot");
+    Slot::parse(&bytes)
+}
+
+/// Cheap polling hint. An unlocked header comparison may defer a reload but
+/// can never authorize publishing bytes from a slot.
+pub fn committed_rules_changed(dir: &Path, current: &RuleTable) -> Result<bool> {
+    let mut file = open_file(&committed_slot(dir)?.path(dir), MAX_ASSET)?;
+    let mut header = [0; cn_rules::cnrb::CNRB_HEADER_LEN];
+    file.read_exact(&mut header)?;
+    Ok(current.as_cnrb_bytes()[..header.len()] != header[..])
+}
+
+/// Read a coherent committed snapshot from a trusted app-private updater store.
+/// The shared lock excludes activation, rollback and slot reuse while copying.
+pub fn read_committed_rules(dir: &Path) -> Result<RuleTable> {
+    let bytes = {
+        let lock = open_file(&dir.join("update.lock"), 0).context("open updater lock")?;
+        #[cfg(unix)]
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockShared)
+            .context("update in progress or updater lock unavailable")?;
+        #[cfg(windows)]
+        fs2::FileExt::try_lock_shared(&lock)
+            .context("update in progress or updater lock unavailable")?;
+        #[cfg(not(any(unix, windows)))]
+        bail!("shared updater locks unsupported on this platform");
+        read_file(&committed_slot(dir)?.path(dir), MAX_ASSET)?
+    };
+    RuleTable::from_cnrb_bytes(bytes, true).context("invalid committed CNRB")
+}
+
 pub(crate) struct Store<'a> {
     dir: &'a Path,
     // Never unlink the lock file. Another process may already have opened its inode.
@@ -72,7 +127,7 @@ impl<'a> Store<'a> {
         #[cfg(windows)]
         fs2::FileExt::try_lock_exclusive(&lock).context("cannot acquire exclusive updater lock")?;
         let store = Self { dir, _lock: lock };
-        if let Some(journal) = store.marker(JOURNAL)? {
+        if let Some(journal) = marker(dir, JOURNAL)? {
             let previous = if journal == b"-" {
                 None
             } else {
@@ -85,17 +140,11 @@ impl<'a> Store<'a> {
         Ok(store)
     }
 
-    fn marker(&self, name: &str) -> Result<Option<Vec<u8>>> {
-        let path = self.dir.join(name);
-        match fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
-            Ok(_) => Ok(Some(read_file(&path, 1)?)),
-        }
-    }
-
     fn active(&self) -> Result<Option<Slot>> {
-        self.marker(ACTIVE)?.as_deref().map(Slot::parse).transpose()
+        marker(self.dir, ACTIVE)?
+            .as_deref()
+            .map(Slot::parse)
+            .transpose()
     }
 
     fn sync_dir(&self) -> Result<()> {

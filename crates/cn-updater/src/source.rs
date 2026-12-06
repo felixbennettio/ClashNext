@@ -103,6 +103,10 @@ impl Reader<'_> {
 }
 
 pub(crate) fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    bounded_read(open_file(path, limit)?, limit)
+}
+
+pub(crate) fn open_file(path: &Path, limit: u64) -> Result<fs::File> {
     ensure!(
         fs::symlink_metadata(path)?.is_file(),
         "expected regular file"
@@ -122,7 +126,7 @@ pub(crate) fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
         meta.is_file() && meta.len() <= limit,
         "file exceeds length limit or is not regular"
     );
-    bounded_read(file, limit)
+    Ok(file)
 }
 
 fn bounded_read(reader: impl Read, limit: u64) -> Result<Vec<u8>> {

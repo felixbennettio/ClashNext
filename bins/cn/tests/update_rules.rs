@@ -193,6 +193,17 @@ fn recovers_uncommitted_switch_even_when_new_fetch_fails() {
     f.seed_active();
     fs::write(f.state.join("pending-previous-slot"), b"A").unwrap();
     fs::write(f.state.join("active-slot"), b"B").unwrap();
+    fs::write(f.state.join("update.lock"), b"").unwrap();
+    fs::write(f.state.join("slot-b.cnrb"), bundle("NEW")).unwrap();
+    let committed = cn_updater::read_committed_rules(&f.state).unwrap();
+    assert!(matches!(
+        committed.evaluate(&Query::default()),
+        Decision::Matched { target: "OLD", .. }
+    ));
+    assert!(!cn_updater::committed_rules_changed(&f.state, &committed).unwrap());
+    fs::write(f.state.join("pending-previous-slot"), b"-").unwrap();
+    assert!(cn_updater::read_committed_rules(&f.state).is_err());
+    fs::write(f.state.join("pending-previous-slot"), b"A").unwrap();
     fs::remove_file(&f.manifest).unwrap();
     failed(f.offline().output().unwrap(), "read");
     f.assert_old();

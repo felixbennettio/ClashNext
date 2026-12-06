@@ -10,6 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "proxy/live_rules.rs"]
+mod live_rules;
+
 const WAIT: Duration = Duration::from_secs(5);
 
 struct Server(Child);

@@ -1,8 +1,9 @@
-"""Verify native TUIC v4 TCP and UDP against the pinned official 0.8.5 server."""
+"""Verify native TUIC v4 against the official 0.8.5 server and a Windows IPv4 Mihomo peer."""
 
 import hashlib
 import json
 import os
+import re
 import runpy
 import select
 import socket
@@ -60,6 +61,27 @@ def run_peer(binary, directory, cert, key):
     return helpers["run"]([str(binary), "-c", str(config)], ready)
 
 
+def run_mihomo_peer(binary, directory, cert, key):
+    config = directory / "config.yaml"
+    config.write_text(json.dumps({
+        "mode": "rule", "log-level": "info",
+        "listeners": [{
+            "name": "fixture", "type": "tuic", "listen": LOOPBACK, "port": "0",
+            "token": [TOKEN], "alpn": ["h3"],
+            "certificate": cert.name, "private-key": key.name,
+        }],
+        "rules": [f"IP-CIDR,{LOOPBACK}/32,DIRECT,no-resolve", "MATCH,REJECT"],
+    }), encoding="utf-8")
+
+    def ready(line):
+        match = re.search(rf"Tuic\[fixture\] proxy listening at: {re.escape(LOOPBACK)}:(\d+)", line)
+        if match and 0 < int(match[1]) <= 65535:
+            return int(match[1])
+        return None
+
+    return helpers["run"]([str(binary), "-d", str(directory), "-f", str(config)], ready)
+
+
 def run_cn(binary, directory, peer_port, token, ca, *, udp_mode=None):
     profile = directory / "tuic-client.yaml"
     profile.write_text(json.dumps({
@@ -102,6 +124,14 @@ def exercise_udp(listener, payloads, family, loopback):
             assert client.recv(4096) == header + response
 
 
+def check_udp_modes(cn, directory, peer_port, ca, targets, peer_name):
+    for mode, payload in (("native", b"TUIC datagram"), ("quic", bytes(range(250)) * 14)):
+        with run_cn(cn, directory, peer_port, TOKEN, ca, udp_mode=mode) as listener:
+            for family, loopback in targets:
+                exercise_udp(listener, (b"TUIC UDP", payload), family, loopback)
+                print(f"{peer_name} {mode} UDP via {loopback} and source filtering: ok", flush=True)
+
+
 def main():
     cn = Path(os.environ["CLASHNEXT_TEST_CN"]).resolve(strict=True)
     with (tempfile.TemporaryDirectory(prefix="clashnext-tuic4-") as temp,
@@ -134,11 +164,14 @@ def main():
             # The release uses an IPv6 UDP socket and IPv4 send_to returns WSAEFAULT on Windows.
             if sys.platform == "linux":
                 targets.append((socket.AF_INET, LOOPBACK))
-            for mode, payload in (("native", b"TUIC datagram"), ("quic", bytes(range(250)) * 14)):
-                with run_cn(cn, directory, peer_port, TOKEN, ca, udp_mode=mode) as listener:
-                    for family, loopback in targets:
-                        exercise_udp(listener, (b"TUIC UDP", payload), family, loopback)
-                        print(f"TUIC {VERSION} {mode} UDP via {loopback} and source filtering: ok", flush=True)
+            check_udp_modes(cn, directory, peer_port, ca, targets, f"TUIC {VERSION}")
+
+        if sys.platform == "win32":
+            ssr = runpy.run_path(str(Path(__file__).with_name("ssr_mihomo_peer.py")))
+            mihomo = ssr["fetch_mihomo"](directory)
+            with run_mihomo_peer(mihomo, directory, cert, key) as peer_port:
+                check_udp_modes(cn, directory, peer_port, ca, [(socket.AF_INET, LOOPBACK)],
+                                f"Mihomo {ssr['VERSION']} TUIC v4")
 
 
 if __name__ == "__main__":

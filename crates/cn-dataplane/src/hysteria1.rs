@@ -193,7 +193,7 @@ impl Hysteria1Upstream {
             .endpoint
             .direct_socket_addr()
             .ok_or_else(DialFailure::protocol)?;
-        let socket = quic_obfs::hysteria1_socket(
+        let socket = quic_obfs::hysteria_socket(
             bind_udp_matching(remote),
             self.packet_mask.clone(),
             remote,

@@ -47,17 +47,22 @@ impl PacketMask {
     }
 }
 
-pub(crate) fn endpoint(bind: SocketAddr, mask: Option<PacketMask>) -> io::Result<Endpoint> {
+pub(crate) fn endpoint(
+    bind: SocketAddr,
+    mask: Option<PacketMask>,
+    remote: SocketAddr,
+    hopping: Option<PortHopping>,
+) -> io::Result<Endpoint> {
     Endpoint::new_with_abstract_socket(
         EndpointConfig::default(),
         None,
-        with_mask(bind_udp(bind)?, mask),
+        hysteria_socket(bind, mask, remote, hopping)?,
         Arc::new(TokioRuntime),
     )
 }
 
 /// `remote` is the stable peer address passed to Quinn's `connect_with`.
-pub(crate) fn hysteria1_socket(
+pub(crate) fn hysteria_socket(
     bind: SocketAddr,
     mask: Option<PacketMask>,
     remote: SocketAddr,

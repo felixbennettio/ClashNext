@@ -797,7 +797,7 @@ impl ProxyRuntime {
             let opened = async {
                 #[cfg(feature = "direct_edition")]
                 if let RouteAction::Tail(tail) = action {
-                    return Ok((tail.tcp(target).await?, None, Vec::new()));
+                    return Ok((tail.tcp(target, destination).await?, None, Vec::new()));
                 }
                 let endpoint = action.upstream_endpoint().ok_or(DialFailure {
                     reply: Reply::NotAllowed,
@@ -955,6 +955,8 @@ impl ProxyRuntime {
                     reply: Reply::NotAllowed,
                     kind: FailureKind::PermissionDenied,
                 };
+                #[cfg(feature = "direct_edition")]
+                let detour_candidates = policy.outbounds.isolate_tail(detour_candidates, hop_target, None);
                 for (detour_name, detour_action) in detour_candidates {
                     if matches!(detour_action, RouteAction::Direct | RouteAction::Reject) {
                         last_err = DialFailure {
@@ -1071,6 +1073,8 @@ impl ProxyRuntime {
             reply: Reply::NotAllowed,
             kind: FailureKind::PermissionDenied,
         };
+        #[cfg(feature = "direct_edition")]
+        let candidates = policy.outbounds.isolate_tail(candidates, target, None);
         for (node, action) in candidates {
             if !action.supports_wireguard_outer() {
                 continue;
@@ -1202,7 +1206,7 @@ impl ProxyRuntime {
                 }
                 #[cfg(feature = "direct_edition")]
                 RouteAction::Tail(tail) => Ok((
-                    UdpFlowTransport::Tunnel(tail.udp(target).await?),
+                    UdpFlowTransport::Tunnel(tail.udp(target, destination).await?),
                     Vec::new(),
                 )),
                 RouteAction::WireGuard(upstream, _) if upstream.udp_enabled() => {

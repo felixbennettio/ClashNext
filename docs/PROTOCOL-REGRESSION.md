@@ -33,4 +33,23 @@
 
 Ubuntu、Windows 的 CLI 任务运行协议对端。Rust 与 Apple 工作流覆盖工作区与未签名应用构建，Android 任务覆盖离线配置检查器，WireGuard 任务在 Linux 网络命名空间内运行。签名 NetworkExtension 转发由授权设备另行验收。[桌面工作流](../.github/workflows/desktop-cli.yml) · [Rust 与 Apple](../.github/workflows/cn-ir.yml) · [Android](../.github/workflows/android.yml)
 
-REJECT-DROP、Tailscale、其余兼容出站与变体随对应主线验收补录。完整阶段要求见[协议路线图](PROTOCOL-COVERAGE.md)。
+### 后续 PR 的回归用例
+
+这些条目跟踪最终提交需要复核的用例。合入状态和四项主线检查随顺序验收更新。
+
+| 配置 | 转发与拒绝用例 | 对端与范围 |
+|---|---|---|
+| ShadowTLS v1/v2/v3 | classic AES-GCM 与 SS-2022 的 TCP 转发，拒绝不受信证书，v2/v3 错误密码未到达目标 | [Sing-box v1.12.13](../.github/scripts/shadowtls_singbox_peer.py) |
+| VMess AEAD | `aes-128-gcm`、`chacha20-poly1305`、`none`、`auto` 的 TCP/UDP，用例覆盖 TLS、WS、HTTPUpgrade 和错误 CA | [Sing-box v1.12.13](../.github/scripts/vmess_singbox_peer.py) |
+| Snell v4/v5 | 常规 TCP/UDP 和错误 PSK。v5 显式 QUIC UDP 传递完整 Quinn TLS 1.3 双向流并检查来源 | [Mihomo v1.19.34 / OpenSnell v1.0.4](../.github/scripts/snell45_peer.py)。TCP 及专用 QUIC 使用发布二进制，常规 UDP 使用限制回环绑定的源码构建 |
+| AmneziaWG 1.5 | 错误 H1 时无握手和目标流量。正确配置完成 TCP/UDP 回显及服务端收发计数核验 | [v0.2.19 独立源码对端](../.github/scripts/awg_interop.sh)，限制回环绑定，在 Linux 网络命名空间运行 |
+| SS-2022 AES-128/256-GCM 多用户 | 两个用户均可转发 TCP/UDP，未知用户和错误服务端密钥均未到达目标 | [Sing-box v1.12.13](../.github/scripts/ss2022_singbox_peer.py) |
+| Hysteria 2 带宽 | 512 KiB 上传和下载，固定速率与自动模式，服务端 RX=0 时使用客户端上限。拒绝固定速率对端不接受的配置 | [Sing-box v1.12.13](../.github/scripts/hysteria2_singbox_peer.py) |
+| NaiveProxy | 经 TLS 验证和 variant-1 填充的 HTTP/2 CONNECT TCP。错误 CA、SNI 和凭据未到达目标 | [Sing-box v1.12.13](../.github/scripts/naive_singbox_peer.py)。范围限上述 HTTP/2 模式，Caddy 和多跳尚待互通证据 |
+| SSR 变体 | 36 组 TCP protocol/obfs，6 种 UDP protocol 和附加 `origin/plain` 密码，覆盖上游离线、子进程退出和独立 DIRECT | [Mihomo / 固定版本 SSR 源码](../.github/scripts/ssr_reference_peer.py)。IPv6 及完整 cipher × protocol × obfs 乘积待验 |
+| Tailscale 控制面 | 双节点登录、合法替换和撤回。错误身份、错误认证、等待交互授权和过期节点密钥的拒绝路径 | [上游 TS2021 testcontrol](../tools/tail-control/testcontrol_test.go)，HTTPS 回环 |
+| Tailscale 运行时 | 受权端口、MagicDNS、TCP、UDP 默认关闭与显式开启。撤回及控制流 EOF 关闭已有 TCP、丢弃迟到的 UDP 回复，检查 NXDOMAIN 和 DIRECT/DNS 哨兵 | [受控 helper / Linux 内核对端](../.github/scripts/tail_kernel_cli.py)。真实托管 Tailscale 与 WARP 仍须授权 |
+| REJECT-DROP | 混合入站保持静默、超时释放槽位，TUN 开始阶段丢弃 SYN 和 UDP。普通 REJECT 保留显式拒绝 | [混合入站](../bins/cn/tests/proxy.rs) · [TUN](../crates/cn-dataplane/src/tun.rs) |
+| TUIC v4 Windows IPv4 | token 认证，`native` 与 `quic` UDP 回环及来源过滤 | [Mihomo v1.19.15 替代对端](../.github/scripts/tuic4_peer.py)。官方 0.8.5 提供 Windows IPv6 和 Ubuntu 双栈证据 |
+
+完整阶段要求见[协议路线图](PROTOCOL-COVERAGE.md)。

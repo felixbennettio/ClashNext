@@ -423,7 +423,7 @@ fn rejects_unsupported_configuration() {
     check(&config, ".bandwidth");
     config = original;
     if let OutboundSettings::Hysteria2 { port_hopping, .. } = &mut config.settings {
-        *port_hopping = Some("1234-1235".to_string());
+        *port_hopping = Some("1234-0".to_string());
     }
     check(&config, ".ports");
 }

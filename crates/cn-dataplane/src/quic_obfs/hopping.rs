@@ -32,15 +32,31 @@ impl PortHopping {
             1..=7 => return Err("Hysteria 1 hop-interval must be at least 8 seconds"),
             secs => secs,
         };
+        Self::with_interval(ports, secs)
+    }
+
+    pub(crate) fn hysteria2(
+        ports: Option<&str>,
+        interval_secs: u32,
+    ) -> Result<Option<Self>, &'static str> {
+        let secs = if interval_secs == 0 {
+            30
+        } else {
+            interval_secs.max(5)
+        };
+        Self::with_interval(ports, secs)
+    }
+
+    fn with_interval(ports: Option<&str>, secs: u32) -> Result<Option<Self>, &'static str> {
         let Some(spec) = ports else { return Ok(None) };
         if spec.len() > MAX_SPEC_BYTES {
-            return Err("Hysteria 1 ports specification exceeds 4096 bytes");
+            return Err("Hysteria ports specification exceeds 4096 bytes");
         }
         fn port(s: &str) -> Result<u16, &'static str> {
             s.parse::<u16>()
                 .ok()
                 .filter(|&n| n != 0 && s.bytes().all(|b| b.is_ascii_digit()))
-                .ok_or("invalid Hysteria 1 port")
+                .ok_or("invalid Hysteria port")
         }
         // v1 accepts comma-separated decimal ports and inclusive, reversible ranges.
         let mut ranges = Vec::new();
@@ -61,7 +77,7 @@ impl PortHopping {
             let first = u32::from(start).max(u32::from(ports.last().copied().unwrap_or(0)) + 1);
             let end = u32::from(end) + 1;
             if ports.len() + end.saturating_sub(first) as usize > MAX_PORTS {
-                return Err("Hysteria 1 hopping exceeds 4096 distinct ports");
+                return Err("Hysteria hopping exceeds 4096 distinct ports");
             }
             ports.extend((first..end).map(|n| n as u16));
         }
@@ -94,7 +110,7 @@ impl Route {
         if peer != self.remote {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "unexpected Hysteria 1 peer",
+                "unexpected Hysteria peer",
             ));
         }
         let mut current = self.current.lock();
@@ -130,7 +146,7 @@ fn random_index(n: usize) -> io::Result<usize> {
     let mut bytes = [0; 8];
     SystemRandom::new()
         .fill(&mut bytes)
-        .map_err(|_| io::Error::other("Hysteria 1 hop selection failed"))?;
+        .map_err(|_| io::Error::other("Hysteria hop selection failed"))?;
     Ok((u64::from_ne_bytes(bytes) % n as u64) as usize)
 }
 
@@ -195,6 +211,17 @@ impl AsyncUdpSocket for HoppingSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hysteria2_uses_its_own_hop_interval() {
+        for (configured, expected) in [(0, 30), (1, 5), (5, 5), (18, 18)] {
+            let route = PortHopping::hysteria2(Some("1000-1001"), configured)
+                .unwrap()
+                .unwrap();
+            assert_eq!(route.interval, Duration::from_secs(expected));
+            assert_eq!(&*route.ports, &[1000, 1001]);
+        }
+    }
 
     #[test]
     fn upstream_grammar_and_limits() {

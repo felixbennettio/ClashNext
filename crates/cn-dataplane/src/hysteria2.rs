@@ -55,6 +55,7 @@ pub struct Hysteria2Upstream {
     config: quinn::ClientConfig,
     auth: HeaderValue,
     salamander: Option<Arc<[u8]>>,
+    hopping: Option<quic_obfs::PortHopping>,
     udp_enabled: bool,
     session: Arc<AsyncMutex<Option<Arc<Session>>>>,
 }
@@ -102,9 +103,9 @@ impl Hysteria2Upstream {
                 "Hysteria 2 bandwidth settings are unsupported",
             ));
         }
-        if port_hopping.is_some() || *hop_interval_secs != 30 {
-            return Err(err("ports", "Hysteria 2 port hopping is unsupported"));
-        }
+        let hopping =
+            quic_obfs::PortHopping::hysteria2(port_hopping.as_deref(), *hop_interval_secs)
+                .map_err(|reason| err("ports", reason))?;
         if obfs_salamander.as_ref().is_some_and(String::is_empty) {
             return Err(err(
                 "obfs-password",
@@ -170,6 +171,7 @@ impl Hysteria2Upstream {
             salamander: obfs_salamander
                 .as_ref()
                 .map(|key| Arc::from(key.as_bytes())),
+            hopping,
             udp_enabled: node.udp,
             session: Arc::new(AsyncMutex::new(None)),
         })
@@ -197,6 +199,8 @@ impl Hysteria2Upstream {
         let endpoint = quic_obfs::endpoint(
             bind_udp_matching(remote),
             self.salamander.clone().map(PacketMask::Salamander),
+            remote,
+            self.hopping.clone(),
         )
         .map_err(|_| DialFailure::general())?;
         let connection = endpoint

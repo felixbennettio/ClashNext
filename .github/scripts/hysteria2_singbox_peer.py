@@ -48,13 +48,15 @@ def run_peer(binary, directory, cert, key, tcp_echo, udp_echo, obfs):
     return run([str(binary), "run", "-c", str(profile)], peer_port)
 
 
-def run_cn(binary, directory, port, ca, *, password=PASSWORD, sni=SNI, obfs=None):
+def run_cn(binary, directory, port, ca, *, password=PASSWORD, sni=SNI, obfs=None, ports=None):
     node = {
         "name": "edge", "type": "hysteria2", "server": LOOPBACK, "port": port,
         "password": password, "sni": sni, "udp": True,
     }
     if obfs:
         node.update({"obfs": "salamander", "obfs-password": obfs})
+    if ports:
+        node.update({"ports": ",".join(map(str, ports)), "hop-interval": 5})
     profile = directory / "client.yaml"
     profile.write_text(json.dumps({"proxies": [node], "rules": ["MATCH,edge"]}), encoding="utf-8")
     command = [str(binary), "proxy", "--profile", str(profile), "--listen", f"{LOOPBACK}:0"]
@@ -97,6 +99,12 @@ def main():
                     helpers["exercise_tcp"](listener, tcp_echo)
                     helpers["exercise_udp"](listener, udp_echo)
                 print(f"Hysteria 2 {mode} TCP and UDP through sing-box v{VERSION}: ok", flush=True)
+                if obfs:
+                    hopping = runpy.run_path(str(Path(__file__).with_name("hysteria1_peer.py")))
+                    with hopping["hopping_relay"](port) as (ports, observed):
+                        with run_cn(cn, directory, ports[0], ca, obfs=obfs, ports=ports) as listener:
+                            hopping["exercise_hopping"](listener, tcp_echo, observed)
+                    print("Hysteria 2 Salamander TCP crossed both UDP ports: ok", flush=True)
 
 
 if __name__ == "__main__":

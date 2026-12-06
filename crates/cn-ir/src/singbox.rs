@@ -1994,7 +1994,7 @@ mod tests {
         outbound["tls"] = json!({"enabled": true, "alpn": "h2"});
         let profile = import_singbox_json(&json!({"outbounds": [outbound.clone()]}).to_string()).unwrap();
         let node = profile.find_node("stls-edge").unwrap();
-        assert_eq!(node.engine_tier(), EngineTier::BridgeProvider);
+        assert_eq!(node.engine_tier(), EngineTier::RustNative);
         assert!(matches!(&node.settings, OutboundSettings::ShadowTls { version: 2, handshake_sni, .. }
             if handshake_sni == "edge.example.org"));
         assert_eq!(node.tls.as_ref().unwrap().alpn, ["h2"]);
@@ -2006,7 +2006,7 @@ mod tests {
         fields.remove("password");
         let profile = import_singbox_json(&json!({"outbounds": [outbound]}).to_string()).unwrap();
         let node = profile.find_node("stls-edge").unwrap();
-        assert_eq!(node.engine_tier(), EngineTier::BridgeProvider);
+        assert_eq!(node.engine_tier(), EngineTier::RustNative);
         assert!(matches!(&node.settings, OutboundSettings::ShadowTls { version: 1, password, .. }
             if password.is_empty()));
         let encoded = export_singbox_json(&profile).unwrap();

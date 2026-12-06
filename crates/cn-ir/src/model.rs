@@ -617,7 +617,7 @@ impl OutboundNode {
             | OutboundSettings::Tailscale { .. } => EngineTier::RustNative,
             OutboundSettings::Masque { connect_ip, .. } if *connect_ip || self.udp => EngineTier::RustNative,
             OutboundSettings::Shadowsocks { plugin: None, .. } => EngineTier::RustNative,
-            OutboundSettings::ShadowTls { version: 3, .. } if !self.udp => EngineTier::RustNative,
+            OutboundSettings::ShadowTls { version: 1..=3, .. } if !self.udp => EngineTier::RustNative,
             OutboundSettings::Hysteria { .. } if self.dialer_proxy.is_none() => EngineTier::RustNative,
             OutboundSettings::Tuic { version: 4, .. } if self.dialer_proxy.is_none() => EngineTier::RustNative,
             OutboundSettings::Shadowsocks {
@@ -626,7 +626,7 @@ impl OutboundNode {
                 ..
             } if plugin == SHADOWTLS_PLUGIN
                 && !self.udp
-                && plugin_opts.get("version").map(String::as_str) == Some("3") =>
+                && matches!(plugin_opts.get("version").map(String::as_str), Some("2" | "3")) =>
             {
                 EngineTier::RustNative
             }

@@ -170,7 +170,7 @@ fn shadowtls_plugin_round_trips_numeric_version_and_tcp_only() {
     use crate::export::export_clash_yaml;
 
     for (cipher, version_yaml, version, tier) in [
-        ("aes-128-gcm", "2", 2, EngineTier::BridgeProvider),
+        ("aes-128-gcm", "2", 2, EngineTier::RustNative),
         ("aes-128-gcm", "3", 3, EngineTier::RustNative),
         ("2022-blake3-aes-128-gcm", "'3'", 3, EngineTier::RustNative),
     ] {

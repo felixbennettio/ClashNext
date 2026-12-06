@@ -96,7 +96,7 @@ impl Shadowsocks2022Upstream {
         if node.tls.is_some() || (shadowtls.is_none() && (plugin.is_some() || !plugin_opts.is_empty())) {
             return Err(err(
                 "transport",
-                "Shadowsocks 2022 supports only the native ShadowTLS v3 plugin",
+                "Shadowsocks 2022 supports only the native ShadowTLS plugin",
             ));
         }
         let method = cipher_kind(cipher)

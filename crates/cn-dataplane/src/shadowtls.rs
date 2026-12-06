@@ -1,4 +1,6 @@
-//! Strict ShadowTLS v3 TCP carrier.
+//! ShadowTLS TCP carriers. The version selects a distinct handshake and data format.
+
+mod legacy;
 
 use crate::{
     outbound::{ConfigError, DialFailure},
@@ -37,8 +39,16 @@ const HELLO_RETRY_RANDOM: [u8; 32] = [
 pub(crate) struct ShadowTls {
     endpoint: UpstreamEndpoint,
     server_name: ServerName<'static>,
-    config: Arc<ClientConfig>,
-    password: Arc<[u8]>,
+    mode: Mode,
+}
+
+#[derive(Clone)]
+enum Mode {
+    Legacy(legacy::Legacy),
+    V3 {
+        config: Arc<ClientConfig>,
+        password: Arc<[u8]>,
+    },
 }
 
 impl ShadowTls {
@@ -54,8 +64,12 @@ impl ShadowTls {
         else {
             return Err(error(node, "type", "expected ShadowTLS settings"));
         };
-        if *version != 3 || node.udp {
-            return Err(error(node, "type", "ShadowTLS requires v3 over TCP"));
+        if !(1..=3).contains(version) || node.udp {
+            return Err(error(
+                node,
+                "type",
+                "ShadowTLS requires version 1, 2, or 3 over TCP",
+            ));
         }
         let mut alpn = &[][..];
         if let Some(tls) = &node.tls {
@@ -74,7 +88,7 @@ impl ShadowTls {
             }
             alpn = &tls.alpn;
         }
-        Self::compile(node, handshake_sni, password, alpn, roots)
+        Self::compile(node, *version, handshake_sni, password, alpn, roots)
     }
 
     pub(crate) fn from_plugin(
@@ -104,13 +118,18 @@ impl ShadowTls {
                 "ShadowTLS plugin requires plain TCP with host, password, and version",
             ));
         }
-        if plugin_opts.get("version").map(String::as_str) != Some("3") {
-            return Err(error(
-                node,
-                "plugin-opts.version",
-                "ShadowTLS plugin requires version 3",
-            ));
-        }
+        let version = match plugin_opts.get("version").map(String::as_str) {
+            Some("1") => 1,
+            Some("2") => 2,
+            Some("3") => 3,
+            _ => {
+                return Err(error(
+                    node,
+                    "plugin-opts.version",
+                    "expected ShadowTLS version 1, 2, or 3",
+                ))
+            }
+        };
         let host = plugin_opts.get("host").ok_or_else(|| {
             error(
                 node,
@@ -118,24 +137,33 @@ impl ShadowTls {
                 "ShadowTLS requires a handshake SNI",
             )
         })?;
-        let password = plugin_opts.get("password").ok_or_else(|| {
-            error(
-                node,
-                "plugin-opts.password",
-                "ShadowTLS requires a password",
-            )
-        })?;
-        Self::compile(node, host, password, &[], roots).map(Some)
+        let password = plugin_opts
+            .get("password")
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| {
+                error(
+                    node,
+                    "plugin-opts.password",
+                    "ShadowTLS requires a password",
+                )
+            })?;
+        let alpn = if version < 3 {
+            vec!["h2".into(), "http/1.1".into()]
+        } else {
+            Vec::new()
+        };
+        Self::compile(node, version, host, password, &alpn, roots).map(Some)
     }
 
     fn compile(
         node: &OutboundNode,
+        version: u8,
         sni: &str,
         password: &str,
         alpn: &[String],
         roots: &RootCertStore,
     ) -> Result<Self, ConfigError> {
-        if password.is_empty() {
+        if version != 1 && password.is_empty() {
             return Err(error(node, "password", "ShadowTLS requires a password"));
         }
         let name = ServerName::try_from(sni.to_owned())
@@ -151,8 +179,24 @@ impl ShadowTls {
         if alpn
             .iter()
             .any(|protocol| protocol.is_empty() || protocol.len() > 255)
+            || (version < 3
+                && alpn
+                    .iter()
+                    .map(|protocol| 1 + protocol.len())
+                    .sum::<usize>()
+                    > 4096)
         {
             return Err(error(node, "alpn", "invalid ShadowTLS ALPN"));
+        }
+        let endpoint = parse_node_endpoint(node, "ShadowTLS")?;
+        if version < 3 {
+            let mode = legacy::Legacy::new(version, password, alpn, roots)
+                .map_err(|_| error(node, "tls", "could not configure ShadowTLS handshake"))?;
+            return Ok(Self {
+                endpoint,
+                server_name: name,
+                mode: Mode::Legacy(mode),
+            });
         }
         // This isolated rustls build signs the legacy session ID before updating its transcript.
         #[allow(deprecated)]
@@ -176,10 +220,12 @@ impl ShadowTls {
         });
         config.alpn_protocols = alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
         Ok(Self {
-            endpoint: parse_node_endpoint(node, "ShadowTLS")?,
+            endpoint,
             server_name: name,
-            config: Arc::new(config),
-            password: Arc::from(password.as_bytes()),
+            mode: Mode::V3 {
+                config: Arc::new(config),
+                password: Arc::from(password.as_bytes()),
+            },
         })
     }
 
@@ -188,15 +234,28 @@ impl ShadowTls {
     }
 
     pub(crate) async fn wrap(&self, stream: BoxStream) -> Result<BoxStream, DialFailure> {
-        timeout(HANDSHAKE_TIMEOUT, self.handshake(stream))
+        let handshake = async {
+            match &self.mode {
+                Mode::Legacy(mode) => mode.handshake(stream, self.server_name.clone()).await,
+                Mode::V3 { config, password } => self
+                    .handshake_v3(stream, config, password)
+                    .await
+                    .map(|io| Box::new(io) as BoxStream),
+            }
+        };
+        timeout(HANDSHAKE_TIMEOUT, handshake)
             .await
             .map_err(|_| DialFailure::general())?
-            .map(|stream| Box::new(stream) as BoxStream)
             .map_err(|_| DialFailure::protocol())
     }
 
-    async fn handshake(&self, mut stream: BoxStream) -> io::Result<ShadowStream> {
-        let mut conn = ClientConnection::new(self.config.clone(), self.server_name.clone())
+    async fn handshake_v3(
+        &self,
+        mut stream: BoxStream,
+        config: &Arc<ClientConfig>,
+        password: &[u8],
+    ) -> io::Result<ShadowStream> {
+        let mut conn = ClientConnection::new(config.clone(), self.server_name.clone())
             .map_err(|_| invalid_record())?;
         let mut hello = Vec::with_capacity(38);
         let mut state: Option<HandshakeAuth> = None;
@@ -229,7 +288,7 @@ impl ShadowTls {
                     if random == HELLO_RETRY_RANDOM {
                         hello.clear();
                     } else {
-                        state = Some(HandshakeAuth::new(&self.password, random));
+                        state = Some(HandshakeAuth::new(password, random));
                     }
                 }
             } else if header[0] == APPLICATION_DATA {
@@ -250,9 +309,11 @@ impl ShadowTls {
         Ok(ShadowStream {
             stream,
             read: RecordReader::default(),
-            read_auth: RollingTag::new(&self.password, &auth.random, b"S"),
-            handshake_auth: Some(auth.tag),
-            write_auth: RollingTag::new(&self.password, &auth.random, b"C"),
+            framing: Framing::V3 {
+                read_auth: RollingTag::new(password, &auth.random, b"S"),
+                handshake_auth: Some(auth.tag),
+                write_auth: RollingTag::new(password, &auth.random, b"C"),
+            },
             write_buffer: Vec::new(),
             write_offset: 0,
             failed: false,
@@ -379,6 +440,7 @@ impl RecordReader {
         &mut self,
         mut stream: Pin<&mut BoxStream>,
         cx: &mut Context<'_>,
+        v2: bool,
     ) -> Poll<io::Result<bool>> {
         while self.header_read < TLS_HEADER {
             let mut buf = ReadBuf::new(&mut self.header[self.header_read..]);
@@ -396,7 +458,13 @@ impl RecordReader {
             if self.header[0] != APPLICATION_DATA {
                 return Poll::Ready(Err(invalid_record()));
             }
-            self.body.resize(record_length(&self.header)?, 0);
+            let length = if v2 && self.header[1..3] == [3, 3] {
+                // Vectored writes in sing-shadowtls can occupy the full u16 length.
+                usize::from(u16::from_be_bytes([self.header[3], self.header[4]]))
+            } else {
+                record_length(&self.header)?
+            };
+            self.body.resize(length, 0);
         }
         while self.body_read < self.body.len() {
             let mut buf = ReadBuf::new(&mut self.body[self.body_read..]);
@@ -410,12 +478,19 @@ impl RecordReader {
     }
 }
 
+enum Framing {
+    V2(legacy::V2),
+    V3 {
+        read_auth: RollingTag,
+        handshake_auth: Option<RollingTag>,
+        write_auth: RollingTag,
+    },
+}
+
 struct ShadowStream {
     stream: BoxStream,
     read: RecordReader,
-    read_auth: RollingTag,
-    handshake_auth: Option<RollingTag>,
-    write_auth: RollingTag,
+    framing: Framing,
     write_buffer: Vec<u8>,
     write_offset: usize,
     failed: bool,
@@ -434,10 +509,14 @@ impl AsyncRead for ShadowStream {
         if out.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
+        if let Poll::Ready(Err(error)) = this.poll_pending(cx) {
+            return Poll::Ready(Err(error));
+        }
         // TLS 1.3 session tickets may arrive between the handshake and the first data record.
         for _ in 0..16 {
             if this.read.offset == 0 {
-                match ready!(this.read.poll_record(Pin::new(&mut this.stream), cx)) {
+                let v2 = matches!(this.framing, Framing::V2(_));
+                match ready!(this.read.poll_record(Pin::new(&mut this.stream), cx, v2)) {
                     Ok(false) => return Poll::Ready(Ok(())),
                     Ok(true) => {}
                     Err(error) => {
@@ -445,20 +524,38 @@ impl AsyncRead for ShadowStream {
                         return Poll::Ready(Err(error));
                     }
                 }
-                if this
-                    .handshake_auth
-                    .as_mut()
-                    .is_some_and(|tag| tag.verify(&this.read.body, false))
-                {
-                    this.read.reset();
-                    continue;
+                match &mut this.framing {
+                    Framing::V2(auth) => match auth.discard(&this.read) {
+                        Ok(true) => {
+                            this.read.reset();
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            this.failed = true;
+                            return Poll::Ready(Err(error));
+                        }
+                    },
+                    Framing::V3 {
+                        read_auth,
+                        handshake_auth,
+                        ..
+                    } => {
+                        if handshake_auth
+                            .as_mut()
+                            .is_some_and(|tag| tag.verify(&this.read.body, false))
+                        {
+                            this.read.reset();
+                            continue;
+                        }
+                        *handshake_auth = None;
+                        if !read_auth.verify(&this.read.body, true) {
+                            this.failed = true;
+                            return Poll::Ready(Err(invalid_record()));
+                        }
+                        this.read.offset = TAG;
+                    }
                 }
-                this.handshake_auth = None;
-                if !this.read_auth.verify(&this.read.body, true) {
-                    this.failed = true;
-                    return Poll::Ready(Err(invalid_record()));
-                }
-                this.read.offset = TAG;
             }
             let count = out.remaining().min(this.read.body.len() - this.read.offset);
             out.put_slice(&this.read.body[this.read.offset..this.read.offset + count]);
@@ -510,13 +607,26 @@ impl AsyncWrite for ShadowStream {
         if data.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let data = &data[..data.len().min(MAX_WRITE)];
-        let tag = this.write_auth.append(data, true);
+        let max = match &this.framing {
+            Framing::V2(auth) => 16_384 - auth.prefix.as_ref().map_or(0, |p| p.len()),
+            Framing::V3 { .. } => MAX_WRITE,
+        };
+        let data = &data[..data.len().min(max)];
         this.write_buffer
             .extend_from_slice(&[APPLICATION_DATA, 3, 3]);
-        this.write_buffer
-            .extend_from_slice(&((data.len() + TAG) as u16).to_be_bytes());
-        this.write_buffer.extend_from_slice(&tag);
+        this.write_buffer.extend_from_slice(&[0, 0]);
+        match &mut this.framing {
+            Framing::V2(auth) => {
+                if let Some(prefix) = auth.prefix.take() {
+                    this.write_buffer.extend_from_slice(&prefix);
+                }
+            }
+            Framing::V3 { write_auth, .. } => this
+                .write_buffer
+                .extend_from_slice(&write_auth.append(data, true)),
+        }
+        let len = (this.write_buffer.len() - TLS_HEADER + data.len()) as u16;
+        this.write_buffer[3..5].copy_from_slice(&len.to_be_bytes());
         this.write_buffer.extend_from_slice(data);
         // Drive the buffer here so callers can read a reply before an explicit flush.
         if let Poll::Ready(Err(error)) = this.poll_pending(cx) {

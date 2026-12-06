@@ -2,6 +2,7 @@
 """Exercise the real CLI against the kernel peer in the CI network namespace."""
 import json
 import pathlib
+import select
 import selectors
 import socket
 import struct
@@ -44,7 +45,7 @@ def reply(stream):
     return status, (host, port)
 
 
-def verify(binary, fixtures, *, target_host=SERVER, awg=None):
+def verify(binary, fixtures, *, target_host=SERVER, awg=None, expect_rejection=False):
     profile = fixtures / "proxy.json"
     with socket.socket() as tcp_server, socket.socket(type=socket.SOCK_DGRAM) as udp_server:
         tcp_server.bind((target_host, 0))
@@ -84,6 +85,15 @@ def verify(binary, fixtures, *, target_host=SERVER, awg=None):
                 with socks_stream(proxy) as blocked:
                     blocked.sendall(b"\x05\x01\x00" + endpoint("10.90.0.3", tcp_port))
                     assert reply(blocked)[0] == 2
+
+                if expect_rejection:
+                    with socks_stream(proxy) as control, socket.socket(type=socket.SOCK_DGRAM) as client:
+                        control.sendall(b"\x05\x03\x00" + endpoint("0.0.0.0", 0))
+                        status, relay = reply(control)
+                        assert status == 0 and relay[0] == "127.0.0.1"
+                        client.sendto(bytes(3) + endpoint(target_host, udp_port) + b"wrong header", relay)
+                        assert not select.select([udp_server, client], [], [], 3)[0]
+                    return
 
                 def tcp_echo():
                     conn, address = tcp_server.accept()

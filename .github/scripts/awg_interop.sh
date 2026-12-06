@@ -31,6 +31,7 @@ cleanup() {
 }
 trap cleanup EXIT
 sudo ip -n "$ns" link set lo up
+sudo ip -n "$ns" addr add 127.0.0.2/32 dev lo
 sudo ip netns exec "$ns" "$fixture/awg" -f cnawg &
 cn="$PWD/target/debug/cn"
 helper="$PWD/.github/scripts/awg_peer.py"
@@ -38,5 +39,7 @@ sudo ip netns exec "$ns" python3 -I "$helper" configure "$fixture" "$cn"
 sudo ip -n "$ns" link set cnawg up
 sudo ip netns exec "$ns" sysctl -qw net.ipv4.conf.cnawg.route_localnet=1
 sudo ip -n "$ns" route add 10.90.0.2/32 dev cnawg src 127.0.0.2
+sudo ip netns exec "$ns" sudo -u "$(id -un)" python3 -I "$helper" reject "$fixture" "$cn"
+sudo ip netns exec "$ns" python3 -I "$helper" verify-rejection "$fixture" "$cn"
 sudo ip netns exec "$ns" sudo -u "$(id -un)" python3 -I "$helper" exchange "$fixture" "$cn"
 sudo ip netns exec "$ns" python3 -I "$helper" verify "$fixture" "$cn"

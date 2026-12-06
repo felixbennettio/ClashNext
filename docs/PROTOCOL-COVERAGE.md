@@ -32,7 +32,7 @@ MASQUE CONNECT-UDP 使用经过证书验证的 HTTP/3。CONNECT-IP 复用这一�
 
 Juicity v0 使用经验证的 QUIC TLS 1.3 与 h3 ALPN。原生出站支持 TCP 和按目标分流的 UDP over QUIC stream，可选证书链 SHA-256 固定值。配置支持 Clash YAML 与官方格式的 `juicity://` 分享链接。运行时要求数字 IP 上游，可显式配置 SNI。原生 UDP 旁路和上游代理链暂未覆盖。
 
-首批外部桥接支持 SSR TCP。用 `cargo build -p cn --features direct_edition` 构建 CLI 后，通过 `cn proxy --profile profile.yaml --bridge-mihomo /path/to/mihomo` 显式选择 Mihomo v1.19.15。每个进入已编译策略的 SSR 节点使用独立进程和认证回环 SOCKS5。配置经标准输入投递。出站要求数字 IP，保留 `cipher`、`protocol`、`obfs` 及其参数。SSR UDP、SSR 上游 detour、自定义 socket 参数和桥接配置热重载待后续覆盖。
+直装版外部桥接支持 SSR TCP 和显式开启的 UDP。用 `cargo build -p cn --features direct_edition` 构建 CLI 后，通过 `cn proxy --profile profile.yaml --bridge-mihomo /path/to/mihomo` 显式选择 Mihomo v1.19.15。每个进入已编译策略的 SSR 节点使用独立进程和认证回环 SOCKS5。启用 UDP 时，同一子进程使用独立随机密钥的回环 AES-128-GCM 入口。配置经标准输入投递。出站要求数字 IP，保留 `cipher`、`protocol`、`obfs` 及其参数。SSR 上游 detour、自定义 socket 参数和桥接配置热重载待后续覆盖。
 
 Hysteria 1 原生出站支持协议 v3 的 TCP 流和 UDP 数据报，使用经过证书校验的 QUIC TLS 1.3，并支持可选 XPlus 外层混淆。Clash YAML 保留文本或 Base64 认证、SNI、ALPN 和握手带宽字段。运行时要求数字 IP 端点。UDP 按目标保留独立会话和控制流，支持有界分片重组并校验会话、来源和端口。`ports` 支持逗号分隔的端口和闭区间，最多 4096 个不同端口。`hop-interval` 默认 10 秒，最短 8 秒。端口轮换可与 XPlus 组合使用。Brutal 按服务端协商的上传速率、平滑 RTT 和近期交付比例调整发送窗口与发包节奏。
 

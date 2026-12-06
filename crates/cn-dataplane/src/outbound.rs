@@ -88,19 +88,36 @@ pub struct TargetAddr<'a> {
     pub port: u16,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Socks5Credentials {
     username: String,
     password: String,
 }
 
-#[derive(Clone, Debug)]
+impl fmt::Debug for Socks5Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Socks5Credentials([redacted])")
+    }
+}
+
+#[derive(Clone)]
 pub struct Socks5Upstream {
     endpoint: UpstreamEndpoint,
     auth: Option<Socks5Credentials>,
     udp_enabled: bool,
     #[cfg(feature = "direct_edition")]
     bridge_alive: Option<tokio::sync::watch::Receiver<()>>,
+    #[cfg(feature = "direct_edition")]
+    bridge_udp: Option<Arc<ShadowsocksUpstream>>,
+}
+
+impl fmt::Debug for Socks5Upstream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Socks5Upstream")
+            .field("endpoint", &self.endpoint)
+            .field("udp", &self.supports_udp())
+            .finish_non_exhaustive()
+    }
 }
 
 pub(crate) struct Socks5UdpSession {
@@ -176,6 +193,10 @@ impl Socks5Upstream {
     }
 
     pub(crate) fn supports_udp(&self) -> bool {
+        #[cfg(feature = "direct_edition")]
+        if self.bridge_udp.is_some() {
+            return true;
+        }
         self.udp_enabled && self.endpoint.direct_socket_addr().is_some()
     }
 
@@ -232,6 +253,8 @@ impl Socks5Upstream {
             udp_enabled: node.udp,
             #[cfg(feature = "direct_edition")]
             bridge_alive: None,
+            #[cfg(feature = "direct_edition")]
+            bridge_udp: None,
         })
     }
 
@@ -241,13 +264,20 @@ impl Socks5Upstream {
         username: String,
         password: String,
         alive: tokio::sync::watch::Receiver<()>,
+        bridge_udp: Option<Arc<ShadowsocksUpstream>>,
     ) -> Self {
         Self {
             endpoint: UpstreamEndpoint::Direct(address),
             auth: Some(Socks5Credentials { username, password }),
             udp_enabled: false,
             bridge_alive: Some(alive),
+            bridge_udp,
         }
+    }
+
+    #[cfg(feature = "direct_edition")]
+    pub(crate) fn udp_ingress(&self) -> Option<(&ShadowsocksUpstream, &tokio::sync::watch::Receiver<()>)> {
+        self.bridge_udp.as_deref().zip(self.bridge_alive.as_ref())
     }
 
     #[cfg(feature = "direct_edition")]
@@ -360,6 +390,10 @@ impl Socks5Upstream {
         target: TargetAddr<'_>,
         payload: &[u8],
     ) -> Result<Vec<u8>, DialFailure> {
+        #[cfg(feature = "direct_edition")]
+        if let Some((ss, alive)) = self.udp_ingress() {
+            return crate::bridge::while_worker_alive(alive, ss.exchange_udp(target, payload)).await;
+        }
         if payload.len() > 65_000 {
             return Err(DialFailure {
                 reply: Reply::CommandNotSupported,
@@ -602,7 +636,16 @@ impl RouteAction {
         }
     }
 
+    #[cfg(feature = "direct_edition")]
+    pub(crate) fn udp_worker_exited(&self) -> bool {
+        matches!(self, Self::Socks5(u) if u.udp_ingress().is_some_and(|(_, alive)| alive.has_changed().is_err()))
+    }
+
     pub(crate) fn supports_wireguard_outer(&self) -> bool {
+        #[cfg(feature = "direct_edition")]
+        if matches!(self, Self::Socks5(u) if u.bridge_udp.is_some()) {
+            return false;
+        }
         // The outer peer needs one persistent, bidirectional UDP association.
         matches!(
             self,

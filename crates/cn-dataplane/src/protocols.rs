@@ -851,6 +851,18 @@ pub struct ShadowsocksUpstream {
 }
 
 impl ShadowsocksUpstream {
+    #[cfg(feature = "direct_edition")]
+    pub(crate) fn bridge_udp(address: SocketAddr, password: &[u8]) -> Self {
+        let cipher = ShadowsocksCipher::Aes128Gcm;
+        Self {
+            endpoint: UpstreamEndpoint::Direct(address),
+            cipher,
+            master_key: Arc::from(evp_bytes_to_key(password, cipher.key_len())),
+            udp_enabled: true,
+            shadowtls: None,
+        }
+    }
+
     pub fn direct_endpoint(&self) -> Option<SocketAddr> {
         self.endpoint.direct_socket_addr()
     }

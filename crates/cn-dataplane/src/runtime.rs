@@ -88,6 +88,8 @@ pub(crate) enum UdpFlowTransport {
 }
 
 pub(crate) enum ProxyUdpSession {
+    #[cfg(feature = "direct_edition")]
+    Bridge(ShadowsocksUdpSession, tokio::sync::watch::Receiver<()>),
     Vless(VlessUdp),
     Vmess(VmessUdp),
     Shadowsocks2022(Shadowsocks2022Udp),
@@ -102,6 +104,8 @@ pub(crate) enum ProxyUdpSession {
 impl ProxyUdpSession {
     pub(crate) async fn send(&self, payload: &[u8]) -> Result<(), DialFailure> {
         match self {
+            #[cfg(feature = "direct_edition")]
+            Self::Bridge(session, alive) => crate::bridge::while_worker_alive(alive, session.send(payload)).await,
             Self::Vmess(session) => session.send(payload).await,
             Self::Vless(session) => session.send(payload).await,
             Self::Shadowsocks2022(session) => session.send(payload).await,
@@ -116,6 +120,15 @@ impl ProxyUdpSession {
 
     pub(crate) async fn recv(&self) -> Result<Vec<u8>, DialFailure> {
         match self {
+            #[cfg(feature = "direct_edition")]
+            Self::Bridge(session, alive) => crate::bridge::while_worker_alive(alive, async {
+                let mut buf = vec![0; UDP_BUFFER_LEN];
+                loop {
+                    if let Some(payload) = session.recv(&mut buf).await? {
+                        return Ok(payload.to_vec());
+                    }
+                }
+            }).await,
             Self::Vmess(session) => session.recv().await,
             Self::Vless(session) => session.recv().await,
             Self::Shadowsocks2022(session) => session.recv().await,
@@ -1059,6 +1072,17 @@ impl ProxyRuntime {
             }
             match action {
                 RouteAction::Socks5(upstream) => {
+                    #[cfg(feature = "direct_edition")]
+                    if let Some((ss, alive)) = upstream.udp_ingress() {
+                        let session = crate::bridge::while_worker_alive(alive, async {
+                            // The pinned SSR peer returns a numeric source address. Keep
+                            // the persistent AEAD session's exact reply-target check.
+                            let remote = self.resolve_ip_tunnel_target(target, destination).await?;
+                            ss.open_udp_session(remote).await
+                        }).await?;
+                        let session = ProxyUdpSession::Bridge(session, alive.clone());
+                        return Ok((UdpFlowTransport::Proxy(session), Vec::new()));
+                    }
                     let session = upstream.open_udp(target).await?;
                     Ok((UdpFlowTransport::Socks5(session), Vec::new()))
                 }
@@ -1319,6 +1343,10 @@ impl ProxyRuntime {
                     last_failure = Reply::GeneralFailure;
                 }
             }
+            #[cfg(feature = "direct_edition")]
+            if action.udp_worker_exited() {
+                return Err(last_failure);
+            }
         }
         Err(last_failure)
     }
@@ -1534,6 +1562,10 @@ impl ProxyRuntime {
                 | RouteAction::Ssh(_) => {
                     last_failure = Reply::CommandNotSupported;
                 }
+            }
+            #[cfg(feature = "direct_edition")]
+            if action.udp_worker_exited() {
+                return Err(last_failure);
             }
         }
         Err(last_failure)

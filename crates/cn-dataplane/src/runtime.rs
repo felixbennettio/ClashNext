@@ -840,6 +840,7 @@ impl ProxyRuntime {
                     }
                     RouteAction::Socks4(u) => u.connect_over_stream(transport, target).await,
                     RouteAction::Socks5(u) => u.connect_over_stream(transport, target).await,
+                    RouteAction::Naive(u) => u.connect_over_stream(transport, target).await,
                     RouteAction::Http(u) => u.connect_over_stream(transport, target).await,
                     RouteAction::Trojan(u) => u.connect_over_stream(transport, target).await,
                     RouteAction::Shadowsocks(u) => u.connect_over_stream(transport, target).await,
@@ -1607,6 +1608,7 @@ impl ProxyRuntime {
                     }
                 }
                 RouteAction::Http(_)
+                | RouteAction::Naive(_)
                 | RouteAction::Socks4(_)
                 | RouteAction::ShadowTls(_)
                 | RouteAction::Ssh(_) => {

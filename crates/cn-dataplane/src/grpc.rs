@@ -4,6 +4,7 @@
 pub(crate) mod tests;
 
 use crate::{
+    naive::{self, MAX_RECORD_OVERHEAD},
     outbound::{ConfigError, DialFailure},
     protocols::BoxStream,
 };
@@ -93,6 +94,7 @@ impl GrpcConfig {
 pub(crate) enum Http2Mode {
     Raw,
     Grpc,
+    Naive { read: u8, write: u8 },
 }
 
 pub(crate) async fn open_http2(
@@ -101,6 +103,31 @@ pub(crate) async fn open_http2(
     mode: Http2Mode,
 ) -> Result<BoxStream, DialFailure> {
     open_http2_stream(stream, request, mode, None).await
+}
+
+/// Wait for proxy authentication and padding negotiation before reporting a
+/// successful local CONNECT. A plain HTTP/2 proxy cannot stand in for Naive.
+pub(crate) async fn open_naive_connect(
+    stream: BoxStream,
+    request: Request<()>,
+) -> Result<BoxStream, DialFailure> {
+    let (mut sender, driver) = connect_http2(stream).await?;
+    let (response, send) = sender
+        .send_request(request, false)
+        .map_err(|_| DialFailure::protocol())?;
+    let response = response.await.map_err(|_| DialFailure::protocol())?;
+    if response.status() != StatusCode::OK
+        || !naive::selected_variant_one(response.headers())
+    {
+        return Err(DialFailure::protocol());
+    }
+    let mode = Http2Mode::Naive {
+        read: naive::PADDED_RECORDS,
+        write: naive::PADDED_RECORDS,
+    };
+    let mut tunnel = Http2Stream::new(mode, driver, None, send, UploadResponse::Done);
+    tunnel.recv = Some(response.into_body());
+    Ok(Box::new(tunnel))
 }
 
 pub(crate) async fn open_http2_split(
@@ -121,7 +148,7 @@ pub(crate) async fn open_http2_download(
         .send_request(request, true)
         .map_err(|_| DialFailure::protocol())?;
     let mut download =
-        Http2Stream::new(Http2Mode::Raw, driver, response, send, UploadResponse::Done);
+        Http2Stream::new(Http2Mode::Raw, driver, Some(response), send, UploadResponse::Done);
     download.write_closed = true;
     Ok((Box::new(download), sender))
 }
@@ -172,7 +199,7 @@ async fn open_http2_stream(
         None => (response, UploadResponse::Done),
     };
     // The peer may send response headers after the outbound protocol writes its request.
-    let mut tunnel = Http2Stream::new(mode, driver, response, send, upload_response);
+    let mut tunnel = Http2Stream::new(mode, driver, Some(response), send, upload_response);
     tunnel._download_driver = download_driver;
     Ok(Box::new(tunnel))
 }
@@ -301,7 +328,7 @@ impl Http2Stream {
     fn new(
         mode: Http2Mode,
         driver: ConnectionDriver,
-        response: h2::client::ResponseFuture,
+        response: Option<h2::client::ResponseFuture>,
         send: h2::SendStream<Bytes>,
         upload_response: UploadResponse,
     ) -> Self {
@@ -309,7 +336,7 @@ impl Http2Stream {
             mode,
             _driver: driver,
             _download_driver: None,
-            response: Some(response),
+            response,
             upload_response,
             send,
             recv: None,
@@ -372,7 +399,14 @@ impl Http2Stream {
                 out.put_slice(&self.decode.pending.split_to(count));
                 return Poll::Ready(Ok(()));
             }
-            if let Some(data) = self.decode.next()? {
+            let next = match &mut self.mode {
+                Http2Mode::Naive { read, .. } => {
+                    naive::decode_record(&mut self.decode.frame, read)
+                }
+                Http2Mode::Grpc => self.decode.next()?,
+                Http2Mode::Raw => None,
+            };
+            if let Some(data) = next {
                 self.decode.pending = data;
                 continue;
             }
@@ -381,7 +415,7 @@ impl Http2Stream {
                     recv.flow_control()
                         .release_capacity(data.len())
                         .map_err(transport_error)?;
-                    if grpc {
+                    if grpc || matches!(self.mode, Http2Mode::Naive { read: 1.., .. }) {
                         self.decode.frame.extend_from_slice(&data);
                     } else {
                         self.decode.pending = data;
@@ -389,6 +423,10 @@ impl Http2Stream {
                 }
                 Some(Err(err)) => return Poll::Ready(Err(transport_error(err))),
                 None => {
+                    if matches!(self.mode, Http2Mode::Naive { .. }) && !self.decode.frame.is_empty()
+                    {
+                        return Poll::Ready(Err(invalid("truncated NaiveProxy record")));
+                    }
                     if !grpc {
                         self.read_closed = true;
                         return Poll::Ready(Ok(()));
@@ -443,8 +481,13 @@ impl AsyncWrite for Http2Stream {
         if data.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let count = data.len().min(WRITE_CHUNK);
-        self.send.reserve_capacity(count + MAX_FRAME_OVERHEAD);
+        let (limit, overhead) = match self.mode {
+            // Fit even a maximally padded record in one bounded send buffer.
+            Http2Mode::Naive { write: 1.., .. } => (WRITE_CHUNK - MAX_RECORD_OVERHEAD, MAX_RECORD_OVERHEAD),
+            _ => (WRITE_CHUNK, MAX_FRAME_OVERHEAD),
+        };
+        let count = data.len().min(limit);
+        self.send.reserve_capacity(count + overhead);
         // h2 splits this bounded message across DATA frames, even with a tiny window.
         // Require available credit before enqueueing another message to bound the queue.
         if self.send.capacity() == 0 {
@@ -456,7 +499,8 @@ impl AsyncWrite for Http2Stream {
                 return Poll::Pending;
             }
         }
-        let bytes = match self.mode {
+        let bytes = match &mut self.mode {
+            Http2Mode::Naive { write, .. } => naive::encode_record(&data[..count], write)?,
             Http2Mode::Raw => Bytes::copy_from_slice(&data[..count]),
             Http2Mode::Grpc => encode(&data[..count]),
         };

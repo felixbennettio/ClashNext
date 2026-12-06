@@ -604,6 +604,47 @@ impl OutboundNode {
         }
     }
 
+    /// Supported authenticated, padded HTTP/2 subset. Shared by import, export and dial.
+    pub fn validate_naive(&self) -> Result<(), &'static str> {
+        let OutboundSettings::NaiveProxy {
+            username,
+            password,
+            quic,
+            padding,
+        } = &self.settings
+        else {
+            return Err("expected NaiveProxy settings");
+        };
+        if self.udp || *quic || !*padding {
+            return Err("NaiveProxy requires padded TCP over HTTP/2");
+        }
+        if username.trim().is_empty()
+            || username.contains(':')
+            || password.trim().is_empty()
+            || username
+                .chars()
+                .chain(password.chars())
+                .any(char::is_control)
+            || username.len().saturating_add(password.len()) > 4096
+        {
+            return Err("invalid NaiveProxy Basic credentials");
+        }
+        let tls = self
+            .tls
+            .as_ref()
+            .filter(|tls| tls.enabled)
+            .ok_or("NaiveProxy requires enabled TLS")?;
+        if tls.skip_cert_verify
+            || !tls.alpn.is_empty()
+            || tls.reality.is_some()
+            || tls.utls_fingerprint.is_some()
+            || tls.ech_config.is_some()
+        {
+            return Err("NaiveProxy requires verified TLS with automatic h2 ALPN");
+        }
+        Ok(())
+    }
+
     pub fn engine_tier(&self) -> EngineTier {
         match &self.settings {
             OutboundSettings::Direct
@@ -619,6 +660,7 @@ impl OutboundNode {
             | OutboundSettings::AnyTls { .. }
             | OutboundSettings::WireGuard { .. }
             | OutboundSettings::Tailscale { .. } => EngineTier::RustNative,
+            OutboundSettings::NaiveProxy { .. } if self.validate_naive().is_ok() => EngineTier::RustNative,
             OutboundSettings::Masque { connect_ip, .. } if *connect_ip || self.udp => EngineTier::RustNative,
             OutboundSettings::Shadowsocks { plugin: None, .. } => EngineTier::RustNative,
             OutboundSettings::ShadowTls { version: 1..=3, .. } if !self.udp => EngineTier::RustNative,

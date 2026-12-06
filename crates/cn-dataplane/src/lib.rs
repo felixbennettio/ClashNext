@@ -22,6 +22,7 @@ mod hysteria1;
 mod hysteria2;
 mod hysteria_cc;
 mod masque;
+mod naive;
 pub mod outbound;
 pub mod packet;
 pub mod prober;

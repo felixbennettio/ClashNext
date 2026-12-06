@@ -7,6 +7,7 @@ use crate::{
     hysteria1::Hysteria1Upstream,
     hysteria2::Hysteria2Upstream,
     masque::MasqueUpstream,
+    naive::NaiveUpstream,
     juicity::JuicityUpstream,
     tuic::TuicUpstream,
     protocols::{
@@ -572,6 +573,7 @@ pub(crate) enum RouteAction {
     Ssh(SshUpstream),
     Socks5(Socks5Upstream),
     Http(HttpConnectUpstream),
+    Naive(NaiveUpstream),
     Trojan(TrojanUpstream),
     Shadowsocks(ShadowsocksUpstream),
     Shadowsocks2022(Shadowsocks2022Upstream),
@@ -594,6 +596,7 @@ impl RouteAction {
             Self::Socks4(u) => Some(u.upstream_endpoint()),
             Self::Ssh(u) => Some(u.upstream_endpoint()),
             Self::Socks5(u) => Some(u.upstream_endpoint()),
+            Self::Naive(u) => Some(u.upstream_endpoint()),
             Self::Http(u) => Some(u.upstream_endpoint()),
             Self::Trojan(u) => Some(u.upstream_endpoint()),
             Self::Shadowsocks(u) => Some(u.upstream_endpoint()),
@@ -633,7 +636,7 @@ impl RouteAction {
             Self::AnyTls(u) => u.supports_udp(),
             Self::ShadowTls(_) => false,
             Self::WireGuard(u, _) => u.udp_enabled(),
-            Self::Http(_) | Self::Socks4(_) | Self::Ssh(_) => false,
+            Self::Http(_) | Self::Naive(_) | Self::Socks4(_) | Self::Ssh(_) => false,
         }
     }
 
@@ -663,6 +666,7 @@ impl fmt::Debug for RouteAction {
             Self::Socks4(u) => f.debug_tuple(u.name()).field(u.upstream_endpoint()).finish(),
             Self::Ssh(u) => f.debug_tuple("SSH").field(u.upstream_endpoint()).finish(),
             Self::Socks5(u) => f.debug_tuple("Socks5").field(u.upstream_endpoint()).finish(),
+            Self::Naive(u) => f.debug_tuple("NaiveProxy").field(u.upstream_endpoint()).finish(),
             Self::Http(u) => f.debug_tuple("Http").field(u.upstream_endpoint()).finish(),
             Self::Trojan(u) => f.debug_tuple("Trojan").field(u.upstream_endpoint()).finish(),
             Self::Shadowsocks(u) => f
@@ -1177,6 +1181,7 @@ impl OutboundTable {
                 RouteAction::Ssh(_) => "SSH",
                 RouteAction::Socks5(_) => "Socks5",
                 RouteAction::Http(_) => "Http",
+                RouteAction::Naive(_) => "NaiveProxy",
                 RouteAction::Trojan(_) => "Trojan",
                 RouteAction::Shadowsocks(_) => "Shadowsocks",
                 RouteAction::Shadowsocks2022(_) => "Shadowsocks2022",
@@ -1613,6 +1618,9 @@ fn compile_node(node: &OutboundNode, roots: &RootCertStore) -> Result<RouteActio
         }
         OutboundSettings::Ssh { .. } => Ok(RouteAction::Ssh(SshUpstream::from_node(node)?)),
         OutboundSettings::Socks { .. } => Ok(RouteAction::Socks5(Socks5Upstream::from_node(node)?)),
+        OutboundSettings::NaiveProxy { .. } => {
+            Ok(RouteAction::Naive(NaiveUpstream::from_node(node, roots)?))
+        }
         OutboundSettings::Http { .. } => Ok(RouteAction::Http(HttpConnectUpstream::from_node(
             node, roots,
         )?)),

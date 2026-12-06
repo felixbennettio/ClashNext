@@ -639,7 +639,13 @@ fn parse_singbox_node(
                 "Sing-box AnyTLS has no network option",
             ))
         }
-        None if kind == "shadowtls" => false,
+        None if matches!(kind, "shadowtls" | "naive") => false,
+        Some(_) if kind == "naive" => {
+            return Err(import_err(
+                format!("{}.network", f.path),
+                "Sing-box NaiveProxy has no network option",
+            ));
+        }
         Some(_) if kind == "shadowtls" => {
             return Err(import_err(
                 format!("{}.network", f.path),
@@ -763,6 +769,36 @@ fn parse_singbox_node(
                     transport,
                 },
                 tls,
+            )
+        }
+        "naive" => {
+            if f.optional::<Value>("udp_over_tcp")?
+                .is_some_and(|v| v != Value::Bool(false))
+            {
+                return Err(import_err(
+                    format!("{}.udp_over_tcp", f.path),
+                    "NaiveProxy UDP-over-TCP is unsupported",
+                ));
+            }
+            let mut tls = JsonFields {
+                path: format!("{}.tls", f.path),
+                map: f.required("tls")?,
+            };
+            let opts = TlsOpts {
+                enabled: tls.optional("enabled")?.unwrap_or(false),
+                sni: tls.optional("server_name")?,
+                skip_cert_verify: tls.optional("insecure")?.unwrap_or(false),
+                ..Default::default()
+            };
+            tls.finish()?;
+            (
+                OutboundSettings::NaiveProxy {
+                    username: f.text("username")?,
+                    password: f.text("password")?,
+                    quic: f.optional("quic")?.unwrap_or(false),
+                    padding: true,
+                },
+                Some(opts),
             )
         }
         "anytls" => {
@@ -974,7 +1010,7 @@ fn parse_singbox_node(
         }
     };
 
-    Ok(OutboundNode {
+    let node = OutboundNode {
         name: tag,
         server,
         port,
@@ -986,7 +1022,12 @@ fn parse_singbox_node(
         interface_name,
         routing_mark,
         settings,
-    })
+    };
+    if kind == "naive" {
+        node.validate_naive()
+            .map_err(|reason| import_err(&f.path, reason))?;
+    }
+    Ok(node)
 }
 
 #[derive(serde::Deserialize)]
@@ -1349,6 +1390,15 @@ fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, Expor
             }
             ("trojan", true)
         }
+        OutboundSettings::NaiveProxy {
+            username, password, ..
+        } => {
+            node.validate_naive()
+                .map_err(|reason| ExportError::new(&prefix, reason))?;
+            m.insert("username".into(), Value::String(username.clone()));
+            m.insert("password".into(), Value::String(password.clone()));
+            ("naive", true)
+        }
         OutboundSettings::AnyTls {
             password,
             padding_scheme,
@@ -1560,8 +1610,8 @@ fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, Expor
     out.insert("tag".into(), Value::String(node.name.clone()));
     out.insert("server".into(), Value::String(node.server.clone()));
     out.insert("server_port".into(), Value::from(node.port));
-    // SSH and ShadowTLS are implicitly TCP-only in Sing-box.
-    if !node.udp && !matches!(kind, "ssh" | "shadowtls") {
+    // These protocols have no outbound network option in Sing-box.
+    if !node.udp && !matches!(kind, "ssh" | "shadowtls" | "naive") {
         out.insert("network".into(), Value::String("tcp".into()));
     }
     if node.tfo {
@@ -2067,6 +2117,53 @@ mod tests {
         edited = profile;
         edited.nodes[2].tls.as_mut().unwrap().sni = Some("conflicting.example.org".into());
         assert_eq!(export_singbox_json(&edited).unwrap_err().path, "nodes[2].tls.server_name");
+    }
+
+    #[test]
+    fn naive_rejects_unsupported_import_and_ir_modes() {
+        let edge = json!({
+            "type": "naive", "tag": "edge", "server": "127.0.0.1", "server_port": 443,
+            "username": "user", "password": "password", "tls": {"enabled": true}
+        });
+        let import = |edge: Value| import_singbox_json(&json!({"outbounds": [edge]}).to_string());
+        for (key, value) in [
+            ("network", json!("udp")),
+            ("quic", json!(true)),
+            ("padding", json!(false)),
+            ("udp_over_tcp", json!(true)),
+            ("extra_headers", json!({"x": "y"})),
+            ("tls", json!({"enabled": false})),
+            ("tls", json!({"enabled": true, "insecure": true})),
+            ("tls", json!({"enabled": true, "alpn": ["h3"]})),
+            ("username", json!("user:name")),
+        ] {
+            let mut bad = edge.clone();
+            bad[key] = value;
+            assert!(import(bad).is_err(), "accepted {key}");
+        }
+        let profile = import(edge).unwrap();
+        assert_eq!(profile.nodes[2].engine_tier(), EngineTier::RustNative);
+        for (udp, quic, padding) in [
+            (true, false, true),
+            (false, true, true),
+            (false, false, false),
+        ] {
+            let mut edited = profile.clone();
+            let node = &mut edited.nodes[2];
+            node.udp = udp;
+            let OutboundSettings::NaiveProxy {
+                quic: q,
+                padding: p,
+                ..
+            } = &mut node.settings
+            else {
+                unreachable!()
+            };
+            *q = quic;
+            *p = padding;
+            assert_ne!(node.engine_tier(), EngineTier::RustNative);
+            assert!(export_singbox_json(&edited).is_err());
+        }
     }
 
     const ANYTLS_CLASH: &str = "\

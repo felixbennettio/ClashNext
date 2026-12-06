@@ -66,7 +66,21 @@ jobs:
           cargo +stable test -p cn-ir --lib snell
           cargo +stable test -p cn-dataplane --lib --features direct_edition bridge::tests
           cargo +stable build -p cn --bin cn --features direct_edition
-          python -m pip install --only-binary=:all: pycryptodome==3.23.0
+          case "$RUNNER_OS" in
+            Windows) wheel=pycryptodome-3.23.0-cp37-abi3-win_amd64.whl
+              url=https://files.pythonhosted.org/packages/54/2f/e97a1b8294db0daaa87012c24a7bb714147c7ade7656973fd6c736b484ff/pycryptodome-3.23.0-cp37-abi3-win_amd64.whl
+              size=1799636
+              digest=c75b52aacc6c0c260f204cbdd834f76edc9fb0d8e0da9fbf8352ef58202564e2 ;;
+            Linux) wheel=pycryptodome-3.23.0-cp37-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+              url=https://files.pythonhosted.org/packages/5f/e9/a09476d436d0ff1402ac3867d933c61805ec2326c6ea557aeeac3825604e/pycryptodome-3.23.0-cp37-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+              size=2268954
+              digest=c8987bd3307a39bc03df5c8e0e3d8be0c4c3518b7f044b0f4c15d1aa78f52575 ;;
+            *) exit 1 ;;
+          esac
+          wheel_path="$RUNNER_TEMP/$wheel"
+          curl -fsSL --retry 3 --max-time 90 "$url" -o "$wheel_path"
+          python -I -c 'import hashlib,pathlib,sys; p=pathlib.Path(sys.argv[1]); assert p.stat().st_size==int(sys.argv[2]) and hashlib.sha256(p.read_bytes()).hexdigest()==sys.argv[3]' "$wheel_path" "$size" "$digest"
+          python -m pip install --no-deps --no-index "$wheel_path"
           python -I .github/scripts/ssr_reference_peer.py
           python -I .github/scripts/snell_mihomo_peer.py
           python -I .github/scripts/mieru_mihomo_peer.py

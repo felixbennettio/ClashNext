@@ -1,4 +1,4 @@
-"""Exercise cn's Mihomo bridge against loopback SSR origin/plain TCP and UDP peers."""
+"""Exercise cn's Mihomo SSR bridge with controlled loopback TCP and UDP peers."""
 
 import gzip
 import hashlib
@@ -21,6 +21,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple
 
 import psutil
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
@@ -56,6 +57,14 @@ PASSWORD = "ssr-peer-fixture"
 IV_SIZE = 16
 KEY_BYTES = {"aes-128-cfb": 16, "aes-192-cfb": 24, "aes-256-cfb": 32}
 MAX_EXECUTABLE_SIZE = 64 * 1024 * 1024
+
+
+class Variant(NamedTuple):
+    cipher: str
+    protocol: str = "origin"
+    obfs: str = "plain"
+    protocol_param: str = ""
+    obfs_param: str = ""
 
 
 def fetch_pinned(url, size, digest):
@@ -110,7 +119,8 @@ def cipher_key(cipher):
     return (first + second)[:KEY_BYTES[cipher]]
 
 
-def serve_ssr(listener, target_port, key):
+def serve_ssr(listener, target_port, variant):
+    key = cipher_key(variant.cipher)
     # SSR origin/plain adds no framing to the classic Shadowsocks TCP stream.
     connection, _ = listener.accept()
     with connection:
@@ -130,7 +140,8 @@ def serve_ssr(listener, target_port, key):
         connection.sendall(outgoing_iv + encrypt.update(response) + encrypt.finalize())
 
 
-def serve_ssr_udp(upstream, target_port, key):
+def serve_ssr_udp(upstream, target_port, variant):
+    key = cipher_key(variant.cipher)
     # Each origin/plain datagram has its own IV, encrypted address and payload.
     packet, sender = upstream.recvfrom(65535)
     address = target(target_port)
@@ -215,16 +226,17 @@ def stop_cn(proxy, binary, verify_shutdown):
 
 
 @contextmanager
-def run_cn(directory, binary, upstream_port, ssr_port, direct_port, cipher, *, udp=False):
+def run_cn(directory, binary, upstream_port, ssr_port, variant, *, udp=False):
     profile = directory / "ssr.yaml"
-    # JSON is a subset of YAML. Limit the rules to the two fixture ports.
+    # The fixed peer validates the SSR target; only a numeric loopback IP can use DIRECT.
     profile.write_text(json.dumps({
         "proxies": [{
             "name": "edge", "type": "ssr", "server": LOOPBACK, "port": upstream_port,
-            "cipher": cipher, "password": PASSWORD, "protocol": "origin",
-            "obfs": "plain", "udp": udp,
+            "cipher": variant.cipher, "password": PASSWORD, "protocol": variant.protocol,
+            "obfs": variant.obfs, "udp": udp, "protocol-param": variant.protocol_param,
+            "obfs-param": variant.obfs_param,
         }],
-        "rules": [f"DST-PORT,{ssr_port},edge", f"DST-PORT,{direct_port},DIRECT", "MATCH,REJECT"],
+        "rules": [f"DST-PORT,{ssr_port},edge", f"IP-CIDR,{LOOPBACK}/32,DIRECT,no-resolve", "MATCH,REJECT"],
     }), encoding="utf-8")
     command = [os.environ["CLASHNEXT_TEST_CN"], "proxy", "--listen", f"{LOOPBACK}:0",
                "--profile", str(profile), "--bridge-mihomo", str(binary)]
@@ -260,7 +272,7 @@ def check_udp_unavailable(port, echo, *, upstream=None):
         assert not select.select(watched, [], [], 0.5)[0], "unavailable SSR UDP route leaked traffic"
 
 
-def run_udp_case(directory, binary, cipher):
+def run_udp_case(directory, binary, variant, serve=serve_ssr_udp, reject=None):
     with (socket.socket(type=socket.SOCK_DGRAM) as upstream,
           socket.socket(type=socket.SOCK_DGRAM) as ssr_echo,
           socket.socket(type=socket.SOCK_DGRAM) as direct_echo,
@@ -270,35 +282,42 @@ def run_udp_case(directory, binary, cipher):
             sock.settimeout(TIMEOUT)
         upstream_port = upstream.getsockname()[1]
         ssr_port = ssr_echo.getsockname()[1]
-        direct_port = direct_echo.getsockname()[1]
-        with run_cn(directory, binary, upstream_port, ssr_port, direct_port, cipher, udp=True) as (port, cn_pid):
-            peer = worker.submit(serve_ssr_udp, upstream, ssr_port, cipher_key(cipher))
-            exercise_udp(port, ssr_echo)
-            peer.result(timeout=TIMEOUT)
+        with run_cn(directory, binary, upstream_port, ssr_port, variant, udp=True) as (port, cn_pid):
+            peer = worker.submit(serve, upstream, ssr_port, variant)
+            try:
+                exercise_udp(port, ssr_echo)
+            finally:
+                peer.result(timeout=TIMEOUT)
+            if reject is not None:
+                peer = worker.submit(reject, upstream, ssr_port, variant)
+                check_udp_unavailable(port, ssr_echo)
+                peer.result(timeout=TIMEOUT)
             exercise_udp(port, direct_echo)
             kill_bridge(binary, cn_pid)
             check_udp_unavailable(port, ssr_echo, upstream=upstream)
             exercise_udp(port, direct_echo)
         # Restart with a live bridge and an unreachable SSR upstream.
         upstream.close()
-        with run_cn(directory, binary, upstream_port, ssr_port, direct_port, cipher, udp=True) as (port, cn_pid):
+        with run_cn(directory, binary, upstream_port, ssr_port, variant, udp=True) as (port, cn_pid):
             check_udp_unavailable(port, ssr_echo)
             exercise_udp(port, direct_echo)
             assert len(mihomo_pids(binary, parent=cn_pid)) == 1, "expected a live child before shutdown"
-        print(f"SSR origin/plain {cipher.upper()} UDP through Mihomo {VERSION}, "
+        print(f"SSR {variant.protocol}/{variant.obfs} {variant.cipher} UDP through Mihomo {VERSION}, "
               "upstream outage, bridge exit and unaffected DIRECT: ok", flush=True)
 
 
-def run_tcp_case(directory, binary, cipher):
+def run_tcp_case(directory, binary, variant, serve=serve_ssr):
     with (socket.socket() as upstream, socket.socket() as ssr_echo,
           socket.socket() as direct_echo, ThreadPoolExecutor(max_workers=1) as worker):
         upstream_port = listen_tcp(upstream)
         ssr_port = listen_tcp(ssr_echo)
-        direct_port = listen_tcp(direct_echo)
-        with run_cn(directory, binary, upstream_port, ssr_port, direct_port, cipher) as (port, cn_pid):
-            peer = worker.submit(serve_ssr, upstream, ssr_port, cipher_key(cipher))
-            exercise_tcp(port, ssr_echo)
-            peer.result(timeout=TIMEOUT)
+        listen_tcp(direct_echo)
+        with run_cn(directory, binary, upstream_port, ssr_port, variant) as (port, cn_pid):
+            peer = worker.submit(serve, upstream, ssr_port, variant)
+            try:
+                exercise_tcp(port, ssr_echo)
+            finally:
+                peer.result(timeout=TIMEOUT)
             exercise_tcp(port, direct_echo)
 
             upstream.close()
@@ -319,19 +338,21 @@ def run_tcp_case(directory, binary, cipher):
                 assert reply != 0, "SSR route stayed available after bridge exit"
             assert not select.select([ssr_echo], [], [], 0.25)[0], "SSR route fell back to target"
             exercise_tcp(port, direct_echo)
-        with run_cn(directory, binary, upstream_port, ssr_port, direct_port, cipher) as (_, cn_pid):
+        with run_cn(directory, binary, upstream_port, ssr_port, variant) as (_, cn_pid):
             assert len(mihomo_pids(binary, parent=cn_pid)) == 1, "expected a live child before shutdown"
-        print(f"SSR origin/plain {cipher.upper()} TCP through Mihomo {VERSION}, "
+        print(f"SSR {variant.protocol}/{variant.obfs} {variant.cipher} TCP through Mihomo {VERSION}, "
               "upstream outage, bridge exit and unaffected DIRECT: ok", flush=True)
 
 
-def main():
+def main(extra_cases=None):
     with tempfile.TemporaryDirectory(prefix="clashnext-ssr-") as temp:
         directory = Path(temp).resolve()
         binary = fetch_mihomo(directory)
         for cipher in KEY_BYTES:
-            run_tcp_case(directory, binary, cipher)
-            run_udp_case(directory, binary, cipher)
+            run_tcp_case(directory, binary, Variant(cipher))
+            run_udp_case(directory, binary, Variant(cipher))
+        if extra_cases is not None:
+            extra_cases(directory, binary)
 
 
 if __name__ == "__main__":

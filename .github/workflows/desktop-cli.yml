@@ -44,7 +44,16 @@ jobs:
             fi
           done
           exit "$failed"
-      - name: Check edition boundary and run Mihomo bridge peer
+      - name: Fetch pinned SSR server codecs
+        uses: actions/checkout@v4
+        with:
+          repository: shadowsocksrr/shadowsocksr
+          ref: fd723a92c488d202b407323f0512987346944136
+          path: .ci-ssr-reference
+          persist-credentials: false
+      - name: Check edition boundary and run SSR and Snell bridge peers
+        env:
+          SSR_REFERENCE_ROOT: ${{ github.workspace }}/.ci-ssr-reference
         shell: bash
         run: |
           set -e
@@ -57,7 +66,8 @@ jobs:
           cargo +stable test -p cn-ir --lib snell
           cargo +stable test -p cn-dataplane --lib --features direct_edition bridge::tests
           cargo +stable build -p cn --bin cn --features direct_edition
-          python -I .github/scripts/ssr_mihomo_peer.py
+          python -m pip install --only-binary=:all: pycryptodome==3.23.0
+          python -I .github/scripts/ssr_reference_peer.py
           python -I .github/scripts/snell_mihomo_peer.py
           python -I .github/scripts/mieru_mihomo_peer.py
           cargo +stable build -p cn-dataplane --example snell_quic_peer

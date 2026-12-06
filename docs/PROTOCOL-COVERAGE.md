@@ -38,6 +38,16 @@ NaiveProxy 原生出站在两个版本中均可用。支持 Sing-box 1.13 格式
 
 直装版外部桥接支持 SSR TCP 和显式开启的 UDP。用 `cargo build -p cn --features direct_edition` 构建 CLI 后，通过 `cn proxy --profile profile.yaml --bridge-mihomo /path/to/mihomo` 显式选择 Mihomo v1.19.15。每个进入已编译策略的 SSR 节点使用独立进程和认证回环 SOCKS5。启用 UDP 时，同一子进程使用独立随机密钥的回环 AES-128-GCM 入口。配置经标准输入投递。出站要求数字 IP，保留 `cipher`、`protocol`、`obfs` 及其参数。SSR 上游 detour、自定义 socket 参数和桥接配置热重载待后续覆盖。
 
+SSR 桌面 CI 配置如下。新增用例的转发结果以 Ubuntu 和 Windows 两项工作流为准。
+
+| 用例 | 组合 | 对端与检查项 |
+|---|---|---|
+| TCP 协议 × 混淆 | `origin`、`auth_sha1_v4`、`auth_aes128_md5`、`auth_aes128_sha1`、`auth_chain_a`、`auth_chain_b` 各配 `plain`、`http_simple`、`http_post`、`random_head`、`tls1.2_ticket_auth`、`tls1.2_ticket_fastauth`。36 对均使用 `aes-128-cfb`。 | 独立 SSR 服务端编解码器检查目标和双向数据。AES／chain 认证传递 `protocol-param` 的用户 ID 与密钥。Mihomo 的两种 TLS ticket 名称共用一个客户端实现。 |
+| UDP 协议 | 上述六种协议各配 `aes-128-cfb`。配置选 `plain`，Mihomo 的 UDP 数据路径跳过 obfs。 | 独立编解码器检查每包协议和双向数据。两种 `auth_aes128_*` 另测错误用户密钥时，目标与客户端均收不到数据。 |
+| 出站加密 | `origin/plain` 单独覆盖 AES-128/192/256-CFB、AES-128/192/256-CTR、`rc4-md5`、`chacha20`、`chacha20-ietf`、`xchacha20`、`none` 和等价的 `dummy`，均测 TCP 与 UDP。 | CFB 保留仓库内的受控对端，其他方法接入独立编解码器。`none`／`dummy` 无外层加密。桥在启动子进程前拒绝 AEAD、未知 cipher／protocol／obfs。 |
+
+独立编解码器取自 [shadowsocksrr/shadowsocksr 的固定提交](https://github.com/shadowsocksrr/shadowsocksr/tree/fd723a92c488d202b407323f0512987346944136)。测试使用其服务端协议和混淆代码，以跨平台密码库提供底层算法。受控套接字只连接预设的 IPv4 回环目标。各用例检查上游不可达、子进程退出时无直连降级，以及回环 DIRECT 仍可用。完整的 cipher × protocol × obfs 笛卡尔积、IPv6 和公网部署不在此矩阵内。
+
 Snell v4/v5 的 TCP 和常规 UDP 使用 Mihomo v1.19.34 的 v4 兼容传输。`udp: true` 默认使用 UDP over TCP。需要 v5 QUIC 中继时，为 QUIC 流量配置独立节点，在 Clash YAML 节点上同时指定 `version: 5`、`udp: true` 和 ClashNext 扩展 `udp-mode: quic`。例如：
 
 ```yaml

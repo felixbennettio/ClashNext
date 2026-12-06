@@ -43,7 +43,7 @@ proxies:
 
 该节点仍要求 `direct_edition` 和显式的 `--bridge-mihomo`，TCP 由桥接进程处理。服务端需在同端口启用 QUIC UDP 监听（OpenSnell 的 `quic = true`）。常规 UDP 可路由到省略 `udp-mode` 或指定 `udp-mode: over-tcp` 的节点。QUIC 模式仅为 QUIC v1/v2 Initial 形态且至少 1200 字节的首包建立映射，不按端口猜测，也不在失败时改走直连。首包携带加密的目标和报文，后续双向数据报按原样中继，内层 QUIC 的认证由应用负责。SOCKS5 UDP ASSOCIATE 中每个客户端端点和目标使用独立的已连接 UDP 套接字，每个关联最多 16 条流，空闲 120 秒回收。
 
-Ubuntu/Windows 的 `snell45_peer.py` 测试使用固定 SHA-256 的 OpenSnell v1.0.4 发布程序验证 QUIC 中继的解封装、连续报文、反向多包、来源端口和错误 PSK。该用例使用带 Initial 头的测试数据报，HTTP/3 应用握手仍待验证。[OpenSnell v1.0.4 线格式](https://github.com/missuo/opensnell/tree/v1.0.4#quic-envelope-layout-v5-only--client--server-first-packet-of-a-flow)
+Ubuntu/Windows 的 `snell45_peer.py` 使用固定 SHA-256 的 OpenSnell v1.0.4 发布程序。报文级用例验证解封装、连续报文、反向多包、错误来源端口和错误 PSK。独立的流用例让 Quinn 0.11.9 客户端经 cn 的 SOCKS5 UDP ASSOCIATE 和专用 Snell 中继连接回环 Quinn 服务端，使用本次签发的 CA 和证书 DNS 名称完成 QUIC/TLS 1.3 握手，并校验双向流上的请求和响应。测试核对 OpenSnell 记录的目标与 Initial 长度，并核实目标看到的 UDP 来源端口属于本次 OpenSnell 进程。HTTP/3 应用协议仍待验证。[OpenSnell v1.0.4 线格式](https://github.com/missuo/opensnell/tree/v1.0.4#quic-envelope-layout-v5-only--client--server-first-packet-of-a-flow)
 
 Hysteria 1 原生出站支持协议 v3 的 TCP 流和 UDP 数据报，使用经过证书校验的 QUIC TLS 1.3，并支持可选 XPlus 外层混淆。Clash YAML 保留文本或 Base64 认证、SNI、ALPN 和握手带宽字段。运行时要求数字 IP 端点。UDP 按目标保留独立会话和控制流，支持有界分片重组并校验会话、来源和端口。`ports` 支持逗号分隔的端口和闭区间，最多 4096 个不同端口。`hop-interval` 默认 10 秒，最短 8 秒。端口轮换可与 XPlus 组合使用。Brutal 按服务端协商的上传速率、平滑 RTT 和近期交付比例调整发送窗口与发包节奏。
 

@@ -18,8 +18,11 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from concurrent.futures import Future
 from pathlib import Path
+
+import psutil
 
 snell = runpy.run_path(str(Path(__file__).with_name("snell_mihomo_peer.py")))
 ssr = snell["ssr"]
@@ -134,18 +137,23 @@ def run_case(directory, mihomo, server, version, udp, wrong_psk):
     print(f"Snell profile v{version} {transport} {check}: passed", flush=True)
 
 
-def quic_case(directory, mihomo, server, wrong_psk):
-    psk = secrets.token_hex(20)
+def run_quic_server(directory, server, psk, observe):
     config = directory / "quic.conf"
     config.write_text(f"[snell-server]\nlisten = {LOOPBACK}:0\npsk = {psk}\nobfs = off\n"
                       "udp = false\nquic = true\nipv6 = false\n", encoding="ascii")
-    observed = Future()
-    initial = b"\xc3\x00\x00\x00\x01" + secrets.token_bytes(1195)
-    followups = [b"\x40" + secrets.token_bytes(size) for size in (73, 257)]
 
     def port(line):
         match = re.search(r'msg="snell quic listening" addr=127\.0\.0\.1:(\d+)$', line)
         return int(match[1]) if match else None
+
+    return ssr["helpers"]["run"]([str(server), "-v", "-c", str(config)], port, observe=observe)
+
+
+def quic_case(directory, mihomo, server, wrong_psk):
+    psk = secrets.token_hex(20)
+    observed = Future()
+    initial = b"\xc3\x00\x00\x00\x01" + secrets.token_bytes(1195)
+    followups = [b"\x40" + secrets.token_bytes(size) for size in (73, 257)]
 
     with socket.socket(type=socket.SOCK_DGRAM) as echo:
         echo.bind((LOOPBACK, 0))
@@ -163,8 +171,7 @@ def quic_case(directory, mihomo, server, wrong_psk):
             if match and not observed.done():
                 observed.set_result((LOOPBACK, int(match[1])))
 
-        with (ssr["helpers"]["run"]([str(server), "-v", "-c", str(config)], port,
-                                     observe=observe) as peer_port,
+        with (run_quic_server(directory, server, psk, observe) as peer_port,
               snell["run_cn"](directory, mihomo, peer_port, target_port, 5, True, wrong_psk,
                               psk=psk, udp_mode="quic") as cn_port,
               socket.create_connection((LOOPBACK, cn_port), timeout=TIMEOUT) as control,
@@ -203,6 +210,87 @@ def quic_case(directory, mihomo, server, wrong_psk):
     print(f"Snell v5 QUIC relay {check}: passed", flush=True)
 
 
+def forward_quinn(quinn, ca, nonce, relay, target_port):
+    """Only frame/unframe SOCKS5 UDP. Quinn owns the handshake and stream data."""
+    header = bytes(3) + snell["target"](target_port)
+    with (socket.socket(type=socket.SOCK_DGRAM) as front,
+          socket.socket(type=socket.SOCK_DGRAM) as socks):
+        front.bind((LOOPBACK, 0))
+        socks.bind((LOOPBACK, 0))
+        socks.connect((LOOPBACK, relay))
+        # The client's only destination is the framing adapter.
+        command = [quinn, "client", ca, ssr["helpers"]["SNI"], str(front.getsockname()[1]), nonce]
+        with subprocess.Popen(command) as client:
+            try:
+                first_size = None
+                deadline = time.monotonic() + TIMEOUT
+                while client.poll() is None:
+                    assert time.monotonic() < deadline, "Quinn stream exchange timed out"
+                    readable, _, _ = select.select([front, socks], [], [], 0.05)
+                    if front in readable:
+                        packet, source = front.recvfrom(65535)
+                        if first_size is None:
+                            assert source[0] == LOOPBACK and len(packet) >= 1200
+                            front.connect(source)
+                            first_size = len(packet)
+                        socks.send(header + packet)
+                    if socks in readable:
+                        packet = socks.recv(65535)
+                        assert first_size and packet.startswith(header), "wrong SOCKS reply target"
+                        front.send(packet[len(header):])
+                assert client.returncode == 0, f"Quinn client exited with {client.returncode}"
+                return first_size
+            finally:
+                if client.poll() is None:
+                    client.kill()
+
+
+def quic_stream_case(directory, mihomo, server):
+    helpers = ssr["helpers"]
+    ca, cert, key = helpers["issue_certificates"](directory)
+    cn = Path(os.environ["CLASHNEXT_TEST_CN"])
+    quinn = cn.parent / "examples" / f"snell_quic_peer{cn.suffix}"
+    nonce = secrets.token_hex(24)
+    psk = secrets.token_hex(20)
+    served, flow = Future(), Future()
+
+    def listening(line):
+        match = re.fullmatch(r"listening 127\.0\.0\.1:(\d+)", line)
+        return int(match[1]) if match else None
+
+    def observe_server(line):
+        match = re.fullmatch(rf"served {nonce} from 127\.0\.0\.1:(\d+)", line.rstrip())
+        if match and not served.done():
+            served.set_result(int(match[1]))
+
+    with helpers["run"]([quinn, "server", cert, key, nonce], listening,
+                        observe=observe_server) as target_port:
+        def observe_flow(line):
+            match = re.search(r'msg="snell quic flow" client=127\.0\.0\.1:(\d+) '
+                              rf'target=127\.0\.0\.1:{target_port} inner_size=(\d+)$', line.rstrip())
+            if match and not flow.done():
+                flow.set_result((int(match[1]), int(match[2])))
+
+        with (run_quic_server(directory, server, psk, observe_flow) as peer_port,
+              snell["run_cn"](directory, mihomo, peer_port, target_port, 5, True, False,
+                              psk=psk, udp_mode="quic") as cn_port,
+              socket.create_connection((LOOPBACK, cn_port), timeout=TIMEOUT) as control):
+            code, host, relay = snell["socks_request"](control, 3, b"\x01" + bytes(6))
+            assert (code, host) == (0, socket.inet_aton(LOOPBACK)) and relay > 0
+            first = forward_quinn(quinn, ca, nonce, relay, target_port)
+            upstream, inner_size = flow.result(timeout=TIMEOUT)
+            egress = served.result(timeout=TIMEOUT)
+            assert inner_size == first and egress != upstream
+            # Verify the UDP source seen by the authenticated stream server belongs
+            # to this exact OpenSnell child (Windows does not expose UDP remotes).
+            peer, = (p for p in psutil.Process().children() if Path(p.exe()) == server)
+            assert any(c.laddr.port == egress and c.laddr.ip in (LOOPBACK, "0.0.0.0")
+                       for c in peer.net_connections(kind="udp4")), "missing OpenSnell egress socket"
+            print(f"Quinn TLS 1.3 stream passed via SOCKS UDP and OpenSnell {OPENSNELL}: "
+                  f"client={LOOPBACK}:{upstream} target={LOOPBACK}:{target_port} "
+                  f"inner_size={inner_size} server_saw={LOOPBACK}:{egress}", flush=True)
+
+
 def main():
     print(f"Mihomo {MIHOMO} -> OpenSnell {OPENSNELL}", flush=True)
     with tempfile.TemporaryDirectory(prefix="clashnext-snell45-") as temp:
@@ -216,6 +304,7 @@ def main():
                     run_case(directory, mihomo, server, version, udp, wrong_psk)
         for wrong_psk in (False, True):
             quic_case(directory, mihomo, release, wrong_psk)
+        quic_stream_case(directory, mihomo, release)
 
 
 if __name__ == "__main__":

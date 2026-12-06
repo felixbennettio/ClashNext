@@ -2,6 +2,8 @@
 
 P4.4 补齐 ClashNext 的代理出站。覆盖清单以协议与传输 IR 和目标架构为基线。每一项记录可用版本、传输组合、TCP/UDP 能力、导入格式和发行版本。IR 新增协议时同步更新清单。[协议与传输 IR](../crates/cn-ir/src/model.rs) · [目标架构](ARCHITECTURE.md)
 
+各出站的配置、成功转发、失败路径和对端入口见[回归矩阵](PROTOCOL-REGRESSION.md)。
+
 ## 已合入的基线
 
 - R1–R3 已交付回环 Mixed 入站、SOCKS5、HTTP(S) CONNECT、Trojan、Shadowsocks AEAD 和 VLESS 出站，以及策略组、代理链和 Fake-IP。

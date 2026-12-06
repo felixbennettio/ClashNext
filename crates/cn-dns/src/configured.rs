@@ -291,6 +291,17 @@ impl SharedDns {
         pool.len(IpFamily::V4) + pool.len(IpFamily::V6)
     }
 
+    /// Active mappings and capacity for IPv4 and IPv6, from one live pool snapshot.
+    pub fn fake_pool_usage(&self) -> [usize; 4] {
+        let pool = self.0.pool.lock();
+        [
+            pool.len(IpFamily::V4),
+            pool.capacity(IpFamily::V4),
+            pool.len(IpFamily::V6),
+            pool.capacity(IpFamily::V6),
+        ]
+    }
+
     /// Releases Fake-IP heap allocations in response to an OS memory-pressure warning.
     pub fn on_memory_warning(&self) -> usize {
         self.0.pool.lock().shrink_on_memory_warning()

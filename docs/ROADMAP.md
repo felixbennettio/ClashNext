@@ -11,6 +11,8 @@
 | DNS、同步 | 回环 UDP/TCP 与 `tls://` DoT 加密上游、共享 Fake-IP 域名反查还原与内存告警收缩钩子（`on_memory_warning`）、`NeedsAddress` 按路由隐私分流解析已通过跨平台进程测试；[cn-sync](../crates/cn-sync) 与 `cn sync` 提供 `CNS1`（`XChaCha20-Poly1305` + `Argon2id`）原子本地 CAS 存储与仅限 `https://`（或回环）的零知识同步客户端/服务端。 | 未接管系统 DNS，DoH/DoQ 与 WebDAV 目录列举未交付。 |
 | 平台 | [Apple 扩展嵌入与启动](https://github.com/felixbennettio/ClashNext/actions/runs/46804036291)及 [cn-ffi](../crates/cn-ffi) 跨平台统一控制器 ABI（多格式摘要、`CNRB` mmap 路由求值、L3 UDP 交换、`on_memory_warning`）；[Android 模拟器导入](https://github.com/felixbennettio/ClashNext/actions/runs/46781269543)；Windows/Linux 命令行。 | Apple 系统 VPN 签名设备待验；Android VpnService、桌面原生接管、鸿蒙应用、独立系统守护进程和全屏终端面板未交付。 |
 
+P4.5 提供 `cn doctor` 六项诊断和 `cn update-rules` 双槽签名更新。客户端阶段先固定配置标识、命中和错误分类，再交付各平台客户端和终端工具。独立 Plan A 使用同一组 Plan B 行为记录验证默认切换、回滚和发行包。
+
 阶段 4 的代理出站覆盖范围、分阶段交付与互操作验收见 [P4.4 代理协议交付路线图](PROTOCOL-COVERAGE.md)。
 
 ## 里程碑与退出条件

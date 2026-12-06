@@ -170,7 +170,7 @@ def exercise(binary, mode):
         server.sendall(nonce[::-1])
         assert read_exact(client, len(nonce)) == nonce[::-1]
         handshakes = dict(row.split() for row in wg("show", "wg0", "latest-handshakes").splitlines())
-        assert int(handshakes.get(node_b64, b"0")) > 0, "no handshake for the CLI's node"
+        assert int(handshakes.get(node_b64.encode("ascii"), b"0")) > 0, "no handshake for the CLI's node"
         denied(proxy, domain(port(forbidden)), 2)
         denied(proxy, endpoint(LO, port(direct)), 2)
         assert not select.select([forbidden, direct, dns_trap], [], [], 0)[0]

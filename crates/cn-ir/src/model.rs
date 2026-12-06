@@ -267,6 +267,8 @@ pub enum OutboundSettings {
     },
     Snell {
         psk: String,
+        #[serde(default)]
+        quic: bool,
         #[serde(default = "default_snell_version")]
         version: u8,
         #[serde(default)]

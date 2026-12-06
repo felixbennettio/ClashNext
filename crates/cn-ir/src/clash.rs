@@ -344,6 +344,7 @@ pub(crate) fn validate_clash_snell(node: &OutboundNode, path: &str) -> Result<()
         obfs,
         obfs_host,
         reuse,
+        quic,
     } = &node.settings
     else {
         return Ok(());
@@ -360,6 +361,9 @@ pub(crate) fn validate_clash_snell(node: &OutboundNode, path: &str) -> Result<()
             "reuse",
             "explicit Snell reuse requires version 4 or 5",
         ));
+    }
+    if *quic && (*version != 5 || !node.udp) {
+        return Err(invalid("udp-mode", "QUIC relay requires version 5 and udp: true"));
     }
     if node.udp && *version < 3 {
         return Err(invalid("udp", "Snell UDP requires version 3 or later"));
@@ -508,6 +512,11 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
             OutboundSettings::Snell {
                 psk: f.text("psk")?,
                 reuse: f.optional("reuse")?.unwrap_or(false),
+                quic: match f.optional::<String>("udp-mode")?.as_deref() {
+                    None | Some("over-tcp") => false,
+                    Some("quic") => true,
+                    _ => return Err(error(format!("{}.udp-mode", f.path), "expected over-tcp or quic")),
+                },
                 version,
                 obfs,
                 obfs_host,

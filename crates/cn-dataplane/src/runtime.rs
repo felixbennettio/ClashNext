@@ -74,6 +74,12 @@ pub struct CompiledPolicy {
     pub outbounds: Arc<OutboundTable>,
 }
 
+pub(crate) enum UdpDispatch {
+    Reply(Vec<u8>),
+    #[cfg(feature = "direct_edition")]
+    SnellQuic(crate::bridge::snell_quic::Route),
+}
+
 pub(crate) enum UdpFlowTransport {
     Direct(UdpSocket),
     Socks5(Socks5UdpSession),
@@ -90,6 +96,8 @@ pub(crate) enum UdpFlowTransport {
 pub(crate) enum ProxyUdpSession {
     #[cfg(feature = "direct_edition")]
     Bridge(ShadowsocksUdpSession, tokio::sync::watch::Receiver<()>),
+    #[cfg(feature = "direct_edition")]
+    SnellQuic(crate::bridge::snell_quic::Session),
     Vless(VlessUdp),
     Vmess(VmessUdp),
     Shadowsocks2022(Shadowsocks2022Udp),
@@ -106,6 +114,8 @@ impl ProxyUdpSession {
         match self {
             #[cfg(feature = "direct_edition")]
             Self::Bridge(session, alive) => crate::bridge::while_worker_alive(alive, session.send(payload)).await,
+            #[cfg(feature = "direct_edition")]
+            Self::SnellQuic(session) => session.send(payload).await,
             Self::Vmess(session) => session.send(payload).await,
             Self::Vless(session) => session.send(payload).await,
             Self::Shadowsocks2022(session) => session.send(payload).await,
@@ -129,6 +139,8 @@ impl ProxyUdpSession {
                     }
                 }
             }).await,
+            #[cfg(feature = "direct_edition")]
+            Self::SnellQuic(session) => session.recv().await,
             Self::Vmess(session) => session.recv().await,
             Self::Vless(session) => session.recv().await,
             Self::Shadowsocks2022(session) => session.recv().await,
@@ -1073,6 +1085,11 @@ impl ProxyRuntime {
             match action {
                 RouteAction::Socks5(upstream) => {
                     #[cfg(feature = "direct_edition")]
+                    if let Some(quic) = &upstream.snell_quic {
+                        let session = quic.route(target)?.open().await?;
+                        return Ok((UdpFlowTransport::Proxy(ProxyUdpSession::SnellQuic(session)), Vec::new()));
+                    }
+                    #[cfg(feature = "direct_edition")]
                     if let Some((ss, alive)) = upstream.udp_ingress() {
                         let session = crate::bridge::while_worker_alive(alive, async {
                             // The pinned SSR peer returns a numeric source address. Keep
@@ -1374,6 +1391,24 @@ impl ProxyRuntime {
         payload: &[u8],
         deadline: Duration,
     ) -> Result<Vec<u8>, Reply> {
+        match self.dispatch_udp_datagram(request, src_port, payload, deadline).await? {
+            UdpDispatch::Reply(bytes) => Ok(bytes),
+            #[cfg(feature = "direct_edition")]
+            UdpDispatch::SnellQuic(route) => timeout(deadline, async {
+                let session = route.open().await?;
+                session.send(payload).await?;
+                session.recv().await
+            }).await.map_err(|_| Reply::GeneralFailure)?.map_err(|error| error.reply),
+        }
+    }
+
+    pub(crate) async fn dispatch_udp_datagram(
+        &self,
+        request: Request,
+        src_port: u16,
+        payload: &[u8],
+        deadline: Duration,
+    ) -> Result<UdpDispatch, Reply> {
         let policy = self.policy.load_full();
         let dns = self.dns();
         let port = request.port;
@@ -1424,7 +1459,7 @@ impl ProxyRuntime {
                         Ok(Ok(reply_bytes)) => {
                             self.telemetry
                                 .add_traffic(payload.len() as u64, reply_bytes.len() as u64);
-                            return Ok(reply_bytes);
+                            return Ok(UdpDispatch::Reply(reply_bytes));
                         }
                         Ok(Err(err)) => {
                             last_failure = map_connect_error(err);
@@ -1437,6 +1472,10 @@ impl ProxyRuntime {
                     }
                 }
                 RouteAction::Socks5(u) => {
+                    #[cfg(feature = "direct_edition")]
+                    if let Some(quic) = &u.snell_quic {
+                        return quic.route(target_addr).map(UdpDispatch::SnellQuic).map_err(|err| err.reply);
+                    }
                     let started = Instant::now();
                     let exchange = async {
                         #[cfg(feature = "direct_edition")]
@@ -1456,7 +1495,7 @@ impl ProxyRuntime {
                                 .record_node_success(node_name, started.elapsed());
                             self.telemetry
                                 .add_traffic(payload.len() as u64, reply_bytes.len() as u64);
-                            return Ok(reply_bytes);
+                            return Ok(UdpDispatch::Reply(reply_bytes));
                         }
                         Ok(Err(DialFailure { reply, kind })) => {
                             self.telemetry.record_node_failure(node_name, kind);
@@ -1478,7 +1517,7 @@ impl ProxyRuntime {
                                 .record_node_success(node_name, started.elapsed());
                             self.telemetry
                                 .add_traffic(payload.len() as u64, reply_bytes.len() as u64);
-                            return Ok(reply_bytes);
+                            return Ok(UdpDispatch::Reply(reply_bytes));
                         }
                         Ok(Err(DialFailure { reply, kind })) => {
                             self.telemetry.record_node_failure(node_name, kind);
@@ -1507,7 +1546,7 @@ impl ProxyRuntime {
                                 .record_node_success(node_name, started.elapsed());
                             self.telemetry
                                 .add_traffic(payload.len() as u64, reply_bytes.len() as u64);
-                            return Ok(reply_bytes);
+                            return Ok(UdpDispatch::Reply(reply_bytes));
                         }
                         Ok(Err(DialFailure { reply, kind })) => {
                             self.telemetry.record_node_failure(node_name, kind);
@@ -1554,7 +1593,7 @@ impl ProxyRuntime {
                         Ok(Ok(reply_bytes)) => {
                             self.record_udp_exchange_success(Some(node_name), started.elapsed());
                             self.record_udp_flow_traffic(payload.len(), reply_bytes.len());
-                            return Ok(reply_bytes);
+                            return Ok(UdpDispatch::Reply(reply_bytes));
                         }
                         Ok(Err(DialFailure { reply, kind })) => {
                             self.telemetry.record_node_failure(node_name, kind);

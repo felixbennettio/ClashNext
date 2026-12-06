@@ -1,5 +1,7 @@
 //! Opt-in, process-isolated compatibility outbounds.
 
+pub(crate) mod snell_quic;
+
 use crate::{
     outbound::{ConfigError, DialFailure, OutboundTable, Socks5Upstream},
     protocols::{ShadowsocksUpstream, SS_MAX_UDP_PAYLOAD},
@@ -221,8 +223,16 @@ impl PendingWorker {
             OutboundSettings::Snell { .. } => SNELL_MAX_UDP_PAYLOAD,
             _ => SS_MAX_UDP_PAYLOAD,
         });
-        Self::reserve(outbound, udp_limit)
-            .map_err(|_| ConfigError::new(path, "cannot prepare Mihomo ingress"))
+        let quic = matches!(node.settings, OutboundSettings::Snell { quic: true, .. });
+        let mut worker = Self::reserve(outbound, if quic { None } else { udp_limit })
+            .map_err(|_| ConfigError::new(&path, "cannot prepare Mihomo ingress"))?;
+        if let OutboundSettings::Snell { quic: true, psk, .. } = &node.settings {
+            let ip = node.server.parse().map_err(|_| ConfigError::new(path, "invalid Snell server IP"))?;
+            worker.ingress.snell_quic = Some(Arc::new(snell_quic::Upstream::new(
+                SocketAddr::new(ip, node.port), psk, worker.alive.subscribe(),
+            )));
+        }
+        Ok(worker)
     }
 
     fn reserve(outbound: serde_json::Value, udp_limit: Option<usize>) -> io::Result<Self> {
@@ -416,7 +426,11 @@ fn mihomo_outbound(node: &OutboundNode, path: &str) -> Result<serde_json::Value,
             obfs,
             obfs_host,
             reuse,
+            quic,
         } => {
+            if *quic && (*version != 5 || !node.udp) {
+                return Err(ConfigError::new(path, "QUIC relay requires version 5 and udp: true"));
+            }
             if psk.trim().is_empty() {
                 return Err(ConfigError::new(path, "Snell PSK must not be blank"));
             }
@@ -440,7 +454,7 @@ fn mihomo_outbound(node: &OutboundNode, path: &str) -> Result<serde_json::Value,
             }
             let mut outbound = json!({
                 "name": OUTBOUND_NAME, "type": "snell", "server": ip.to_string(), "port": node.port,
-                "psk": psk, "version": version, "udp": node.udp,
+                "psk": psk, "version": version, "udp": node.udp && !*quic,
             });
             if *reuse {
                 outbound["reuse"] = json!(true);
@@ -546,12 +560,31 @@ mod tests {
             settings: OutboundSettings::Snell {
                 psk: TEST_PSK.into(),
                 reuse: false,
+                quic: false,
                 version,
                 obfs: mode.map(str::to_owned),
                 obfs_host: host.map(str::to_owned),
             },
             ..OutboundNode::direct()
         }
+    }
+
+    #[test]
+    fn quic_mode_keeps_tcp_worker_without_ordinary_udp_ingress() {
+        let mut node = snell(5, true, None, None);
+        if let OutboundSettings::Snell { quic, .. } = &mut node.settings {
+            *quic = true;
+        }
+        let worker = PendingWorker::new(&node).unwrap();
+        let config: serde_json::Value = serde_json::from_slice(&worker.config).unwrap();
+        assert_eq!(config["listeners"].as_array().unwrap().len(), 1);
+        assert_eq!(config["proxies"][0]["udp"], false);
+        assert_eq!(config["proxies"][0]["version"], 5);
+        assert!(worker.ingress.snell_quic.is_some());
+        assert!(worker.ingress.udp_ingress().is_none());
+        assert!(worker.ingress.supports_udp());
+        node.udp = false;
+        assert!(PendingWorker::new(&node).is_err());
     }
 
     #[test]

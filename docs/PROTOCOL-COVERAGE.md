@@ -34,6 +34,17 @@ Juicity v0 使用经验证的 QUIC TLS 1.3 与 h3 ALPN。原生出站支持 TCP 
 
 直装版外部桥接支持 SSR TCP 和显式开启的 UDP。用 `cargo build -p cn --features direct_edition` 构建 CLI 后，通过 `cn proxy --profile profile.yaml --bridge-mihomo /path/to/mihomo` 显式选择 Mihomo v1.19.15。每个进入已编译策略的 SSR 节点使用独立进程和认证回环 SOCKS5。启用 UDP 时，同一子进程使用独立随机密钥的回环 AES-128-GCM 入口。配置经标准输入投递。出站要求数字 IP，保留 `cipher`、`protocol`、`obfs` 及其参数。SSR 上游 detour、自定义 socket 参数和桥接配置热重载待后续覆盖。
 
+Snell v4/v5 的 TCP 和常规 UDP 使用 Mihomo v1.19.34 的 v4 兼容传输。`udp: true` 默认使用 UDP over TCP。需要 v5 QUIC 中继时，为 QUIC 流量配置独立节点，在 Clash YAML 节点上同时指定 `version: 5`、`udp: true` 和 ClashNext 扩展 `udp-mode: quic`。例如：
+
+```yaml
+proxies:
+  - {name: quic-edge, type: snell, server: 192.0.2.1, port: 2333, psk: "replace-me", version: 5, udp: true, udp-mode: quic}
+```
+
+该节点仍要求 `direct_edition` 和显式的 `--bridge-mihomo`，TCP 由桥接进程处理。服务端需在同端口启用 QUIC UDP 监听（OpenSnell 的 `quic = true`）。常规 UDP 可路由到省略 `udp-mode` 或指定 `udp-mode: over-tcp` 的节点。QUIC 模式仅为 QUIC v1/v2 Initial 形态且至少 1200 字节的首包建立映射，不按端口猜测，也不在失败时改走直连。首包携带加密的目标和报文，后续双向数据报按原样中继，内层 QUIC 的认证由应用负责。SOCKS5 UDP ASSOCIATE 中每个客户端端点和目标使用独立的已连接 UDP 套接字，每个关联最多 16 条流，空闲 120 秒回收。
+
+Ubuntu/Windows 的 `snell45_peer.py` 测试使用固定 SHA-256 的 OpenSnell v1.0.4 发布程序验证 QUIC 中继的解封装、连续报文、反向多包、来源端口和错误 PSK。该用例使用带 Initial 头的测试数据报，HTTP/3 应用握手仍待验证。[OpenSnell v1.0.4 线格式](https://github.com/missuo/opensnell/tree/v1.0.4#quic-envelope-layout-v5-only--client--server-first-packet-of-a-flow)
+
 Hysteria 1 原生出站支持协议 v3 的 TCP 流和 UDP 数据报，使用经过证书校验的 QUIC TLS 1.3，并支持可选 XPlus 外层混淆。Clash YAML 保留文本或 Base64 认证、SNI、ALPN 和握手带宽字段。运行时要求数字 IP 端点。UDP 按目标保留独立会话和控制流，支持有界分片重组并校验会话、来源和端口。`ports` 支持逗号分隔的端口和闭区间，最多 4096 个不同端口。`hop-interval` 默认 10 秒，最短 8 秒。端口轮换可与 XPlus 组合使用。Brutal 按服务端协商的上传速率、平滑 RTT 和近期交付比例调整发送窗口与发包节奏。
 
 在各子阶段内按协议或依赖拆分 PR，合并后核对 `main` 的四条 GitHub Actions 工作流。验收从 `cn proxy` 或统一 TUN 走实际路由，按协议能力检查 TCP、UDP、IPv4/IPv6、认证失败以及配置转换。CI 记录区分字节向量、仓库内对端与独立实现。运行时遵守回环 DIRECT 限制、证书验证和失败后无直连降级的约束。

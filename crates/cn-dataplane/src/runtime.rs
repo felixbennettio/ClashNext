@@ -1438,7 +1438,18 @@ impl ProxyRuntime {
                 }
                 RouteAction::Socks5(u) => {
                     let started = Instant::now();
-                    match timeout(deadline, u.exchange_udp(target_addr, payload)).await {
+                    let exchange = async {
+                        #[cfg(feature = "direct_edition")]
+                        if let Some((ss, alive)) = u.udp_ingress() {
+                            return crate::bridge::while_worker_alive(alive, async {
+                                let remote = self.resolve_ip_tunnel_target(target_addr, destination).await?;
+                                let numeric = TargetAddr { host: TargetHost::Ip(remote.ip()), port: remote.port() };
+                                ss.exchange_udp_verified(numeric, payload).await
+                            }).await;
+                        }
+                        u.exchange_udp(target_addr, payload).await
+                    };
+                    match timeout(deadline, exchange).await {
                         Ok(Ok(reply_bytes)) => {
                             let _lease = self
                                 .telemetry

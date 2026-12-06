@@ -211,6 +211,7 @@ pub struct ProxyRuntime {
     telemetry: Arc<Telemetry>,
     listener_addr: RwLock<Option<SocketAddr>>,
     sniff_enabled: AtomicBool,
+    signed_rule_source: AtomicBool,
 }
 impl ProxyRuntime {
     pub fn new(rules: Arc<RuleTable>, outbounds: Arc<OutboundTable>) -> Arc<Self> {
@@ -233,6 +234,7 @@ impl ProxyRuntime {
             telemetry,
             listener_addr: RwLock::new(None),
             sniff_enabled: AtomicBool::new(false),
+            signed_rule_source: AtomicBool::new(false),
         })
     }
 
@@ -310,6 +312,18 @@ impl ProxyRuntime {
         Ok(())
     }
 
+    /// Fix the source of routing rules before making this runtime available to controllers.
+    pub fn require_signed_rule_updates(&self) {
+        self.signed_rule_source.store(true, Ordering::Release);
+    }
+
+    fn allow_profile_reload(&self) -> Result<(), RuntimeError> {
+        if self.signed_rule_source.load(Ordering::Acquire) {
+            return Err(ConfigError::new("rules", "profile reload would replace signed rules").into());
+        }
+        Ok(())
+    }
+
     /// Replace just the routing rules, preserving the compiled outbounds and active sessions.
     pub fn reload_rules(&self, rules: RuleTable) -> Result<(), RuntimeError> {
         // All policy writers serialize on this lock (including group selection).
@@ -359,6 +373,7 @@ impl ProxyRuntime {
     /// active TCP sessions or dropping Fake-IP mappings. If validation fails,
     /// the previous snapshot and group selections remain untouched.
     pub fn reload_profile(&self, profile: &IrProfile) -> Result<(), RuntimeError> {
+        self.allow_profile_reload()?;
         if profile.allow_lan {
             return Err(RuntimeError::Outbound(ConfigError::new(
                 "profile.allow-lan",
@@ -380,6 +395,7 @@ impl ProxyRuntime {
         cnrb_path: &Path,
         verify_sha256: bool,
     ) -> Result<(), RuntimeError> {
+        self.allow_profile_reload()?;
         if profile.allow_lan {
             return Err(RuntimeError::Outbound(ConfigError::new(
                 "profile.allow-lan",

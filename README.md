@@ -54,7 +54,7 @@ Install a publisher's signed CNRB with `cn update-rules --manifest manifest.json
 
 After the first successful install, run `cn proxy --profile profile.yaml --rule-state-dir rules-state`. Use the same directory for subsequent `update-rules` calls. The proxy polls once per second and applies a committed table to new connections after checking its CNRB digest and every target against the profile’s compiled outbounds. Established TCP streams keep their routes. A failed update leaves the last healthy table in memory. The proxy reports load errors on stderr. After an interrupted activation, the journal identifies the previous committed slot and the next updater repairs the selector. Startup requires a readable, compatible committed slot and an available updater lock.
 
-Live rules are exclusive with `--cnrb`, the two profile-reload controllers (`--control`, `--http-controller`), and direct-edition bridge or tail-control helpers. Reserve `--cnrb` for immutable standalone files. Updater slots are reused.
+Both controllers support diagnostics and group selection with live rules. Profile reload requests are rejected to preserve the signed rule source. Live rules are exclusive with `--cnrb` and direct-edition bridge or tail-control helpers. Reserve `--cnrb` for immutable standalone files. Updater slots are reused.
 
 ## Platform concept previews
 

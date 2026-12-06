@@ -156,7 +156,7 @@ struct Proxy {
     #[arg(long)]
     cnrb: Option<PathBuf>,
     /// Follow committed signed CNRB updates in this app-private update-rules state directory.
-    #[arg(long, conflicts_with_all = ["cnrb", "control", "http_controller"])]
+    #[arg(long, conflicts_with = "cnrb")]
     #[cfg_attr(feature = "direct_edition", arg(conflicts_with_all = ["bridge_mihomo", "bridge_xray", "tail_control"]))]
     rule_state_dir: Option<PathBuf>,
     /// Loopback bind address; defaults to 127.0.0.1:<mixed-port>.
@@ -523,12 +523,14 @@ fn run() -> Result<Option<Value>, String> {
                         if let Some(dir) = &args.rule_state_dir {
                             let rules =
                                 cn_updater::read_committed_rules(dir).map_err(io::Error::other)?;
-                            return ProxyRuntime::from_profile_and_rules_with_roots(
+                            let runtime = ProxyRuntime::from_profile_and_rules_with_roots(
                                 &ir,
                                 rules,
                                 roots.clone(),
                             )
-                            .map_err(io::Error::other);
+                            .map_err(io::Error::other)?;
+                            runtime.require_signed_rule_updates();
+                            return Ok(runtime);
                         }
                         match &args.cnrb {
                             Some(path) => ProxyRuntime::from_profile_and_cnrb_mmap_with_roots(

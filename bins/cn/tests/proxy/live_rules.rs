@@ -55,15 +55,32 @@ fn signed_updates_change_new_sessions_and_preserve_existing_stream() {
         "signed-live",
         "proxy-groups: [{name: blocked, type: select, proxies: [REJECT]}]\nrules: ['MATCH,DIRECT']",
     );
-    let (mut proxy, addr) = spawn_proxy(
+    let (mut proxy, ready) = spawn_proxy_with_status(
         &cfg,
         &[
             "--listen",
+            "127.0.0.1:0",
+            "--control",
+            "127.0.0.1:0",
+            "--http-controller",
             "127.0.0.1:0",
             "--rule-state-dir",
             state.to_str().unwrap(),
         ],
     );
+    let addr = ready["listening"].as_str().unwrap().parse().unwrap();
+    let control = ready["control"].as_str().unwrap().parse().unwrap();
+    assert!(ready["http_controller"].is_string());
+    assert_eq!(
+        control_call(control, json!({"op":"diagnostics"}))["ok"],
+        true
+    );
+    let reload = control_call(control, json!({"op":"reload"}));
+    assert_eq!(reload["ok"], false);
+    assert!(reload["error"]
+        .as_str()
+        .unwrap()
+        .contains("replace signed rules"));
     let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = target.local_addr().unwrap().port();
     let connect = || socks5_connect(addr, &[1, 127, 0, 0, 1], port);

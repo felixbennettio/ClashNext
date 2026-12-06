@@ -44,13 +44,13 @@ def reply(stream):
     return status, (host, port)
 
 
-def verify(binary, fixtures):
+def verify(binary, fixtures, *, target_host=SERVER, awg=None):
     profile = fixtures / "proxy.json"
     with socket.socket() as tcp_server, socket.socket(type=socket.SOCK_DGRAM) as udp_server:
-        tcp_server.bind((SERVER, 0))
+        tcp_server.bind((target_host, 0))
         tcp_server.listen(1)
         tcp_server.settimeout(CONNECTION_TIMEOUT)
-        udp_server.bind((SERVER, 0))
+        udp_server.bind((target_host, 0))
         udp_server.settimeout(CONNECTION_TIMEOUT)
         tcp_port = tcp_server.getsockname()[1]
         udp_port = udp_server.getsockname()[1]
@@ -63,10 +63,11 @@ def verify(binary, fixtures):
                 "private-key": (fixtures / "client.key").read_text().strip(),
                 "public-key": (fixtures / "server.pub").read_text().strip(),
                 "ip": "10.90.0.2/32",
-                "allowed-ips": [f"{SERVER}/32"],
+                "allowed-ips": [f"{target_host}/32"],
                 "udp": True,
+                **({"amnezia-wg-option": awg} if awg else {}),
             }],
-            "rules": [f"IP-CIDR,{SERVER}/32,wg,no-resolve", "MATCH,REJECT"],
+            "rules": [f"IP-CIDR,{target_host}/32,wg,no-resolve", "MATCH,REJECT"],
         }))
         with subprocess.Popen(
             [binary, "proxy", "--profile", str(profile), "--listen", "127.0.0.1:0"],
@@ -95,7 +96,7 @@ def verify(binary, fixtures):
                 worker = threading.Thread(target=tcp_echo, daemon=True)
                 worker.start()
                 with socks_stream(proxy) as client:
-                    client.sendall(b"\x05\x01\x00" + endpoint(SERVER, tcp_port))
+                    client.sendall(b"\x05\x01\x00" + endpoint(target_host, tcp_port))
                     assert reply(client)[0] == 0
                     client.sendall(b"ping")
                     assert read_exact(client, 4) == b"pong"
@@ -108,7 +109,7 @@ def verify(binary, fixtures):
                     assert status == 0 and relay[0] == "127.0.0.1"
                     client.settimeout(CONNECTION_TIMEOUT)
                     client.connect(relay)
-                    prefix = b"\x00\x00\x00" + endpoint(SERVER, udp_port)
+                    prefix = b"\x00\x00\x00" + endpoint(target_host, udp_port)
                     client.send(prefix + b"ping")
                     request, address = udp_server.recvfrom(64)
                     assert request == b"ping" and address[0] == "10.90.0.2"
@@ -121,7 +122,8 @@ def verify(binary, fixtures):
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
-    print("cn proxy routed TCP and UDP through the WireGuard kernel peer")
+    peer = "AmneziaWG v0.2.19" if awg else "WireGuard kernel"
+    print(f"cn proxy routed TCP and UDP through the {peer} peer", flush=True)
 
 
 if __name__ == "__main__":

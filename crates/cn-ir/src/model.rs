@@ -305,6 +305,10 @@ pub enum OutboundSettings {
         up_mbps: u32,
         #[serde(default = "default_down_mbps")]
         down_mbps: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port_hopping: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hop_interval_secs: Option<u32>,
     },
     Hysteria2 {
         password: String,

@@ -585,6 +585,8 @@ proxies:
     server: 127.0.0.1
     port: 443
     auth: AP8=
+    ports: "443,8000-8010"
+    hop-interval: 8
     up: 25 Mbps
     down: 50
     sni: localhost
@@ -598,6 +600,7 @@ rules: ["MATCH,edge"]
     assert_eq!(edge.settings, OutboundSettings::Hysteria {
         auth_str: String::new(), auth_base64: Some("AP8=".into()), obfs: None,
         up_mbps: 25, down_mbps: 50,
+        port_hopping: Some("443,8000-8010".into()), hop_interval_secs: Some(8),
     });
     let exported = crate::export::export_clash_yaml(&profile).unwrap();
     let again = import_clash_yaml(&exported).unwrap();

@@ -1,4 +1,7 @@
-//! Shared UDP socket for QUIC packet obfuscation.
+//! UDP socket adapters for QUIC packet obfuscation and remote port hopping.
+
+mod hopping;
+pub(crate) use hopping::PortHopping;
 
 use blake2::{digest::consts::U32, Blake2b, Digest};
 use quinn::{
@@ -45,18 +48,43 @@ impl PacketMask {
 }
 
 pub(crate) fn endpoint(bind: SocketAddr, mask: Option<PacketMask>) -> io::Result<Endpoint> {
-    let runtime = Arc::new(TokioRuntime);
+    Endpoint::new_with_abstract_socket(
+        EndpointConfig::default(),
+        None,
+        with_mask(bind_udp(bind)?, mask),
+        Arc::new(TokioRuntime),
+    )
+}
+
+/// `remote` is the stable peer address passed to Quinn's `connect_with`.
+pub(crate) fn hysteria1_socket(
+    bind: SocketAddr,
+    mask: Option<PacketMask>,
+    remote: SocketAddr,
+    hopping: Option<PortHopping>,
+) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+    let socket = bind_udp(bind)?;
+    let socket = match hopping {
+        Some(config) => hopping::socket(socket, remote, config)?,
+        None => socket,
+    };
+    Ok(with_mask(socket, mask))
+}
+
+fn bind_udp(bind: SocketAddr) -> io::Result<Arc<dyn AsyncUdpSocket>> {
     let socket = UdpSocket::bind(bind)?;
     socket.set_nonblocking(true)?;
-    let socket = runtime.wrap_udp_socket(socket)?;
-    let socket = match mask {
+    TokioRuntime.wrap_udp_socket(socket)
+}
+
+fn with_mask(socket: Arc<dyn AsyncUdpSocket>, mask: Option<PacketMask>) -> Arc<dyn AsyncUdpSocket> {
+    match mask {
         Some(mask) => Arc::new(MaskedSocket {
             inner: socket,
             mask,
-        }) as Arc<dyn AsyncUdpSocket>,
+        }),
         None => socket,
-    };
-    Endpoint::new_with_abstract_socket(EndpointConfig::default(), None, socket, runtime)
+    }
 }
 
 struct MaskedSocket {

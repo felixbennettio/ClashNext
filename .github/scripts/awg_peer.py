@@ -45,9 +45,15 @@ def main():
                     *(f'{k}={v}' for k, v in OPTIONS.items()),
                     'public_key=' + base64.b64decode(client).hex(), 'allowed_ip=10.90.0.2/32']
         rpc('\n'.join(settings))
-    elif stage == 'exchange':
+    elif stage in ('exchange', 'reject'):
         wg = runpy.run_path(str(pathlib.Path(__file__).with_name('wg_proxy.py')))
-        wg['verify'](cn, fixture, target_host='127.0.0.2', awg=OPTIONS)
+        wrong_header = stage == 'reject'
+        options = dict(OPTIONS, h1=999) if wrong_header else OPTIONS
+        wg['verify'](cn, fixture, target_host='127.0.0.2', awg=options, expect_rejection=wrong_header)
+    elif stage == 'verify-rejection':
+        fields = rpc('get=1')
+        assert int(fields[b'last_handshake_time_sec']) == int(fields[b'rx_bytes']) == 0
+        print('AmneziaWG rejected wrong H1 before handshake and target delivery', flush=True)
     elif stage == 'verify':
         fields = rpc('get=1')
         assert all(int(fields[k]) > 0 for k in (b'last_handshake_time_sec', b'rx_bytes', b'tx_bytes'))

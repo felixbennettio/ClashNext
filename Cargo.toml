@@ -55,7 +55,7 @@ quinn = { version = "=0.11.9", default-features = false, features = ["runtime-to
 boringtun = { version = "0.6", default-features = false }
 smoltcp = { version = "0.11", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
 hickory-proto = "0.24"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots", "socks", "stream", "gzip"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
 axum = { version = "0.7", features = ["ws", "json", "macros"] }
 tower-http = { version = "0.6", features = ["cors"] }
 uniffi = { version = "0.28", features = ["tokio"] }

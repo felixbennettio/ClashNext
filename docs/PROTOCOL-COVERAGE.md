@@ -26,6 +26,8 @@ Ubuntu 和 Windows 上的独立 Xray v25.10.15 对端验证了 VLESS REALITY Vis
 
 两平台的独立 Sing-box v1.12.13 对端验证了 ShadowTLS v3 上的 classic `aes-128-gcm` 和 SS-2022 `2022-blake3-aes-128-gcm` TCP 转发，以及错误 ShadowTLS 密码时目标不可达。
 
+原生 SS-2022 仓库内对端覆盖 AES-128-GCM、AES-256-GCM 和 ChaCha20-Poly1305 单用户 TCP/UDP，以及两种 AES 方法的多用户 TCP/UDP。Ubuntu 和 Windows 桌面 CI 新增独立 Sing-box v1.12.13 多用户用例：两种 AES 方法分别验证两个用户的双向 TCP/UDP 转发，并检查未知用户密钥、错误服务端密钥均无法到达回环目标。独立对端结果待 CI 确认。
+
 WebSocket 配置转换保留显式 early data 上限和头字段。原生出站在编译配置时拒绝启用 early data。Sing-box 转换保留已启用的 uTLS 指纹和 `chrome` 默认值，原生 uTLS 握手仍待实现。
 
 MASQUE CONNECT-UDP 使用经过证书验证的 HTTP/3。CONNECT-IP 复用这一通道，并在应用地址分配和路由通告后转发 IPv4／IPv6 的 TCP 和 UDP。每条 CONNECT-IP 会话限定到目标地址、端口和协议，地址或路由撤回时关闭会话。支持固定 HTTPS URI 或含 `{target}`、`{ipproto}` 简单变量的模板，双栈 MTU 为 1280。原始 IP、分片和 IPv6 扩展头仍待扩展。

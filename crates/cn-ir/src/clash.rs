@@ -380,6 +380,65 @@ pub(crate) fn validate_clash_snell(node: &OutboundNode, path: &str) -> Result<()
     Ok(())
 }
 
+/// Validates a Mieru node against Mihomo v1.19.15, including directly deserialized IR.
+/// `path` identifies the node in field errors. Credential values are never included.
+pub fn validate_mieru(node: &OutboundNode, path: &str) -> std::result::Result<(), ImportError> {
+    let OutboundSettings::Mieru {
+        username,
+        password,
+        port_range,
+        transport,
+        multiplexing,
+        handshake_mode,
+    } = &node.settings else {
+        return Err(error(format!("{path}.type"), "expected Mieru node"));
+    };
+    for (key, value) in [
+        ("name", &node.name),
+        ("server", &node.server),
+        ("username", username),
+        ("password", password),
+    ] {
+        if value.trim().is_empty() {
+            return Err(error(format!("{path}.{key}"), "must not be blank"));
+        }
+    }
+    if (node.port == 0) == port_range.is_empty() {
+        return Err(error(format!("{path}.port"), "specify exactly one of port and port-range"));
+    }
+    if !port_range.is_empty() {
+        let parse_port = |s: &str| -> Option<u16> {
+            if !s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            s.parse::<u16>().ok().filter(|port| *port > 0)
+        };
+        let bounds = port_range.split_once('-')
+            .and_then(|(start, end)| Some((parse_port(start)?, parse_port(end)?)));
+        if !matches!(bounds, Some((start, end)) if start <= end) {
+            return Err(error(format!("{path}.port-range"), "expected ordered ports in 1..=65535"));
+        }
+    }
+    if transport != "TCP" {
+        return Err(error(format!("{path}.transport"), "Mieru transport must be TCP"));
+    }
+    if !matches!(multiplexing.as_deref(), None | Some("MULTIPLEXING_DEFAULT" | "MULTIPLEXING_OFF"
+        | "MULTIPLEXING_LOW" | "MULTIPLEXING_MIDDLE" | "MULTIPLEXING_HIGH")) {
+        return Err(error(format!("{path}.multiplexing"), "invalid Mieru multiplexing level"));
+    }
+    if !matches!(handshake_mode.as_deref(), None | Some("HANDSHAKE_DEFAULT" | "HANDSHAKE_STANDARD" | "HANDSHAKE_NO_WAIT")) {
+        return Err(error(format!("{path}.handshake-mode"), "invalid Mieru handshake mode"));
+    }
+    if node.tls.is_some() {
+        return Err(error(format!("{path}.tls"), "Mieru does not support TLS options"));
+    }
+    // Mihomo v1.19.15's Mieru constructor does not apply these BasicOption flags.
+    if node.tfo || node.mptcp {
+        return Err(error(path, "Mieru does not support tfo or mptcp"));
+    }
+    Ok(())
+}
+
 fn node(mut f: Fields) -> Result<OutboundNode> {
     let name = f.text("name")?;
     let kind = f.text("type")?;
@@ -613,6 +672,20 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
                 zero_rtt: f.optional("reduce-rtt")?.unwrap_or(false),
             }
         }
+        "mieru" => {
+            let port_range = f.optional::<String>("port-range")?;
+            if port_range.as_deref() == Some("") {
+                return Err(error(format!("{}.port-range", f.path), "must not be empty"));
+            }
+            OutboundSettings::Mieru {
+                username: f.text("username")?,
+                password: f.text("password")?,
+                port_range: port_range.unwrap_or_default(),
+                transport: f.text("transport")?,
+                multiplexing: f.optional("multiplexing")?,
+                handshake_mode: f.optional("handshake-mode")?,
+            }
+        }
         "juicity" => {
             let uuid = f.text("uuid")?;
             if uuid::Uuid::parse_str(&uuid).is_err() {
@@ -670,10 +743,18 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
         "http" | "socks5" | "vmess" | "vless" => tls(&mut f, false)?,
         _ => None,
     };
-    let port = f.required("port")?;
-    if port == 0 {
-        return Err(error(format!("{}.port", f.path), "port must be nonzero"));
-    }
+    let port = if matches!(&settings, OutboundSettings::Mieru { port_range, .. } if !port_range.is_empty()) {
+        if f.optional::<u16>("port")?.is_some() {
+            return Err(error(format!("{}.port", f.path), "conflicts with port-range"));
+        }
+        0
+    } else {
+        let port = f.required("port")?;
+        if port == 0 {
+            return Err(error(format!("{}.port", f.path), "port must be nonzero"));
+        }
+        port
+    };
     let server = f.text("server")?;
     let tuic_v4 = matches!(&settings, OutboundSettings::Tuic { version: 4, .. });
     let udp = f.optional("udp")?.unwrap_or(!tuic_v4
@@ -705,6 +786,9 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
     };
     f.finish()?;
     validate_clash_snell(&node, &f.path)?;
+    if matches!(node.settings, OutboundSettings::Mieru { .. }) {
+        validate_mieru(&node, &f.path)?;
+    }
     Ok(node)
 }
 

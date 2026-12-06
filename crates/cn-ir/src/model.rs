@@ -370,7 +370,15 @@ pub enum OutboundSettings {
     Mieru {
         username: String,
         password: String,
+        /// Empty for a single port. A range uses zero in `OutboundNode::port`.
+        #[serde(default)]
         port_range: String,
+        #[serde(default = "default_mieru_transport")]
+        transport: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        multiplexing: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handshake_mode: Option<String>,
     },
     Juicity {
         uuid: String,
@@ -432,6 +440,10 @@ pub enum OutboundSettings {
         #[serde(default = "default_true")]
         magic_dns: bool,
     },
+}
+
+fn default_mieru_transport() -> String {
+    "TCP".into()
 }
 
 fn default_socks_version() -> u8 {

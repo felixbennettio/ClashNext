@@ -54,7 +54,7 @@ struct PendingWorker {
 }
 
 impl BridgeSupervisor {
-    /// Starts one Mihomo worker for each compiled SSR or Snell outbound. With a CNRB,
+    /// Starts one Mihomo worker for each compiled SSR, Snell, or Mieru outbound. With a CNRB,
     /// all declared outbounds are compiled since any may be selected by a rule.
     pub async fn start_mihomo(
         profile: &IrProfile,
@@ -193,7 +193,9 @@ fn prepare_workers(
     let table = OutboundTable::with_bridge_routes(profile, roots, all_outbounds, |node| {
         if !matches!(
             node.settings,
-            OutboundSettings::ShadowsocksR { .. } | OutboundSettings::Snell { .. }
+            OutboundSettings::ShadowsocksR { .. }
+                | OutboundSettings::Snell { .. }
+                | OutboundSettings::Mieru { .. }
         ) {
             return Ok(None);
         }
@@ -315,7 +317,59 @@ pub(crate) async fn while_worker_alive<T>(
     }
 }
 
+fn mihomo_mieru(node: &OutboundNode, path: &str) -> Result<serde_json::Value, ConfigError> {
+    let OutboundSettings::Mieru {
+        username,
+        password,
+        port_range,
+        transport,
+        multiplexing,
+        handshake_mode,
+    } = &node.settings
+    else {
+        return Err(ConfigError::new(path, "expected Mieru settings"));
+    };
+    cn_ir::clash::validate_mieru(node, path)
+        .map_err(|_| ConfigError::new(path, "invalid Mieru settings"))?;
+    let ip: IpAddr = node
+        .server
+        .parse()
+        .map_err(|_| ConfigError::new(path, "Mieru requires a numeric server address"))?;
+    if ip.is_unspecified()
+        || node.tls.is_some()
+        || node.dialer_proxy.is_some()
+        || node.tfo
+        || node.mptcp
+        || node.interface_name.is_some()
+        || node.routing_mark.is_some()
+    {
+        return Err(ConfigError::new(
+            path,
+            "invalid Mieru endpoint or socket overrides",
+        ));
+    }
+    let mut outbound = json!({
+        "name": OUTBOUND_NAME, "type": "mieru", "server": ip.to_string(),
+        "username": username, "password": password, "transport": transport, "udp": node.udp,
+    });
+    if port_range.is_empty() {
+        outbound["port"] = json!(node.port);
+    } else {
+        outbound["port-range"] = json!(port_range);
+    }
+    if let Some(mode) = multiplexing {
+        outbound["multiplexing"] = json!(mode);
+    }
+    if let Some(mode) = handshake_mode {
+        outbound["handshake-mode"] = json!(mode);
+    }
+    Ok(outbound)
+}
+
 fn mihomo_outbound(node: &OutboundNode, path: &str) -> Result<serde_json::Value, ConfigError> {
+    if matches!(node.settings, OutboundSettings::Mieru { .. }) {
+        return mihomo_mieru(node, path);
+    }
     let ip: IpAddr = node
         .server
         .parse()

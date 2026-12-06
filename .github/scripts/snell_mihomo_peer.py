@@ -118,11 +118,14 @@ def serve(listener, target_port, version, udp, wrong_psk):
 
 
 @contextmanager
-def run_cn(directory, binary, peer_port, target_port, version, udp, wrong_psk, *, psk=PSK):
+def run_cn(directory, binary, peer_port, target_port, version, udp, wrong_psk, *, psk=PSK, udp_mode=None):
     profile = directory / "snell.yaml"
+    node = {"name": "edge", "type": "snell", "server": LOOPBACK, "port": peer_port,
+            "version": version, "psk": WRONG_PSK if wrong_psk else psk, "udp": udp}
+    if udp_mode is not None:
+        node["udp-mode"] = udp_mode
     profile.write_text(json.dumps({
-        "proxies": [{"name": "edge", "type": "snell", "server": LOOPBACK, "port": peer_port,
-                     "version": version, "psk": WRONG_PSK if wrong_psk else psk, "udp": udp}],
+        "proxies": [node],
         "rules": [f"DST-PORT,{target_port},edge", "MATCH,REJECT"],
     }), encoding="utf-8")
     command = [os.environ["CLASHNEXT_TEST_CN"], "proxy", "--listen", f"{LOOPBACK}:0",

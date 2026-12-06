@@ -109,6 +109,8 @@ pub struct Socks5Upstream {
     bridge_alive: Option<tokio::sync::watch::Receiver<()>>,
     #[cfg(feature = "direct_edition")]
     bridge_udp: Option<Arc<ShadowsocksUpstream>>,
+    #[cfg(feature = "direct_edition")]
+    pub(crate) snell_quic: Option<Arc<crate::bridge::snell_quic::Upstream>>,
 }
 
 impl fmt::Debug for Socks5Upstream {
@@ -194,7 +196,7 @@ impl Socks5Upstream {
 
     pub(crate) fn supports_udp(&self) -> bool {
         #[cfg(feature = "direct_edition")]
-        if self.bridge_udp.is_some() {
+        if self.bridge_udp.is_some() || self.snell_quic.is_some() {
             return true;
         }
         self.udp_enabled && self.endpoint.direct_socket_addr().is_some()
@@ -255,6 +257,8 @@ impl Socks5Upstream {
             bridge_alive: None,
             #[cfg(feature = "direct_edition")]
             bridge_udp: None,
+            #[cfg(feature = "direct_edition")]
+            snell_quic: None,
         })
     }
 
@@ -272,6 +276,7 @@ impl Socks5Upstream {
             udp_enabled: false,
             bridge_alive: Some(alive),
             bridge_udp,
+            snell_quic: None,
         }
     }
 
@@ -634,12 +639,12 @@ impl RouteAction {
 
     #[cfg(feature = "direct_edition")]
     pub(crate) fn udp_worker_exited(&self) -> bool {
-        matches!(self, Self::Socks5(u) if u.udp_ingress().is_some_and(|(_, alive)| alive.has_changed().is_err()))
+        matches!(self, Self::Socks5(u) if u.bridge_alive.as_ref().is_some_and(|alive| alive.has_changed().is_err()))
     }
 
     pub(crate) fn supports_wireguard_outer(&self) -> bool {
         #[cfg(feature = "direct_edition")]
-        if matches!(self, Self::Socks5(u) if u.bridge_udp.is_some()) {
+        if matches!(self, Self::Socks5(u) if u.bridge_alive.is_some()) {
             return false;
         }
         // The outer peer needs one persistent, bidirectional UDP association.

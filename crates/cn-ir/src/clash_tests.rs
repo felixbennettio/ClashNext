@@ -633,7 +633,7 @@ fn snell_round_trips_versions_obfs_and_opt_in_udp() {
         ("    version: 3\n", 3, None, None, false),
         ("    version: 4\n    reuse: true\n", 4, None, None, false),
         (
-            "    version: 5\n    reuse: true\n    udp: true\n",
+            "    version: 5\n    reuse: true\n    udp: true\n    udp-mode: quic\n",
             5,
             None,
             None,
@@ -652,6 +652,7 @@ fn snell_round_trips_versions_obfs_and_opt_in_udp() {
                 obfs: mode.map(String::from),
                 obfs_host: host.map(String::from),
                 reuse: version >= 4,
+                quic: version == 5,
             }
         );
         let yaml = crate::export::export_clash_yaml(&profile).unwrap();
@@ -670,6 +671,9 @@ fn snell_round_trips_versions_obfs_and_opt_in_udp() {
 fn snell_import_rejects_unsupported_wire_options() {
     for (options, path) in [
         ("version: 6", "proxies[0].version"),
+        ("version: 4\n    udp: true\n    udp-mode: quic", "proxies[0].udp-mode"),
+        ("version: 5\n    udp-mode: quic", "proxies[0].udp-mode"),
+        ("udp-mode: auto", "proxies[0].udp-mode"),
         ("version: 2.5", "proxies[0].version"),
         ("udp: true", "proxies[0].udp"),
         ("version: 2\n    udp: true", "proxies[0].udp"),
@@ -726,6 +730,7 @@ fn snell_export_rejects_unrepresentable_ir() {
             obfs: mode.map(String::from),
             obfs_host: host.map(String::from),
             reuse: false,
+            quic: false,
         };
         node.udp = udp;
         let err = crate::export::export_clash_yaml(&profile).unwrap_err();

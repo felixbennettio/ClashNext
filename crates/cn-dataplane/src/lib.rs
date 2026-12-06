@@ -273,6 +273,10 @@ async fn serve_udp_association(
     runtime: &ProxyRuntime,
     packet_timeout: Duration,
 ) {
+    #[cfg(feature = "direct_edition")]
+    let udp_relay = Arc::new(udp_relay);
+    #[cfg(feature = "direct_edition")]
+    let mut quic = bridge::snell_quic::Association::default();
     let mut ctrl_buf = [0u8; 1];
     let mut pkt = vec![0u8; 65_535];
     loop {
@@ -295,14 +299,17 @@ async fn serve_udp_association(
                 };
                 let header_wire = pkt[..hdr_len].to_vec();
                 let payload = &pkt[hdr_len..n];
-                if let Ok(reply_payload) = runtime
-                    .exchange_udp_datagram(req, peer.port(), payload, packet_timeout)
-                    .await
-                {
-                    let mut frame = Vec::with_capacity(header_wire.len() + reply_payload.len());
-                    frame.extend_from_slice(&header_wire);
-                    frame.extend_from_slice(&reply_payload);
-                    let _ = udp_relay.send_to(&frame, peer).await;
+                match runtime.dispatch_udp_datagram(req, peer.port(), payload, packet_timeout).await {
+                    Ok(runtime::UdpDispatch::Reply(reply_payload)) => {
+                        let mut frame = header_wire;
+                        frame.extend_from_slice(&reply_payload);
+                        let _ = udp_relay.send_to(&frame, peer).await;
+                    }
+                    #[cfg(feature = "direct_edition")]
+                    Ok(runtime::UdpDispatch::SnellQuic(route)) => {
+                        quic.forward(&udp_relay, peer, header_wire, route, payload).await;
+                    }
+                    Err(_) => {}
                 }
             }
         }

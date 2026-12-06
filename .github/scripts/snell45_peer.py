@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""Exercise cn -> external Mihomo -> OpenSnell -> numeric loopback echo.
+"""Exercise ordinary bridged Snell and native v5 QUIC against loopback OpenSnell.
 
 OpenSnell v1.0.4 serves v4 and v5 clients on the same listener. Use its
-published executable for TCP. For UDP the upstream release hard-codes :0 on
-its datagram relay, so build the same tag with a loopback-only bind for CI.
+published executable for TCP and the v5 QUIC listener. For ordinary UDP the
+release hard-codes :0 on its relay, so build the same tag with a loopback bind.
 The release protocol, framing and authentication code are used in both cases.
 """
 
@@ -12,6 +12,7 @@ import os
 import re
 import runpy
 import secrets
+import select
 import socket
 import subprocess
 import sys
@@ -133,20 +134,88 @@ def run_case(directory, mihomo, server, version, udp, wrong_psk):
     print(f"Snell profile v{version} {transport} {check}: passed", flush=True)
 
 
+def quic_case(directory, mihomo, server, wrong_psk):
+    psk = secrets.token_hex(20)
+    config = directory / "quic.conf"
+    config.write_text(f"[snell-server]\nlisten = {LOOPBACK}:0\npsk = {psk}\nobfs = off\n"
+                      "udp = false\nquic = true\nipv6 = false\n", encoding="ascii")
+    observed = Future()
+    initial = b"\xc3\x00\x00\x00\x01" + secrets.token_bytes(1195)
+    followups = [b"\x40" + secrets.token_bytes(size) for size in (73, 257)]
+
+    def port(line):
+        match = re.search(r'msg="snell quic listening" addr=127\.0\.0\.1:(\d+)$', line)
+        return int(match[1]) if match else None
+
+    with socket.socket(type=socket.SOCK_DGRAM) as echo:
+        echo.bind((LOOPBACK, 0))
+        echo.settimeout(TIMEOUT)
+        target_port = echo.getsockname()[1]
+
+        def observe(line):
+            if wrong_psk:
+                match = re.search(r'msg="quic envelope decode failed" remote=127\.0\.0\.1:(\d+) ', line)
+                if 'message authentication failed' not in line:
+                    return
+            else:
+                match = re.search(r'msg="snell quic flow" client=127\.0\.0\.1:(\d+) '
+                                  rf'target=127\.0\.0\.1:{target_port} inner_size={len(initial)}$', line.rstrip())
+            if match and not observed.done():
+                observed.set_result((LOOPBACK, int(match[1])))
+
+        with (ssr["helpers"]["run"]([str(server), "-v", "-c", str(config)], port,
+                                     observe=observe) as peer_port,
+              snell["run_cn"](directory, mihomo, peer_port, target_port, 5, True, wrong_psk,
+                              psk=psk, udp_mode="quic") as cn_port,
+              socket.create_connection((LOOPBACK, cn_port), timeout=TIMEOUT) as control,
+              socket.socket(type=socket.SOCK_DGRAM) as client):
+            code, host, relay = snell["socks_request"](control, 3, b"\x01" + bytes(6))
+            assert (code, host) == (0, socket.inet_aton(LOOPBACK)) and relay > 0
+            client.bind((LOOPBACK, 0))
+            client.connect((LOOPBACK, relay))
+            client.settimeout(TIMEOUT)
+            header = bytes(3) + snell["target"](target_port)
+            client.send(header + initial)
+            cn_upstream = observed.result(timeout=TIMEOUT)
+            if wrong_psk:
+                client.send(header + followups[0])
+                assert not select.select([client, echo], [], [], TIMEOUT)[0], "wrong PSK leaked UDP"
+            else:
+                received, peer_egress = echo.recvfrom(65535)
+                assert received == initial and peer_egress[0] == LOOPBACK
+                assert peer_egress != cn_upstream, "cn reached target directly"
+                # Spoof both sides of the relay from a different loopback port.
+                # The client and peer must ignore these even though the IP matches.
+                with socket.socket(type=socket.SOCK_DGRAM) as other:
+                    other.bind((LOOPBACK, 0))
+                    other.sendto(b"wrong source to client", cn_upstream)
+                    other.sendto(b"wrong source to peer", peer_egress)
+                for packet in followups:
+                    client.send(header + packet)
+                    assert echo.recvfrom(65535) == (packet, peer_egress)
+                # More replies than requests: delivery must not require a new upload.
+                for i in range(4):
+                    answer = b"\x40" + bytes([i]) + secrets.token_bytes(37)
+                    echo.sendto(answer, peer_egress)
+                    assert client.recv(65535) == header + answer
+                assert not select.select([client, echo], [], [], 0.3)[0]
+    check = "wrong PSK / no fallback" if wrong_psk else "bidirectional flow / source checks"
+    print(f"Snell v5 QUIC relay {check}: passed", flush=True)
+
+
 def main():
     print(f"Mihomo {MIHOMO} -> OpenSnell {OPENSNELL}", flush=True)
     with tempfile.TemporaryDirectory(prefix="clashnext-snell45-") as temp:
         directory = Path(temp).resolve()
         mihomo = ssr["fetch_mihomo"](directory, version=MIHOMO, releases=MIHOMO_ASSETS)
+        release = release_server(directory)
         for udp in (False, True):
-            server = udp_server(directory) if udp else release_server(directory)
+            server = udp_server(directory) if udp else release
             for version in (4, 5):
                 for wrong_psk in (False, True):
                     run_case(directory, mihomo, server, version, udp, wrong_psk)
-    # adapter/outbound/snell.go at v1.19.34 rewrites Version5 to Version4 and
-    # ListenPacketContext always opens TCP. Only regular UDP can reach this peer.
-    print(f"v5 QUIC relay unavailable in Mihomo {MIHOMO}; v5 profile used v4 wire compatibility",
-          flush=True)
+        for wrong_psk in (False, True):
+            quic_case(directory, mihomo, release, wrong_psk)
 
 
 if __name__ == "__main__":

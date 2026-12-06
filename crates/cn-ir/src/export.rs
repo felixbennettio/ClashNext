@@ -476,10 +476,14 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
             obfs,
             obfs_host,
             reuse,
+            quic,
         } => {
             validate_clash_snell(node, &prefix).map_err(|e| ExportError::new(e.path, e.reason))?;
             put(&mut m, "type", "snell");
             put(&mut m, "psk", psk.clone());
+            if *quic {
+                put(&mut m, "udp-mode", "quic");
+            }
             if *reuse {
                 put(&mut m, "reuse", true);
             }

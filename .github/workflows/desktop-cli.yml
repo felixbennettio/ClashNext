@@ -60,4 +60,5 @@ jobs:
           python -I .github/scripts/ssr_mihomo_peer.py
           python -I .github/scripts/snell_mihomo_peer.py
           python -I .github/scripts/mieru_mihomo_peer.py
+          cargo +stable build -p cn-dataplane --example snell_quic_peer
           python -I .github/scripts/snell45_peer.py

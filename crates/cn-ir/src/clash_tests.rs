@@ -723,3 +723,70 @@ fn snell_export_rejects_unrepresentable_ir() {
         assert!(!err.to_string().contains("001234"));
     }
 }
+
+const MIERU_BASE: &str = "proxies:\n  - name: edge\n    type: mieru\n    server: example.org\n    username: alice\n    password: ' pass:word '\n    transport: TCP\n";
+
+#[test]
+fn mieru_round_trips_port_range_options_and_udp_default() {
+    for (options, port, udp) in [
+        ("    port: 443\n", 443, false),
+        ("    port-range: 65535-65535\n    multiplexing: MULTIPLEXING_HIGH\n    handshake-mode: HANDSHAKE_NO_WAIT\n    udp: true\n", 0, true),
+    ] {
+        let input = format!("{MIERU_BASE}{options}");
+        let profile = import_clash_yaml(&input).unwrap();
+        let edge = profile.find_node("edge").unwrap();
+        assert_eq!((edge.port, edge.udp), (port, udp));
+        assert!(matches!(&edge.settings, OutboundSettings::Mieru { username, password, transport, .. }
+            if username == "alice" && password == " pass:word " && transport == "TCP"));
+        let yaml = crate::export::export_clash_yaml(&profile).unwrap();
+        let original: Value = serde_yaml::from_str(&input).unwrap();
+        let exported: Value = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(exported["proxies"][0], original["proxies"][0]);
+        assert_eq!(import_clash_yaml(&yaml).unwrap().find_node("edge"), Some(edge));
+    }
+}
+
+#[test]
+fn mieru_rejects_invalid_clash_options_without_leaking_credentials() {
+    for options in [
+        "", "port: 0", "port: 65536", "port: 443\n    port-range: 1-2",
+        "port: 0\n    port-range: 1-2", "port-range: ''", "port-range: 0-2",
+        "port-range: 1-65536", "port-range: 2-1", "port-range: 1-2junk", "port-range: 1-2-3",
+        "port: 443\n    multiplexing: high", "port: 443\n    handshake-mode: fast",
+        "port: 443\n    tls: true", "port: 443\n    unknown: true", "port: 443\n    tfo: true",
+    ] {
+        let error = import_clash_yaml(&format!("{MIERU_BASE}    {options}\n")).unwrap_err();
+        assert!(!error.to_string().contains("pass:word"));
+    }
+    let valid = format!("{MIERU_BASE}    port: 443\n");
+    for (field, replacement) in [
+        ("    transport: TCP\n", ""), ("transport: TCP", "transport: UDP"),
+        ("transport: TCP", "transport: tcp"), ("username: alice", "username: ''"),
+        ("    password: ' pass:word '\n", ""),
+    ] {
+        assert!(import_clash_yaml(&valid.replace(field, replacement)).is_err());
+    }
+}
+
+#[test]
+fn mieru_legacy_ir_defaults_and_invalid_ir_export() {
+    let mut profile = import_clash_yaml(&format!("{MIERU_BASE}    port: 443\n")).unwrap();
+    let index = profile.nodes.iter().position(|node| node.name == "edge").unwrap();
+    let legacy = serde_json::json!({
+        "protocol": "mieru", "username": "alice", "password": " pass:word ", "port_range": ""
+    });
+    let settings: OutboundSettings = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(settings, profile.nodes[index].settings);
+    for (field, value) in [
+        ("port_range", "1-2"), ("username", ""), ("password", " "), ("transport", "UDP"),
+        ("multiplexing", "bad"), ("handshake_mode", "bad"),
+    ] {
+        let mut invalid = legacy.clone();
+        invalid[field] = serde_json::json!(value);
+        profile.nodes[index].settings = serde_json::from_value(invalid).unwrap();
+        assert!(crate::export::export_clash_yaml(&profile).is_err(), "{field}");
+    }
+    profile.nodes[index].settings = settings;
+    profile.nodes[index].port = 0;
+    assert!(crate::export::export_clash_yaml(&profile).is_err());
+}

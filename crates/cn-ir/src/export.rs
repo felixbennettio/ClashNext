@@ -674,6 +674,26 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
             }
             true
         }
+        OutboundSettings::Mieru {
+            username, password, port_range, transport, multiplexing, handshake_mode,
+        } => {
+            crate::clash::validate_mieru(node, &prefix)
+                .map_err(|e| ExportError::new(e.path, e.reason))?;
+            put(&mut m, "type", "mieru");
+            put(&mut m, "username", username.clone());
+            put(&mut m, "password", password.clone());
+            put(&mut m, "transport", transport.clone());
+            if !port_range.is_empty() {
+                put(&mut m, "port-range", port_range.clone());
+            }
+            if let Some(level) = multiplexing {
+                put(&mut m, "multiplexing", level.clone());
+            }
+            if let Some(mode) = handshake_mode {
+                put(&mut m, "handshake-mode", mode.clone());
+            }
+            false
+        }
         OutboundSettings::Masque {
             endpoint_url,
             connect_ip,
@@ -761,7 +781,9 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
     };
 
     put(&mut m, "server", node.server.clone());
-    put(&mut m, "port", u64::from(node.port));
+    if node.port != 0 || !matches!(node.settings, OutboundSettings::Mieru { .. }) {
+        put(&mut m, "port", u64::from(node.port));
+    }
     if node.udp || matches!(node.settings, OutboundSettings::Masque { .. } | OutboundSettings::Juicity { .. }) {
         put(&mut m, "udp", node.udp);
     }

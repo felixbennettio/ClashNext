@@ -569,6 +569,7 @@ async fn read_socks5_reply_addr<S: AsyncRead + Unpin + ?Sized>(
 pub(crate) enum RouteAction {
     Direct,
     Reject,
+    RejectDrop,
     Socks4(Socks4Upstream),
     Ssh(SshUpstream),
     Socks5(Socks5Upstream),
@@ -594,7 +595,7 @@ pub(crate) enum RouteAction {
 impl RouteAction {
     pub(crate) fn upstream_endpoint(&self) -> Option<&UpstreamEndpoint> {
         match self {
-            Self::Direct | Self::Reject => None,
+            Self::Direct | Self::Reject | Self::RejectDrop => None,
             Self::Socks4(u) => Some(u.upstream_endpoint()),
             Self::Ssh(u) => Some(u.upstream_endpoint()),
             Self::Socks5(u) => Some(u.upstream_endpoint()),
@@ -625,7 +626,7 @@ impl RouteAction {
 
     pub(crate) fn supports_udp(&self) -> bool {
         match self {
-            Self::Direct | Self::Reject => true,
+            Self::Direct | Self::Reject | Self::RejectDrop => true,
             Self::Socks5(u) => u.supports_udp(),
             Self::Shadowsocks(u) => u.supports_udp(),
             Self::Shadowsocks2022(u) => u.supports_udp(),
@@ -669,6 +670,7 @@ impl fmt::Debug for RouteAction {
         match self {
             Self::Direct => f.write_str("Direct"),
             Self::Reject => f.write_str("Reject"),
+            Self::RejectDrop => f.write_str("RejectDrop"),
             Self::Socks4(u) => f.debug_tuple(u.name()).field(u.upstream_endpoint()).finish(),
             Self::Ssh(u) => f.debug_tuple("SSH").field(u.upstream_endpoint()).finish(),
             Self::Socks5(u) => f.debug_tuple("Socks5").field(u.upstream_endpoint()).finish(),
@@ -798,17 +800,20 @@ impl CompiledGroup {
 pub struct OutboundTable {
     nodes: HashMap<String, RouteAction>,
     groups: HashMap<String, CompiledGroup>,
+    drop_targets: HashSet<String>,
 }
 
 impl OutboundTable {
-    /// Only permits `DIRECT` (loopback-bounded) and `REJECT`.
+    /// Only permits loopback-bounded `DIRECT`, `REJECT` and `REJECT-DROP`.
     pub fn direct_only() -> Self {
-        let mut nodes = HashMap::with_capacity(2);
+        let mut nodes = HashMap::with_capacity(3);
         nodes.insert("DIRECT".to_string(), RouteAction::Direct);
         nodes.insert("REJECT".to_string(), RouteAction::Reject);
+        nodes.insert("REJECT-DROP".to_string(), RouteAction::RejectDrop);
         Self {
             nodes,
             groups: HashMap::new(),
+            drop_targets: HashSet::from(["REJECT-DROP".to_owned()]),
         }
     }
 
@@ -943,6 +948,9 @@ impl OutboundTable {
                     chain_depth,
                 )?;
             }
+            if compiled.members.iter().any(|member| self.can_drop(member)) {
+                self.drop_targets.insert(target.to_owned());
+            }
             self.groups.insert(target.to_owned(), compiled);
             Ok(())
         } else if let Some(node) = profile.find_node(target) {
@@ -962,6 +970,9 @@ impl OutboundTable {
                     chain_depth + 1,
                 )?;
             }
+            if matches!(action, RouteAction::RejectDrop) {
+                self.drop_targets.insert(target.to_owned());
+            }
             self.nodes.insert(target.to_owned(), action);
             Ok(())
         } else {
@@ -969,6 +980,10 @@ impl OutboundTable {
         };
         visiting.remove(target);
         result
+    }
+
+    pub(crate) fn can_drop(&self, target: &str) -> bool {
+        self.drop_targets.contains(target)
     }
 
     fn verify_chain_bounds(&self) -> Result<(), ConfigError> {
@@ -985,6 +1000,12 @@ impl OutboundTable {
                 .upstream_endpoint()
                 .and_then(UpstreamEndpoint::detour_target)
             {
+                if self.can_drop(via) {
+                    return Err(ConfigError::new(
+                        format!("proxies[{name}].dialer-proxy"),
+                        "silent-drop policies cannot act as a proxy transport",
+                    ));
+                }
                 let wireguard_outer = matches!(action, RouteAction::WireGuard(..));
                 if !self.has_reachable_proxy_hop(via, 0, wireguard_outer) {
                     return Err(ConfigError::new(
@@ -1185,6 +1206,7 @@ impl OutboundTable {
             let kind = match action {
                 RouteAction::Direct => "Direct",
                 RouteAction::Reject => "Reject",
+                RouteAction::RejectDrop => "RejectDrop",
                 RouteAction::Socks4(u) => u.name(),
                 RouteAction::Ssh(_) => "SSH",
                 RouteAction::Socks5(_) => "Socks5",
@@ -1659,7 +1681,12 @@ pub(crate) fn compile_node(
             }
             Ok(RouteAction::Direct)
         }
-        OutboundSettings::Reject { .. } => Ok(RouteAction::Reject),
+        OutboundSettings::Reject {
+            drop_silently: false,
+        } => Ok(RouteAction::Reject),
+        OutboundSettings::Reject {
+            drop_silently: true,
+        } => Ok(RouteAction::RejectDrop),
         OutboundSettings::Socks { version: 4, .. } | OutboundSettings::Socks4a { .. } => {
             Ok(RouteAction::Socks4(Socks4Upstream::from_node(node)?))
         }

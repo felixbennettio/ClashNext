@@ -69,7 +69,7 @@ pub unsafe extern "C" fn cn_profile_summary_format(
         let count = profile
             .nodes
             .iter()
-            .filter(|n| !matches!(n.name.as_str(), "DIRECT" | "REJECT"))
+            .filter(|n| !matches!(n.name.as_str(), "DIRECT" | "REJECT" | "REJECT-DROP"))
             .count();
         Some((
             count as u32,

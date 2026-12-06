@@ -92,7 +92,7 @@ rules:
         String::from_utf8_lossy(&conv1.stderr)
     );
     let summary: Value = serde_json::from_slice(&conv1.stdout).unwrap();
-    assert_eq!(summary["nodes"], 3);
+    assert_eq!(summary["nodes"], 4);
     assert_eq!(summary["groups"], 1);
     assert_eq!(summary["rules"], 4);
 

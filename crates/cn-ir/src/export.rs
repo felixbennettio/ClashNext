@@ -33,7 +33,9 @@ fn put(map: &mut Mapping, k: &str, v: impl Into<Value>) {
 }
 
 fn is_default_builtin(node: &OutboundNode) -> bool {
-    node == &OutboundNode::direct() || node == &OutboundNode::reject()
+    node == &OutboundNode::direct()
+        || node == &OutboundNode::reject()
+        || node == &OutboundNode::reject_drop()
 }
 
 pub fn export_clash_yaml(profile: &IrProfile) -> Result<String, ExportError> {

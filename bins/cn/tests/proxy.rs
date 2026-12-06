@@ -1447,3 +1447,101 @@ fn socks4_and_socks4a_relay_tcp_and_propagate_rejection() {
         upstream.join().unwrap();
     }
 }
+
+#[test]
+fn reject_drop_is_silent_on_mixed_listener_and_never_falls_back() {
+    let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = target.local_addr().unwrap();
+    let dns = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let ns = dns.local_addr().unwrap();
+    let cfg = profile("reject-drop", &format!("mixed-port: 0\ndns: {{enable: true, listen: '127.0.0.1:0', nameserver: ['{ns}'], direct-nameserver: ['{ns}']}}\nproxy-groups: [{{name: Policy, type: fallback, proxies: [REJECT-DROP, DIRECT]}}]\nrules: ['DOMAIN,reject.localhost,REJECT','MATCH,Policy']"));
+    let (_server, proxy) = spawn_proxy(&cfg, &["--enable-dns", "--sniff"]);
+    let open = || {
+        let stream = TcpStream::connect_timeout(&proxy, WAIT).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(350)))
+            .unwrap();
+        stream.set_write_timeout(Some(WAIT)).unwrap();
+        stream
+    };
+    let silent = |mut stream: TcpStream| {
+        let error = stream
+            .read(&mut [0; 1])
+            .expect_err("drop sent data or closed early");
+        assert!(matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ));
+    };
+    let mut socks = open();
+    socks.write_all(&[5, 1, 0]).unwrap();
+    let mut greeting = [0; 2];
+    socks.read_exact(&mut greeting).unwrap();
+    assert_eq!(greeting, [5, 0]);
+    let mut request = vec![5, 1, 0, 1, 127, 0, 0, 1];
+    request.extend_from_slice(&addr.port().to_be_bytes());
+    socks.write_all(&request).unwrap();
+    silent(socks);
+    for request in [
+        format!("CONNECT {addr} HTTP/1.1\r\nHost: {addr}\r\n\r\n"),
+        format!(
+            "GET http://drop.localhost:{}/ HTTP/1.1\r\nHost: drop.localhost\r\n\r\n",
+            addr.port()
+        ),
+    ] {
+        let mut http = open();
+        http.write_all(request.as_bytes()).unwrap();
+        silent(http);
+    }
+    assert_eq!(
+        socks5_connect(proxy, &domain_wire("reject.localhost"), addr.port()).1,
+        2
+    );
+    let mut http = open();
+    http.write_all(b"CONNECT reject.localhost:80 HTTP/1.1\r\n\r\n")
+        .unwrap();
+    let mut status = String::new();
+    BufReader::new(http).read_line(&mut status).unwrap();
+    assert_eq!(status, "HTTP/1.1 403 Forbidden\r\n");
+    let udp_target = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let udp_client = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    udp_client
+        .set_read_timeout(Some(Duration::from_millis(350)))
+        .unwrap();
+    let mut association = open();
+    association.write_all(&[5, 1, 0]).unwrap();
+    association.read_exact(&mut greeting).unwrap();
+    assert_eq!(greeting, [5, 0]);
+    association
+        .write_all(&[5, 3, 0, 1, 127, 0, 0, 1, 0, 0])
+        .unwrap();
+    let mut reply = [0; 10];
+    association.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply[..8], &[5, 0, 0, 1, 127, 0, 0, 1]);
+    let relay_port = u16::from_be_bytes([reply[8], reply[9]]);
+    let mut datagram = vec![0, 0, 0, 1, 127, 0, 0, 1];
+    datagram.extend_from_slice(&udp_target.local_addr().unwrap().port().to_be_bytes());
+    datagram.push(42);
+    udp_client
+        .send_to(&datagram, (Ipv4Addr::LOCALHOST, relay_port))
+        .unwrap();
+    assert!(matches!(
+        udp_client.recv(&mut [0; 1]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    ));
+    udp_target.set_nonblocking(true).unwrap();
+    assert_eq!(
+        udp_target.recv(&mut [0; 1]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    target.set_nonblocking(true).unwrap();
+    assert_eq!(
+        target.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    dns.set_nonblocking(true).unwrap();
+    assert_eq!(
+        dns.recv(&mut [0; 1]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}

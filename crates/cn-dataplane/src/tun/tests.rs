@@ -240,3 +240,29 @@ fn udp_packet_validation_checks_lengths_and_ipv6_checksum() {
     assert!(IpPacket::parse(&packet[..packet.len() - 1]).is_none());
     assert!(encode_udp_reply(destination, source, &[0; MTU], MTU).is_none());
 }
+
+#[tokio::test]
+async fn drop_group_discards_syn_and_udp_before_allocating_flows() {
+    let profile = import_clash_yaml("proxy-groups: [{name: Block, type: select, proxies: [REJECT-DROP, REJECT]}]\nrules: ['MATCH,Block']").unwrap();
+    let rt = ProxyRuntime::from_profile(&profile).unwrap();
+    let (output, mut received) = mpsc::channel(8);
+    let mut stack = Stack::new(rt.clone(), MTU, output).unwrap();
+    let key = FlowKey {
+        source: "127.0.0.1:56001".parse().unwrap(),
+        destination: "127.0.0.1:53".parse().unwrap(),
+    };
+    let syn = tcp_packet(key, 42, 0, 0x02, &[]);
+    let packet = encode_udp_reply(key.destination, key.source, &dns_query(1), MTU).unwrap();
+    for _ in 0..8 {
+        stack.ingress(syn.clone());
+        stack.ingress(packet.clone());
+    }
+    assert!(stack.tcp.is_empty() && stack.udp.is_empty());
+    assert!(matches!(
+        received.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    assert_eq!(rt.snapshot().rejected_connections, 16);
+    rt.select_group("Block", "REJECT").unwrap();
+    assert!(!rt.drop_tun_open(key.destination, key.source.port(), "tcp"));
+}

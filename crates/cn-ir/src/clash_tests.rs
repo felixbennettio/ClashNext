@@ -27,7 +27,7 @@ rules:
     )
     .unwrap();
     assert_eq!(p.mixed_port, 7891);
-    assert_eq!(p.nodes.len(), 3);
+    assert_eq!(p.nodes.len(), 4);
     let n = p.find_node("edge").unwrap();
     assert!(n.udp);
     assert_eq!(n.tls.as_ref().unwrap().sni.as_deref(), Some("tls.example"));
@@ -237,14 +237,14 @@ fn shadowtls_plugin_rejects_unverified_options_and_cross_format_export() {
 
     let mut profile = import_clash_yaml(&valid).unwrap();
     let err = export_singbox_json(&profile).unwrap_err();
-    assert_eq!(err.path, "nodes[2].plugin");
+    assert_eq!(err.path, "nodes[3].plugin");
     assert!(!err.to_string().contains("fixture-password"));
 
-    profile.nodes[2].udp = true;
-    assert_eq!(profile.nodes[2].engine_tier(), EngineTier::BridgeProvider);
+    profile.nodes[3].udp = true;
+    assert_eq!(profile.nodes[3].engine_tier(), EngineTier::BridgeProvider);
     assert_eq!(export_clash_yaml(&profile).unwrap_err().path, "proxies[0].udp");
-    profile.nodes[2].udp = false;
-    let OutboundSettings::Shadowsocks { plugin_opts, .. } = &mut profile.nodes[2].settings else {
+    profile.nodes[3].udp = false;
+    let OutboundSettings::Shadowsocks { plugin_opts, .. } = &mut profile.nodes[3].settings else {
         panic!("expected Shadowsocks settings");
     };
     plugin_opts.insert("tls-fixture-password".into(), "true".into());
@@ -512,7 +512,7 @@ proxies:
     assert_eq!(restored.find_node("masque-explicit"), Some(explicit));
 
     let error = export_singbox_json(&profile).unwrap_err();
-    assert_eq!(error.path, "nodes[2].type");
+    assert_eq!(error.path, "nodes[3].type");
     assert!(!error.to_string().contains("masque-fixture-token"));
 }
 
@@ -547,7 +547,7 @@ fn masque_field_errors_redact_values() {
         "{base}    endpoint-url: https://masque.example/\n    auth-token: private-fixture\n"
     ))
     .unwrap();
-    let OutboundSettings::Masque { endpoint_url, .. } = &mut profile.nodes[2].settings else {
+    let OutboundSettings::Masque { endpoint_url, .. } = &mut profile.nodes[3].settings else {
         panic!("expected MASQUE settings");
     };
     endpoint_url.clear();
@@ -723,7 +723,7 @@ fn snell_export_rejects_unrepresentable_ir() {
             "proxies[0].obfs-opts.host",
         ),
     ] {
-        let node = &mut profile.nodes[2];
+        let node = &mut profile.nodes[3];
         node.settings = OutboundSettings::Snell {
             psk: "001234".into(),
             version,
@@ -819,4 +819,36 @@ fn tailnet_config_round_trip_and_redacted_invalid_origin() {
         assert_eq!(err.path, "proxies[0].control-url");
         assert!(!err.to_string().contains("secret"));
     }
+}
+
+#[test]
+fn silent_drop_builtin_roundtrips_without_a_synthetic_proxy() {
+    use crate::{
+        export::export_clash_yaml,
+        singbox::{export_singbox_json, import_singbox_json},
+    };
+    let mut profile = import_clash_yaml("proxy-groups: [{name: Policy, type: select, proxies: [REJECT-DROP, REJECT]}]\nrules: ['DOMAIN,localhost,Policy','MATCH,REJECT-DROP']").unwrap();
+    assert_eq!(
+        profile.find_node("REJECT-DROP").unwrap().kind(),
+        ProtocolKind::RejectDrop
+    );
+    let encoded = export_clash_yaml(&profile).unwrap();
+    assert_eq!(import_clash_yaml(&encoded).unwrap(), profile);
+    assert!(!encoded.lines().any(|l| l.starts_with("proxies:")));
+    assert!(export_singbox_json(&profile).is_err());
+    profile.nodes.retain(|n| n.name != "REJECT-DROP");
+    profile.ensure_builtins();
+    profile.ensure_builtins();
+    assert_eq!(
+        profile
+            .nodes
+            .iter()
+            .filter(|n| n.name == "REJECT-DROP")
+            .count(),
+        1
+    );
+    profile.groups.clear();
+    profile.rules[0].target = "REJECT-DROP".into();
+    let json = export_singbox_json(&profile).unwrap();
+    assert_eq!(import_singbox_json(&json).unwrap().rules, profile.rules);
 }

@@ -77,10 +77,12 @@ jobs:
           export CLASHNEXT_TEST_CN="$cn"
           python -I -c 'import os, pathlib, subprocess; p = os.environ["CLASHNEXT_TEST_CN"]; assert b"--bridge-mihomo" not in subprocess.check_output([p, "proxy", "--help"]); assert b"cannot start Mihomo" not in pathlib.Path(p).read_bytes(); print("default edition excludes Mihomo option and bridge startup code", flush=True)'
           python -I -c 'import os, subprocess; assert b"--tail-control" not in subprocess.check_output([os.environ["CLASHNEXT_TEST_CN"], "proxy", "--help"])'
+          python -I -c 'import os, subprocess; assert b"--bridge-xray" not in subprocess.check_output([os.environ["CLASHNEXT_TEST_CN"], "proxy", "--help"])'
           cargo +stable test -p cn-ir --lib snell
           cargo +stable test -p cn-dataplane --lib --features direct_edition tail::tests
           cargo +stable test -p cn-dataplane --lib --features direct_edition bridge::tests
           cargo +stable build -p cn --bin cn --features direct_edition
+          python -I .github/scripts/xray_bridge_peer.py
           python -I -c 'import os, subprocess; assert b"--tail-control" in subprocess.check_output([os.environ["CLASHNEXT_TEST_CN"], "proxy", "--help"])'
           case "$RUNNER_OS" in
             Windows) wheel=pycryptodome-3.23.0-cp37-abi3-win_amd64.whl

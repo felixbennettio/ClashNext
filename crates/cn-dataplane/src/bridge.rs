@@ -1,6 +1,7 @@
 //! Opt-in, process-isolated compatibility outbounds.
 
 pub(crate) mod snell_quic;
+mod xray;
 
 use crate::{
     outbound::{ConfigError, DialFailure, OutboundTable, Socks5Upstream},
@@ -46,6 +47,12 @@ pub struct BridgeSupervisor {
     workers: JoinSet<()>,
 }
 
+#[derive(Clone, Copy)]
+enum Engine {
+    Mihomo,
+    Xray,
+}
+
 struct PendingWorker {
     // Keep the address reserved through rule validation and until just before spawn.
     reservation: TcpListener,
@@ -64,6 +71,33 @@ impl BridgeSupervisor {
         cnrb_path: Option<&Path>,
         roots: RootCertStore,
     ) -> Result<(Arc<ProxyRuntime>, Self), RuntimeError> {
+        Self::start(profile, executable, cnrb_path, roots, Engine::Mihomo).await
+    }
+
+    /// Starts one Xray v25.10.15 worker per routed VLESS node. Xray validates TLS
+    /// with system roots. Native outbounds retain their ordinary WebPKI roots.
+    pub async fn start_xray(
+        profile: &IrProfile,
+        executable: &Path,
+        cnrb_path: Option<&Path>,
+    ) -> Result<(Arc<ProxyRuntime>, Self), RuntimeError> {
+        Self::start(
+            profile,
+            executable,
+            cnrb_path,
+            cn_dns::resolver::webpki_root_store(),
+            Engine::Xray,
+        )
+        .await
+    }
+
+    async fn start(
+        profile: &IrProfile,
+        executable: &Path,
+        cnrb_path: Option<&Path>,
+        roots: RootCertStore,
+        engine: Engine,
+    ) -> Result<(Arc<ProxyRuntime>, Self), RuntimeError> {
         if profile.allow_lan {
             return Err(
                 ConfigError::new("profile.allow-lan", "proxy listener must be loopback").into(),
@@ -71,16 +105,16 @@ impl BridgeSupervisor {
         }
         let executable = executable
             .canonicalize()
-            .map_err(|_| bridge_error("cannot resolve Mihomo executable"))?;
+            .map_err(|_| bridge_error("cannot resolve bridge executable"))?;
         if !executable.is_file() {
-            return Err(bridge_error("Mihomo executable must be a file").into());
+            return Err(bridge_error("bridge executable must be a file").into());
         }
         let rules = match cnrb_path {
             Some(path) => RuleTable::mmap_cnrb(path, true)?,
             None => RuleTable::compile(&profile.rules)?,
         };
-        let (outbounds, pending) = prepare_workers(profile, &roots, cnrb_path.is_some())?;
-        if pending.is_empty() {
+        let (outbounds, pending) = prepare_workers(profile, &roots, cnrb_path.is_some(), engine)?;
+        if pending.is_empty() && matches!(engine, Engine::Mihomo) {
             return Err(bridge_error("profile has no routed Mihomo bridge nodes").into());
         }
 
@@ -90,7 +124,7 @@ impl BridgeSupervisor {
             workers: JoinSet::new(),
         };
         for worker in pending {
-            if let Err(error) = supervisor.start_worker(&executable, worker).await {
+            if let Err(error) = supervisor.start_worker(engine, &executable, worker).await {
                 supervisor.shutdown().await;
                 return Err(error.into());
             }
@@ -101,7 +135,12 @@ impl BridgeSupervisor {
         ))
     }
 
-    async fn start_worker(&mut self, executable: &Path, worker: PendingWorker) -> io::Result<()> {
+    async fn start_worker(
+        &mut self,
+        engine: Engine,
+        executable: &Path,
+        worker: PendingWorker,
+    ) -> io::Result<()> {
         let PendingWorker {
             reservation,
             ss_reservation,
@@ -114,57 +153,88 @@ impl BridgeSupervisor {
             .as_ref()
             .map(|(tcp, _)| tcp.local_addr())
             .transpose()?;
-        let state = tempfile::Builder::new()
-            .prefix("cn-mihomo-")
-            .tempdir()
-            .map_err(|_| bridge_error("cannot create Mihomo state directory"))?;
-        // Mihomo accepts JSON as YAML and reads `-f -` until stdin EOF.
-        // Inherited CLASH_* variables can override the input or enable listeners.
+        // Clear engine-specific environment overrides before supplying the isolated config.
         let mut command = Command::new(executable);
         command.env_clear();
         #[cfg(windows)]
         {
-            // Keep a console break sent to cn's group from also stopping Mihomo.
+            // Keep a console break sent to cn's group from also stopping its workers.
             const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
             command.creation_flags(CREATE_NEW_PROCESS_GROUP);
             if let Some(root) = std::env::var_os("SystemRoot") {
                 command.env("SystemRoot", root);
             }
         }
+        let state = match engine {
+            Engine::Mihomo => {
+                let state = tempfile::Builder::new()
+                    .prefix("cn-mihomo-")
+                    .tempdir()
+                    .map_err(|_| bridge_error("cannot create Mihomo state directory"))?;
+                command
+                    .arg("-d")
+                    .arg(state.path())
+                    .args(["-f", "-"])
+                    .stdout(Stdio::null());
+                Some(state)
+            }
+            Engine::Xray => {
+                command
+                    .args(["run", "-format", "json", "-c", "stdin:"])
+                    .stdout(Stdio::piped());
+                None
+            }
+        };
         command
-            .arg("-d")
-            .arg(state.path())
-            .args(["-f", "-"])
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        drop(reservation);
-        drop(ss_reservation);
         let mut child = command
             .spawn()
-            .map_err(|_| bridge_error("cannot start Mihomo"))?;
+            .map_err(|_| bridge_error("cannot start bridge executable"))?;
         let ready = timeout(START_TIMEOUT, async {
+            if matches!(engine, Engine::Xray) {
+                xray::check_banner(&mut child).await?;
+            }
             let mut stdin = child
                 .stdin
                 .take()
-                .ok_or_else(|| bridge_error("cannot open Mihomo configuration pipe"))?;
+                .ok_or_else(|| bridge_error("cannot open bridge configuration pipe"))?;
             stdin
                 .write_all(&config)
                 .await
-                .map_err(|_| bridge_error("cannot deliver Mihomo configuration"))?;
+                .map_err(|_| bridge_error("cannot deliver bridge configuration"))?;
+            // Both workers read the entire configuration through EOF. Hold the
+            // reservations until the last possible moment before they bind.
+            drop(reservation);
+            drop(ss_reservation);
             drop(stdin);
+            if matches!(engine, Engine::Xray) {
+                xray::wait_for_bind(&mut child).await?;
+            }
             wait_for_ingress(&mut child, address, &ingress, ss_address).await
         })
         .await;
         let error = match ready {
             Ok(Ok(())) => None,
             Ok(Err(error)) => Some(error),
-            Err(_) => Some(bridge_error("Mihomo ingress startup timed out")),
+            Err(_) => Some(bridge_error("bridge ingress startup timed out")),
         };
         if let Some(error) = error {
             let _ = child.kill().await;
             return Err(error);
+        }
+        if let Some(mut stdout) = child.stdout.take() {
+            // Discard private Xray warnings without filling its pipe or exposing
+            // destinations in cn output. Shutdown also joins this reader.
+            let mut stop = self.stop.subscribe();
+            self.workers.spawn(async move {
+                let mut sink = tokio::io::sink();
+                tokio::select! {
+                    _ = tokio::io::copy(&mut stdout, &mut sink) => (),
+                    _ = stop.changed() => (),
+                }
+            });
         }
         let mut stop = self.stop.subscribe();
         self.workers.spawn(async move {
@@ -190,24 +260,32 @@ fn prepare_workers(
     profile: &IrProfile,
     roots: &RootCertStore,
     all_outbounds: bool,
+    engine: Engine,
 ) -> Result<(OutboundTable, Vec<PendingWorker>), ConfigError> {
     let mut pending = Vec::new();
     let table = OutboundTable::with_bridge_routes(profile, roots, all_outbounds, |node| {
-        if !matches!(
-            node.settings,
-            OutboundSettings::ShadowsocksR { .. }
-                | OutboundSettings::Snell { .. }
-                | OutboundSettings::Mieru { .. }
-        ) {
+        let selected = match engine {
+            Engine::Mihomo => matches!(
+                node.settings,
+                OutboundSettings::ShadowsocksR { .. }
+                    | OutboundSettings::Snell { .. }
+                    | OutboundSettings::Mieru { .. }
+            ),
+            Engine::Xray => matches!(node.settings, OutboundSettings::Vless { .. }),
+        };
+        if !selected {
             return Ok(None);
         }
         if pending.len() == MAX_WORKERS {
             return Err(ConfigError::new(
                 "proxies",
-                "at most 16 Mihomo bridge nodes are supported",
+                "at most 16 bridge nodes are supported",
             ));
         }
-        let worker = PendingWorker::new(node)?;
+        let worker = match engine {
+            Engine::Mihomo => PendingWorker::new(node)?,
+            Engine::Xray => xray::prepare(node)?,
+        };
         let ingress = worker.ingress.clone();
         pending.push(worker);
         Ok(Some(ingress))
@@ -295,7 +373,7 @@ fn random_password() -> io::Result<String> {
     let mut secret = Zeroizing::new([0u8; 32]);
     SystemRandom::new()
         .fill(&mut *secret)
-        .map_err(|_| bridge_error("cannot generate Mihomo ingress credentials"))?;
+        .map_err(|_| bridge_error("cannot generate bridge ingress credentials"))?;
     Ok(hex::encode(&*secret))
 }
 
@@ -551,7 +629,7 @@ async fn wait_for_ingress(
 ) -> io::Result<()> {
     loop {
         if child.try_wait()?.is_some() {
-            return Err(bridge_error("Mihomo exited before SOCKS5 readiness"));
+            return Err(bridge_error("worker exited before SOCKS5 readiness"));
         }
         let probe = async {
             ingress.probe_bridge(address).await?;
@@ -567,7 +645,7 @@ async fn wait_for_ingress(
             return if child.try_wait()?.is_none() {
                 Ok(())
             } else {
-                Err(bridge_error("Mihomo exited during SOCKS5 readiness"))
+                Err(bridge_error("worker exited during SOCKS5 readiness"))
             };
         }
         sleep(Duration::from_millis(25)).await;
@@ -744,11 +822,11 @@ mod tests {
         profile.nodes.push(unused);
         let roots = RootCertStore::empty();
         assert!(OutboundTable::from_profile_with_roots(&profile, &roots).is_err());
-        let (table, pending) = prepare_workers(&profile, &roots, false).unwrap();
+        let (table, pending) = prepare_workers(&profile, &roots, false, Engine::Mihomo).unwrap();
         assert_eq!(pending.len(), 1);
         assert!(table.proxy_node_names().any(|name| name == "edge"));
         assert!(!pending[0].ingress.supports_udp());
-        assert!(prepare_workers(&profile, &roots, true).is_err());
+        assert!(prepare_workers(&profile, &roots, true, Engine::Mihomo).is_err());
     }
 
     #[test]

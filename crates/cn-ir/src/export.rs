@@ -475,10 +475,14 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
             version,
             obfs,
             obfs_host,
+            reuse,
         } => {
             validate_clash_snell(node, &prefix).map_err(|e| ExportError::new(e.path, e.reason))?;
             put(&mut m, "type", "snell");
             put(&mut m, "psk", psk.clone());
+            if *reuse {
+                put(&mut m, "reuse", true);
+            }
             put(&mut m, "version", u64::from(*version));
             if let Some(mode) = obfs {
                 let mut opts = Mapping::new();

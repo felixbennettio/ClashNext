@@ -415,23 +415,36 @@ fn mihomo_outbound(node: &OutboundNode, path: &str) -> Result<serde_json::Value,
             version,
             obfs,
             obfs_host,
+            reuse,
         } => {
             if psk.trim().is_empty() {
                 return Err(ConfigError::new(path, "Snell PSK must not be blank"));
             }
-            if !(1..=3).contains(version) {
+            if !(1..=5).contains(version) {
                 return Err(ConfigError::new(
                     path,
-                    "Mihomo bridge supports Snell versions 1 through 3",
+                    "Mihomo bridge supports Snell versions 1 through 5",
                 ));
             }
-            if node.udp && *version != 3 {
-                return Err(ConfigError::new(path, "Snell UDP requires version 3"));
+            if *reuse && *version < 4 {
+                return Err(ConfigError::new(
+                    path,
+                    "explicit Snell reuse requires version 4 or 5",
+                ));
+            }
+            if node.udp && *version < 3 {
+                return Err(ConfigError::new(
+                    path,
+                    "Snell UDP requires version 3 or later",
+                ));
             }
             let mut outbound = json!({
                 "name": OUTBOUND_NAME, "type": "snell", "server": ip.to_string(), "port": node.port,
                 "psk": psk, "version": version, "udp": node.udp,
             });
+            if *reuse {
+                outbound["reuse"] = json!(true);
+            }
             match obfs.as_deref() {
                 None if obfs_host.is_none() => (),
                 Some(mode @ ("http" | "tls")) => {
@@ -532,6 +545,7 @@ mod tests {
             udp,
             settings: OutboundSettings::Snell {
                 psk: TEST_PSK.into(),
+                reuse: false,
                 version,
                 obfs: mode.map(str::to_owned),
                 obfs_host: host.map(str::to_owned),
@@ -567,7 +581,7 @@ mod tests {
             };
             assert!(!format!("{error:?}").contains(TEST_PSK));
         };
-        for version in [0, 4, 5, 255] {
+        for version in [0, 6, 255] {
             reject(snell(version, false, None, None));
         }
         for version in [1, 2] {

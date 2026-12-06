@@ -175,7 +175,7 @@ struct Proxy {
     /// Optional additional DER root CA certificate for `tls://` / `https://` upstreams.
     #[arg(long)]
     tls_ca_cert: Option<PathBuf>,
-    /// Explicit path to Mihomo for SSR, Snell v1–v3, and Mieru TCP routes. UDP is opt-in for SSR, Snell v3, and Mieru.
+    /// Explicit Mihomo path for SSR, Snell, and Mieru. Snell v4/v5 requires a capable engine (e.g. v1.19.34).
     #[cfg(feature = "direct_edition")]
     #[arg(long, conflicts_with_all = ["control", "http_controller"])]
     bridge_mihomo: Option<PathBuf>,

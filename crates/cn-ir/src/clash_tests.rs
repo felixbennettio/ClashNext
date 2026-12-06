@@ -631,6 +631,14 @@ fn snell_round_trips_versions_obfs_and_opt_in_udp() {
             false,
         ),
         ("    version: 3\n", 3, None, None, false),
+        ("    version: 4\n    reuse: true\n", 4, None, None, false),
+        (
+            "    version: 5\n    reuse: true\n    udp: true\n",
+            5,
+            None,
+            None,
+            true,
+        ),
         ("    version: 3\n    udp: true\n", 3, None, None, true),
     ] {
         let profile = import_clash_yaml(&format!("{SNELL_CLASH}{options}")).unwrap();
@@ -643,6 +651,7 @@ fn snell_round_trips_versions_obfs_and_opt_in_udp() {
                 version,
                 obfs: mode.map(String::from),
                 obfs_host: host.map(String::from),
+                reuse: version >= 4,
             }
         );
         let yaml = crate::export::export_clash_yaml(&profile).unwrap();
@@ -660,7 +669,7 @@ fn snell_round_trips_versions_obfs_and_opt_in_udp() {
 #[test]
 fn snell_import_rejects_unsupported_wire_options() {
     for (options, path) in [
-        ("version: 4", "proxies[0].version"),
+        ("version: 6", "proxies[0].version"),
         ("version: 2.5", "proxies[0].version"),
         ("udp: true", "proxies[0].udp"),
         ("version: 2\n    udp: true", "proxies[0].udp"),
@@ -698,7 +707,7 @@ fn snell_import_rejects_unsupported_wire_options() {
 fn snell_export_rejects_unrepresentable_ir() {
     let mut profile = import_clash_yaml(SNELL_CLASH).unwrap();
     for (version, udp, mode, host, path) in [
-        (4, false, None, None, "proxies[0].version"),
+        (6, false, None, None, "proxies[0].version"),
         (1, true, None, None, "proxies[0].udp"),
         (2, true, None, None, "proxies[0].udp"),
         (3, true, Some("ws"), None, "proxies[0].obfs-opts.mode"),
@@ -716,6 +725,7 @@ fn snell_export_rejects_unrepresentable_ir() {
             version,
             obfs: mode.map(String::from),
             obfs_host: host.map(String::from),
+            reuse: false,
         };
         node.udp = udp;
         let err = crate::export::export_clash_yaml(&profile).unwrap_err();

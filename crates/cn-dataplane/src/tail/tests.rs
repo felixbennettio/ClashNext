@@ -45,7 +45,7 @@ fn fixture(
     watch::Sender<Option<Arc<ControlSnapshot>>>,
 ) {
     let p = profile(udp);
-    let (tail, config, feed) = Tail::prepare(&p.nodes[0], "ts.net").unwrap();
+    let (tail, config, feed) = Tail::prepare(p.find_node("mesh").unwrap(), "ts.net").unwrap();
     let (tx, rx) = watch::channel(Some(Arc::new(snapshot())));
     assert!(feed.set(rx).is_ok());
     (Arc::new(tail), config, tx)

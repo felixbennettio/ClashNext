@@ -23,6 +23,10 @@ jobs:
         with:
           python-version: '3.12'
       - run: cargo +stable test -p cn --tests
+      - name: Check Tailscale configuration and map withdrawal
+        run: |
+          cargo +stable test -p cn-ir tailnet_config_round_trip_and_redacted_invalid_origin
+          cargo +stable test -p cn-mesh routes_and_names_follow_control_grants_and_withdrawals
       - name: Run protocol peers against cn proxy
         shell: bash
         run: |

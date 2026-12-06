@@ -2,7 +2,7 @@
 
 use crate::{
     outbound::{ConfigError, DialFailure, OutboundTable, Socks5Upstream},
-    protocols::ShadowsocksUpstream,
+    protocols::{ShadowsocksUpstream, SS_MAX_UDP_PAYLOAD},
     runtime::{ProxyRuntime, RuntimeError},
 };
 use cn_ir::model::{IrProfile, OutboundNode, OutboundSettings};
@@ -11,7 +11,6 @@ use ring::rand::{SecureRandom, SystemRandom};
 use rustls::RootCertStore;
 use serde_json::json;
 use std::{
-    collections::HashMap,
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket},
     path::Path,
@@ -34,6 +33,9 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 const INBOUND_USER: &str = "clashnext";
 const OUTBOUND_NAME: &str = "clashnext-legacy";
 
+// Keep an encrypted IPv6 datagram inside Mihomo's smallest UDP buffer (8 KiB)
+// and a single Snell AEAD record. Larger writes can become separate datagrams.
+const SNELL_MAX_UDP_PAYLOAD: usize = 8192 - 16 - (1 + 16 + 2) - 16;
 /// Owns the compatibility processes for the compiled policy. Call `shutdown`
 /// to terminate and reap all workers before leaving the async runtime.
 #[must_use]
@@ -52,7 +54,7 @@ struct PendingWorker {
 }
 
 impl BridgeSupervisor {
-    /// Starts one Mihomo worker for each compiled SSR outbound. With a CNRB,
+    /// Starts one Mihomo worker for each compiled SSR or Snell outbound. With a CNRB,
     /// all declared outbounds are compiled since any may be selected by a rule.
     pub async fn start_mihomo(
         profile: &IrProfile,
@@ -75,26 +77,7 @@ impl BridgeSupervisor {
             Some(path) => RuleTable::mmap_cnrb(path, true)?,
             None => RuleTable::compile(&profile.rules)?,
         };
-        let mut routes = HashMap::new();
-        let mut pending = Vec::new();
-        for node in &profile.nodes {
-            if !matches!(node.settings, OutboundSettings::ShadowsocksR { .. }) {
-                continue;
-            }
-            if pending.len() == MAX_WORKERS {
-                return Err(bridge_error("at most 16 Mihomo bridge nodes are supported").into());
-            }
-            let worker = PendingWorker::new(node)?;
-            routes.insert(node.name.clone(), worker.ingress.clone());
-            pending.push((node.name.as_str(), worker));
-        }
-        let outbounds =
-            OutboundTable::with_bridge_routes(profile, &roots, cnrb_path.is_some(), routes)?;
-        pending.retain(|(name, _)| {
-            outbounds
-                .proxy_node_names()
-                .any(|compiled| compiled == *name)
-        });
+        let (outbounds, pending) = prepare_workers(profile, &roots, cnrb_path.is_some())?;
         if pending.is_empty() {
             return Err(bridge_error("profile has no routed Mihomo bridge nodes").into());
         }
@@ -104,7 +87,7 @@ impl BridgeSupervisor {
             stop,
             workers: JoinSet::new(),
         };
-        for (_, worker) in pending {
+        for worker in pending {
             if let Err(error) = supervisor.start_worker(&executable, worker).await {
                 supervisor.shutdown().await;
                 return Err(error.into());
@@ -201,10 +184,46 @@ impl BridgeSupervisor {
     }
 }
 
+fn prepare_workers(
+    profile: &IrProfile,
+    roots: &RootCertStore,
+    all_outbounds: bool,
+) -> Result<(OutboundTable, Vec<PendingWorker>), ConfigError> {
+    let mut pending = Vec::new();
+    let table = OutboundTable::with_bridge_routes(profile, roots, all_outbounds, |node| {
+        if !matches!(
+            node.settings,
+            OutboundSettings::ShadowsocksR { .. } | OutboundSettings::Snell { .. }
+        ) {
+            return Ok(None);
+        }
+        if pending.len() == MAX_WORKERS {
+            return Err(ConfigError::new(
+                "proxies",
+                "at most 16 Mihomo bridge nodes are supported",
+            ));
+        }
+        let worker = PendingWorker::new(node)?;
+        let ingress = worker.ingress.clone();
+        pending.push(worker);
+        Ok(Some(ingress))
+    })?;
+    Ok((table, pending))
+}
+
 impl PendingWorker {
-    fn new(node: &OutboundNode) -> Result<Self, RuntimeError> {
+    fn new(node: &OutboundNode) -> Result<Self, ConfigError> {
         let path = format!("proxies[{}]", node.name);
-        let outbound = mihomo_ssr(node, &path)?;
+        let outbound = mihomo_outbound(node, &path)?;
+        let udp_limit = node.udp.then_some(match node.settings {
+            OutboundSettings::Snell { .. } => SNELL_MAX_UDP_PAYLOAD,
+            _ => SS_MAX_UDP_PAYLOAD,
+        });
+        Self::reserve(outbound, udp_limit)
+            .map_err(|_| ConfigError::new(path, "cannot prepare Mihomo ingress"))
+    }
+
+    fn reserve(outbound: serde_json::Value, udp_limit: Option<usize>) -> io::Result<Self> {
         let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let addr = reservation.local_addr()?;
         let password = random_password()?;
@@ -214,7 +233,7 @@ impl PendingWorker {
             "port": addr.port().to_string(), "udp": false,
             "users": [{ "username": INBOUND_USER, "password": &password }],
         })];
-        let (ss_reservation, bridge_udp) = if node.udp {
+        let (ss_reservation, bridge_udp) = if let Some(limit) = udp_limit {
             let sockets = reserve_ss_ingress()?;
             let ss_addr = sockets.0.local_addr()?;
             let ss_password = Zeroizing::new(random_password()?);
@@ -223,7 +242,7 @@ impl PendingWorker {
                 "port": ss_addr.port().to_string(), "udp": true,
                 "cipher": "aes-128-gcm", "password": ss_password.as_str(),
             }));
-            let udp = ShadowsocksUpstream::bridge_udp(ss_addr, ss_password.as_bytes());
+            let udp = ShadowsocksUpstream::bridge_udp(ss_addr, ss_password.as_bytes(), limit);
             (Some(sockets), Some(Arc::new(udp)))
         } else {
             (None, None)
@@ -296,32 +315,13 @@ pub(crate) async fn while_worker_alive<T>(
     }
 }
 
-fn mihomo_ssr(node: &OutboundNode, path: &str) -> Result<serde_json::Value, ConfigError> {
-    let OutboundSettings::ShadowsocksR {
-        cipher,
-        password,
-        protocol,
-        protocol_param,
-        obfs,
-        obfs_param,
-    } = &node.settings
-    else {
-        return Err(ConfigError::new(path, "unsupported Mihomo bridge protocol"));
-    };
+fn mihomo_outbound(node: &OutboundNode, path: &str) -> Result<serde_json::Value, ConfigError> {
     let ip: IpAddr = node
         .server
         .parse()
-        .map_err(|_| ConfigError::new(path, "Mihomo SSR requires a numeric server address"))?;
-    if ip.is_unspecified()
-        || node.port == 0
-        || [cipher, password, protocol, obfs]
-            .iter()
-            .any(|s| s.is_empty())
-    {
-        return Err(ConfigError::new(
-            path,
-            "invalid Mihomo SSR endpoint or settings",
-        ));
+        .map_err(|_| ConfigError::new(path, "Mihomo bridge requires a numeric server address"))?;
+    if ip.is_unspecified() || node.port == 0 {
+        return Err(ConfigError::new(path, "invalid Mihomo bridge endpoint"));
     }
     if node.tls.is_some()
         || node.dialer_proxy.is_some()
@@ -332,14 +332,75 @@ fn mihomo_ssr(node: &OutboundNode, path: &str) -> Result<serde_json::Value, Conf
     {
         return Err(ConfigError::new(
             path,
-            "Mihomo SSR bridge does not support TLS, detour or socket overrides",
+            "Mihomo bridge does not support TLS, detour or socket overrides",
         ));
     }
-    Ok(json!({
-        "name": OUTBOUND_NAME, "type": "ssr", "server": ip.to_string(), "port": node.port,
-        "cipher": cipher, "password": password, "protocol": protocol, "protocol-param": protocol_param,
-        "obfs": obfs, "obfs-param": obfs_param, "udp": node.udp,
-    }))
+    match &node.settings {
+        OutboundSettings::ShadowsocksR {
+            cipher,
+            password,
+            protocol,
+            protocol_param,
+            obfs,
+            obfs_param,
+        } => {
+            if [cipher, password, protocol, obfs]
+                .iter()
+                .any(|s| s.is_empty())
+            {
+                return Err(ConfigError::new(path, "invalid Mihomo SSR settings"));
+            }
+            Ok(json!({
+                "name": OUTBOUND_NAME, "type": "ssr", "server": ip.to_string(), "port": node.port,
+                "cipher": cipher, "password": password, "protocol": protocol, "protocol-param": protocol_param,
+                "obfs": obfs, "obfs-param": obfs_param, "udp": node.udp,
+            }))
+        }
+        OutboundSettings::Snell {
+            psk,
+            version,
+            obfs,
+            obfs_host,
+        } => {
+            if psk.trim().is_empty() {
+                return Err(ConfigError::new(path, "Snell PSK must not be blank"));
+            }
+            if !(1..=3).contains(version) {
+                return Err(ConfigError::new(
+                    path,
+                    "Mihomo bridge supports Snell versions 1 through 3",
+                ));
+            }
+            if node.udp && *version != 3 {
+                return Err(ConfigError::new(path, "Snell UDP requires version 3"));
+            }
+            let mut outbound = json!({
+                "name": OUTBOUND_NAME, "type": "snell", "server": ip.to_string(), "port": node.port,
+                "psk": psk, "version": version, "udp": node.udp,
+            });
+            match obfs.as_deref() {
+                None if obfs_host.is_none() => (),
+                Some(mode @ ("http" | "tls")) => {
+                    let mut opts = json!({"mode": mode});
+                    if let Some(host) = obfs_host {
+                        if rustls::pki_types::ServerName::try_from(host.as_str()).is_err() {
+                            return Err(ConfigError::new(path, "invalid Snell obfuscation host"));
+                        }
+                        opts["host"] = json!(host);
+                    }
+                    outbound["obfs-opts"] = opts;
+                }
+                _ => {
+                    return Err(ConfigError::new(
+                        path,
+                        "unsupported Snell obfuscation settings",
+                    ))
+                }
+            }
+            Ok(outbound)
+        }
+        _ => Err(ConfigError::new(path, "unsupported Mihomo bridge protocol")),
+    }
 }
 
 async fn wait_for_ingress(
@@ -381,13 +442,165 @@ fn bridge_error(message: &'static str) -> io::Error {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn oversize_snell_datagrams_fail_before_send() {
+        let worker = PendingWorker::new(&snell(3, true, None, None)).unwrap();
+        let (ss, _) = worker.ingress.udp_ingress().unwrap();
+        let remote: SocketAddr = "[2001:db8::1]:53".parse().unwrap();
+        let payload = vec![0; SNELL_MAX_UDP_PAYLOAD + 1];
+        let target = crate::outbound::TargetAddr {
+            host: crate::outbound::TargetHost::Ip(remote.ip()),
+            port: remote.port(),
+        };
+        assert!(timeout(
+            Duration::from_secs(1),
+            ss.exchange_udp_verified(target, &payload)
+        )
+        .await
+        .unwrap()
+        .is_err());
+        assert!(ss
+            .open_udp_session(remote)
+            .await
+            .unwrap()
+            .send(&payload)
+            .await
+            .is_err());
+    }
+
+    const TEST_PSK: &str = "test-only-snell-psk";
+
+    fn snell(version: u8, udp: bool, mode: Option<&str>, host: Option<&str>) -> OutboundNode {
+        OutboundNode {
+            name: "edge".into(),
+            server: "192.0.2.1".into(),
+            port: 8000,
+            udp,
+            settings: OutboundSettings::Snell {
+                psk: TEST_PSK.into(),
+                version,
+                obfs: mode.map(str::to_owned),
+                obfs_host: host.map(str::to_owned),
+            },
+            ..OutboundNode::direct()
+        }
+    }
+
+    #[test]
+    fn snell_encodes_versions_and_only_explicit_obfs_options() {
+        for (version, mode, host) in [
+            (1, None, None),
+            (2, Some("tls"), None),
+            (3, Some("http"), Some("cover.example")),
+        ] {
+            let node = snell(version, false, mode, host);
+            let proxy = mihomo_outbound(&node, "proxies[0]").unwrap();
+            assert_eq!(proxy["type"], "snell");
+            assert_eq!(proxy["version"], version);
+            assert_eq!(proxy["udp"], false);
+            assert!(proxy["psk"].as_str() == Some(TEST_PSK));
+            assert_eq!(proxy.get("obfs-opts").is_some(), mode.is_some());
+            assert_eq!(proxy["obfs-opts"]["mode"].as_str(), mode);
+            assert_eq!(proxy["obfs-opts"]["host"].as_str(), host);
+        }
+    }
+
+    #[test]
+    fn invalid_snell_ir_is_rejected_before_reserving_ingress() {
+        let reject = |node: OutboundNode| {
+            let Err(error) = PendingWorker::new(&node) else {
+                panic!("accepted invalid node")
+            };
+            assert!(!format!("{error:?}").contains(TEST_PSK));
+        };
+        for version in [0, 4, 5, 255] {
+            reject(snell(version, false, None, None));
+        }
+        for version in [1, 2] {
+            reject(snell(version, true, None, None));
+        }
+        reject(snell(3, false, Some("unknown"), None));
+        reject(snell(3, false, None, Some("orphan.example")));
+        reject(snell(3, false, Some("http"), Some("bad\r\nhost")));
+        let base = snell(3, false, None, None);
+        let mut blank = base.clone();
+        if let OutboundSettings::Snell { psk, .. } = &mut blank.settings {
+            psk.clear();
+        }
+        reject(blank);
+        for node in [
+            OutboundNode {
+                server: "domain.example".into(),
+                ..base.clone()
+            },
+            OutboundNode {
+                server: "::".into(),
+                ..base.clone()
+            },
+            OutboundNode {
+                port: 0,
+                ..base.clone()
+            },
+            OutboundNode {
+                tls: Some(Default::default()),
+                ..base.clone()
+            },
+            OutboundNode {
+                tfo: true,
+                ..base.clone()
+            },
+            OutboundNode {
+                mptcp: true,
+                ..base.clone()
+            },
+            OutboundNode {
+                routing_mark: Some(1),
+                ..base.clone()
+            },
+            OutboundNode {
+                interface_name: Some("lo".into()),
+                ..base.clone()
+            },
+            OutboundNode {
+                dialer_proxy: Some("other".into()),
+                ..base
+            },
+        ] {
+            reject(node);
+        }
+    }
+
+    #[test]
+    fn workers_follow_groups_and_external_rule_policy() {
+        let mut profile = cn_ir::clash::import_clash_yaml(
+            "proxies: [{name: edge, type: snell, server: 192.0.2.1, port: 8000, psk: test}]\nproxy-groups: [{name: Group, type: select, proxies: [edge]}]\nrules: ['MATCH,Group']",
+        ).unwrap();
+        let unused = OutboundNode {
+            name: "unused".into(),
+            ..snell(5, false, None, None)
+        };
+        profile.nodes.push(unused);
+        let roots = RootCertStore::empty();
+        assert!(OutboundTable::from_profile_with_roots(&profile, &roots).is_err());
+        let (table, pending) = prepare_workers(&profile, &roots, false).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(table.proxy_node_names().any(|name| name == "edge"));
+        assert!(!pending[0].ingress.supports_udp());
+        assert!(prepare_workers(&profile, &roots, true).is_err());
+    }
+
     #[test]
     fn udp_opt_in_keeps_socks_tcp_only_and_uses_separate_credentials() {
         let profile = cn_ir::clash::import_clash_yaml(
             "proxies: [{name: test, type: ssr, server: 127.0.0.1, port: 8000, cipher: aes-128-cfb, password: secret, protocol: auth_aes128_sha1, obfs: http_simple}]\nrules: ['MATCH,test']",
         ).unwrap();
-        let mut node = profile.find_node("test").unwrap().clone();
-        for udp in [false, true] {
+        let ssr = profile.find_node("test").unwrap().clone();
+        for (mut node, udp) in [
+            (ssr.clone(), false),
+            (ssr, true),
+            (snell(3, false, None, None), false),
+            (snell(3, true, None, None), true),
+        ] {
             node.udp = udp;
             let worker = PendingWorker::new(&node).unwrap();
             let config: serde_json::Value = serde_json::from_slice(&worker.config).unwrap();
@@ -400,6 +613,7 @@ mod tests {
             assert_eq!(listeners[0]["listen"], "127.0.0.1");
             let socks_password = listeners[0]["users"][0]["password"].as_str().unwrap();
             assert!(!format!("{:?}", worker.ingress).contains(socks_password));
+            assert!(!format!("{:?}", worker.ingress).contains(TEST_PSK));
             assert_eq!(worker.ingress.supports_udp(), udp);
             if udp {
                 assert_eq!(listeners[1]["type"], "shadowsocks");

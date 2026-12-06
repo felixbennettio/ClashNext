@@ -337,6 +337,49 @@ fn shadowtls_plugin_opts(f: &mut Fields) -> Result<BTreeMap<String, String>> {
     ]))
 }
 
+pub(crate) fn validate_clash_snell(node: &OutboundNode, path: &str) -> Result<()> {
+    let OutboundSettings::Snell {
+        psk,
+        version,
+        obfs,
+        obfs_host,
+    } = &node.settings
+    else {
+        return Ok(());
+    };
+    let invalid = |field, reason| error(format!("{path}.{field}"), reason);
+    if psk.trim().is_empty() {
+        return Err(invalid("psk", "must not be blank"));
+    }
+    if !(1..=3).contains(version) {
+        return Err(invalid("version", "expected Snell version 1, 2, or 3"));
+    }
+    if node.udp && *version != 3 {
+        return Err(invalid("udp", "Snell UDP requires version 3"));
+    }
+    if node.tls.is_some() {
+        return Err(invalid("tls", "Snell does not support outer TLS"));
+    }
+    if !matches!(obfs.as_deref(), None | Some("tls" | "http")) {
+        return Err(invalid(
+            "obfs-opts.mode",
+            "unsupported Snell obfuscation mode",
+        ));
+    }
+    if let Some(host) = obfs_host {
+        if obfs.is_none() {
+            return Err(invalid(
+                "obfs-opts.host",
+                "host requires an obfuscation mode",
+            ));
+        }
+        if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(invalid("obfs-opts.host", "invalid obfuscation host"));
+        }
+    }
+    Ok(())
+}
+
 fn node(mut f: Fields) -> Result<OutboundNode> {
     let name = f.text("name")?;
     let kind = f.text("type")?;
@@ -384,6 +427,25 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
             obfs: f.text("obfs")?,
             obfs_param: f.optional("obfs-param")?.unwrap_or_default(),
         },
+        "snell" => {
+            let version = match f.optional::<u8>("version")? {
+                None | Some(0) => 1,
+                Some(version) => version,
+            };
+            let mut opts = Fields {
+                path: format!("{}.obfs-opts", f.path),
+                map: f.optional("obfs-opts")?.unwrap_or_default(),
+            };
+            let obfs = opts.optional::<String>("mode")?.filter(|s| !s.is_empty());
+            let obfs_host = opts.optional("host")?;
+            opts.finish()?;
+            OutboundSettings::Snell {
+                psk: f.text("psk")?,
+                version,
+                obfs,
+                obfs_host,
+            }
+        }
         "vmess" => {
             let uuid = f.text("uuid")?;
             let alter_id = f.optional("alterId")?.unwrap_or(0);
@@ -642,6 +704,7 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
         routing_mark: f.optional("routing-mark")?,
     };
     f.finish()?;
+    validate_clash_snell(&node, &f.path)?;
     Ok(node)
 }
 

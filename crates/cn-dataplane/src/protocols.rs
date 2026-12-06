@@ -49,6 +49,7 @@ const ATYP_DOMAIN: u8 = 3;
 const ATYP_IPV6: u8 = 4;
 const SS_TAG_LEN: usize = 16;
 const SS_MAX_PAYLOAD: usize = 0x3fff;
+pub(crate) const SS_MAX_UDP_PAYLOAD: usize = 65_000;
 // Keep separate FIFO windows for reflected uploads and replayed replies.
 const SS_UDP_SALT_WINDOW: usize = 4096;
 pub(crate) const UDP_BUFFER_LEN: usize = 65_535;
@@ -847,18 +848,20 @@ pub struct ShadowsocksUpstream {
     cipher: ShadowsocksCipher,
     master_key: Arc<[u8]>,
     udp_enabled: bool,
+    udp_payload_limit: usize,
     shadowtls: Option<ShadowTls>,
 }
 
 impl ShadowsocksUpstream {
     #[cfg(feature = "direct_edition")]
-    pub(crate) fn bridge_udp(address: SocketAddr, password: &[u8]) -> Self {
+    pub(crate) fn bridge_udp(address: SocketAddr, password: &[u8], udp_payload_limit: usize) -> Self {
         let cipher = ShadowsocksCipher::Aes128Gcm;
         Self {
             endpoint: UpstreamEndpoint::Direct(address),
             cipher,
             master_key: Arc::from(evp_bytes_to_key(password, cipher.key_len())),
             udp_enabled: true,
+            udp_payload_limit,
             shadowtls: None,
         }
     }
@@ -920,6 +923,7 @@ impl ShadowsocksUpstream {
             cipher: parsed_cipher,
             master_key: Arc::from(master_key),
             udp_enabled: node.udp,
+            udp_payload_limit: SS_MAX_UDP_PAYLOAD,
             shadowtls,
         })
     }
@@ -1048,9 +1052,6 @@ impl ShadowsocksUpstream {
         verify_target: bool,
     ) -> Result<Vec<u8>, DialFailure> {
         let server = self.udp_server_addr()?;
-        if payload.len() > 65_000 {
-            return Err(Self::udp_unsupported());
-        }
         let addr_wire = encode_socks5_target(target)?;
         let packet = self.encode_udp_packet(&addr_wire, payload)?;
         let sock = Self::connect_udp_socket(server).await?;
@@ -1089,6 +1090,9 @@ impl ShadowsocksUpstream {
     }
 
     fn encode_udp_packet(&self, addr_wire: &[u8], payload: &[u8]) -> Result<Vec<u8>, DialFailure> {
+        if payload.len() > self.udp_payload_limit {
+            return Err(Self::udp_unsupported());
+        }
         let salt_len = self.cipher.salt_len();
         let mut client_salt = [0u8; 32];
         let client_salt = &mut client_salt[..salt_len];
@@ -1148,9 +1152,6 @@ pub(crate) struct ShadowsocksUdpSession {
 
 impl ShadowsocksUdpSession {
     pub(crate) async fn send(&self, payload: &[u8]) -> Result<(), DialFailure> {
-        if payload.len() > 65_000 {
-            return Err(ShadowsocksUpstream::udp_unsupported());
-        }
         let packet = self.upstream.encode_udp_packet(&self.target_wire, payload)?;
         let salt = self.packet_salt(&packet).ok_or_else(DialFailure::protocol)?;
         {
@@ -2105,6 +2106,7 @@ mod shadowsocks_udp_tests {
                 cipher,
                 master_key: Arc::from(evp_bytes_to_key(b"test-password", cipher.key_len())),
                 udp_enabled: true,
+                udp_payload_limit: SS_MAX_UDP_PAYLOAD,
                 shadowtls: None,
             };
             let target = "192.0.2.1:51820".parse().unwrap();

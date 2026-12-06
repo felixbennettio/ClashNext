@@ -57,3 +57,4 @@ jobs:
           cargo +stable test -p cn-dataplane --lib --features direct_edition bridge::tests
           cargo +stable build -p cn --bin cn --features direct_edition
           python -I .github/scripts/ssr_mihomo_peer.py
+          python -I .github/scripts/snell_mihomo_peer.py

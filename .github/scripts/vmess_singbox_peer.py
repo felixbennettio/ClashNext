@@ -268,7 +268,7 @@ def exercise_udp(port, echo):
         assert client.recv(512) == header + b"udp pong"
 
 
-def run_case(binary, directory, mode, certificates):
+def run_case(binary, directory, mode, certificates, security):
     ca, cert, key = certificates
     transport = {"type": mode, "path": PATH, "host": SNI} if mode == "httpupgrade" else {
         "type": "ws", "path": PATH,
@@ -300,7 +300,7 @@ def run_case(binary, directory, mode, certificates):
             profile = {
                 "outbounds": [{
                     "type": "vmess", "tag": "edge", "server": LOOPBACK, "server_port": server_port,
-                    "uuid": USER, "security": "aes-128-gcm", "alter_id": 0,
+                    "uuid": USER, "security": security, "alter_id": 0,
                     "tls": {"enabled": True, "server_name": SNI}, **transport_config,
                 }],
                 "route": {"final": "edge"},
@@ -312,8 +312,8 @@ def run_case(binary, directory, mode, certificates):
             with run(command + ["--tls-ca-cert", str(ca)], cn_port) as port:
                 exercise_tcp(port, tcp_echo)
                 exercise_udp(port, udp_echo)
-            print(f"VMess {mode} TCP and UDP through Sing-box v{VERSION}: ok", flush=True)
-            if mode == "tls":
+            print(f"VMess {mode} {security} TCP and UDP through Sing-box v{VERSION}: ok", flush=True)
+            if mode == "tls" and security == "aes-128-gcm":
                 with run(command, cn_port) as port:
                     with socket.create_connection((LOOPBACK, port), timeout=TIMEOUT) as stream:
                         reply, _, _ = socks_request(stream, 1, target(tcp_echo.getsockname()[1]))
@@ -328,7 +328,8 @@ def main():
         binary = fetch_singbox(directory)
         certificates = issue_certificates(directory)
         for mode in ("tls", "ws", "httpupgrade"):
-            run_case(binary, directory, mode, certificates)
+            for security in ("aes-128-gcm", "chacha20-poly1305", "none", "auto"):
+                run_case(binary, directory, mode, certificates, security)
 
 
 if __name__ == "__main__":

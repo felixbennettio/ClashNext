@@ -14,6 +14,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo +stable test --workspace
+      - run: cargo +stable test -p cn-mesh --features direct_edition tail_control
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+          cache-dependency-path: tools/tail-control/go.sum
+      - run: go test -mod=readonly ./...
+        working-directory: tools/tail-control
       - name: Check Rust 1.82 with compatible dependency resolution
         env:
           CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback

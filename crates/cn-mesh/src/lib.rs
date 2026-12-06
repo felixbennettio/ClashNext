@@ -1,5 +1,6 @@
 mod obfs;
 pub mod session;
+pub mod tail_control;
 pub mod tail_routes;
 
 use boringtun::{

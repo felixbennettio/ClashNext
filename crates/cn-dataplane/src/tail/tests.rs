@@ -195,7 +195,13 @@ async fn encrypted_tcp_udp_close_on_filter_replacement_or_control_loss() {
                 .connect_tcp(target, async { Ok(OuterSocket::direct(socket)) })
                 .await
                 .unwrap();
-            let udp = tail.udp(ip("10.77.0.1")).await.unwrap();
+            let (udp_peer, remote) = tail.authorize(ip("10.77.0.1"), 17).unwrap();
+            let udp = udp_peer
+                .connect_udp(remote, async {
+                    panic!("expected the shared loopback actor")
+                })
+                .await
+                .unwrap();
             udp.send(b"through controlled WG").await.unwrap();
             let mut buf = [0; 64];
             let n = udp.recv(&mut buf).await.unwrap();

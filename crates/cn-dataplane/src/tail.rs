@@ -410,12 +410,26 @@ impl Tail {
             Ok((peer.clone(), remote))
         })
     }
-    pub(crate) async fn tcp(&self, target: TargetAddr<'_>) -> Result<BoxStream, DialFailure> {
+    pub(crate) async fn tcp(
+        &self,
+        target: TargetAddr<'_>,
+        routed_ip: Option<IpAddr>,
+    ) -> Result<BoxStream, DialFailure> {
         let (peer, remote) = self.authorize(target, 6)?;
+        if routed_ip.is_some_and(|ip| ip.to_canonical() != remote.ip()) {
+            return Err(denied());
+        }
         peer.connect_tcp(remote, outer(&peer)).await
     }
-    pub(crate) async fn udp(&self, target: TargetAddr<'_>) -> Result<TunnelUdp, DialFailure> {
+    pub(crate) async fn udp(
+        &self,
+        target: TargetAddr<'_>,
+        routed_ip: Option<IpAddr>,
+    ) -> Result<TunnelUdp, DialFailure> {
         let (peer, remote) = self.authorize(target, 17)?;
+        if routed_ip.is_some_and(|ip| ip.to_canonical() != remote.ip()) {
+            return Err(denied());
+        }
         peer.connect_udp(remote, outer(&peer)).await
     }
 }

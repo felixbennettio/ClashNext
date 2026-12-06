@@ -560,6 +560,8 @@ mod tests {
             (1, None, None),
             (2, Some("tls"), None),
             (3, Some("http"), Some("cover.example")),
+            (4, None, None),
+            (5, None, None),
         ] {
             let node = snell(version, false, mode, host);
             let proxy = mihomo_outbound(&node, "proxies[0]").unwrap();
@@ -645,7 +647,7 @@ mod tests {
         ).unwrap();
         let unused = OutboundNode {
             name: "unused".into(),
-            ..snell(5, false, None, None)
+            ..snell(6, false, None, None)
         };
         profile.nodes.push(unused);
         let roots = RootCertStore::empty();

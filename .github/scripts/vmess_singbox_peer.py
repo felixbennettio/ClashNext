@@ -160,9 +160,11 @@ def list_pending(output):
 
 
 @contextmanager
-def fallback_tls(cert, key):
+def fallback_tls(cert, key, *, tls_version=ssl.TLSVersion.TLSv1_3, disable_tickets=False):
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    tls.minimum_version = ssl.TLSVersion.TLSv1_3
+    tls.minimum_version = tls.maximum_version = tls_version
+    if disable_tickets:
+        tls.num_tickets = 0
     tls.set_alpn_protocols(["h2"])
     tls.load_cert_chain(cert, key)
     with socket.socket() as listener:

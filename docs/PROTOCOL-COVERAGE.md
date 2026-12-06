@@ -34,6 +34,8 @@ MASQUE CONNECT-UDP 使用经过证书验证的 HTTP/3。CONNECT-IP 复用这一�
 
 Juicity v0 使用经验证的 QUIC TLS 1.3 与 h3 ALPN。原生出站支持 TCP 和按目标分流的 UDP over QUIC stream，可选证书链 SHA-256 固定值。配置支持 Clash YAML 与官方格式的 `juicity://` 分享链接。运行时要求数字 IP 上游，可显式配置 SNI。原生 UDP 旁路和上游代理链暂未覆盖。
 
+NaiveProxy 原生出站在两个版本中均可用。支持 Sing-box 1.13 格式的 `type: naive`、用户名／密码和可选 `tls.server_name`。直连上游使用数字 IP，TLS 验证证书链、服务器名称和 `h2` ALPN。每个 TCP 目标使用单独的 HTTP/2 CONNECT 连接，协商填充类型 1（兼容旧版 `Padding` 响应头），双向各前八条记录带填充。Ubuntu 和 Windows CI 配置了独立 Sing-box v1.12.13 入站，检查配置往返、跨填充边界的收发、错误密码、证书名称不匹配和不受信证书时目标不可达。尚未覆盖 QUIC／HTTP/3、UDP-over-TCP、HTTP/1.1、无填充、其他填充模式、连接复用、Chromium TLS／HTTP 指纹、Clash／Surge 配置、官方 Caddy 对端和多跳互操作。
+
 直装版外部桥接支持 SSR TCP 和显式开启的 UDP。用 `cargo build -p cn --features direct_edition` 构建 CLI 后，通过 `cn proxy --profile profile.yaml --bridge-mihomo /path/to/mihomo` 显式选择 Mihomo v1.19.15。每个进入已编译策略的 SSR 节点使用独立进程和认证回环 SOCKS5。启用 UDP 时，同一子进程使用独立随机密钥的回环 AES-128-GCM 入口。配置经标准输入投递。出站要求数字 IP，保留 `cipher`、`protocol`、`obfs` 及其参数。SSR 上游 detour、自定义 socket 参数和桥接配置热重载待后续覆盖。
 
 Snell v4/v5 的 TCP 和常规 UDP 使用 Mihomo v1.19.34 的 v4 兼容传输。`udp: true` 默认使用 UDP over TCP。需要 v5 QUIC 中继时，为 QUIC 流量配置独立节点，在 Clash YAML 节点上同时指定 `version: 5`、`udp: true` 和 ClashNext 扩展 `udp-mode: quic`。例如：

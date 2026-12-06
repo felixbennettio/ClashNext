@@ -2200,14 +2200,18 @@ mod tests {
             assert!(import(bad).is_err(), "accepted {key}");
         }
         let profile = import(edge).unwrap();
-        assert_eq!(profile.nodes[2].engine_tier(), EngineTier::RustNative);
+        let edge_index = profile.nodes.iter().position(|n| n.name == "edge").unwrap();
+        assert_eq!(
+            profile.nodes[edge_index].engine_tier(),
+            EngineTier::RustNative
+        );
         for (udp, quic, padding) in [
             (true, false, true),
             (false, true, true),
             (false, false, false),
         ] {
             let mut edited = profile.clone();
-            let node = &mut edited.nodes[2];
+            let node = &mut edited.nodes[edge_index];
             node.udp = udp;
             let OutboundSettings::NaiveProxy {
                 quic: q,

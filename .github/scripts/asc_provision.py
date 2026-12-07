@@ -306,7 +306,7 @@ def cmd_write_p8(args: argparse.Namespace) -> int:
     pem_bytes = normalize_p8_pem(raw_secret)
     out_path = pathlib.Path(args.output)
     write_secret_file(out_path, pem_bytes)
-    print(f"Wrote validated ASC EC P-256 key to {out_path.name} (mode 0600)", flush=True)
+    print("Prepared ASC signing key", flush=True)
     return 0
 
 

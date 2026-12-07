@@ -1,20 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">ClashNext Inspector</string>
-    <string name="inspector_title">Profile inspector</string>
-    <string name="profile_hint">Choose a static Clash or Mihomo YAML profile up to %1$d MiB.</string>
-    <string name="open_yaml">Open YAML…</string>
-    <string name="no_profile">No profile selected</string>
-    <string name="checking_profile">Checking profile…</string>
-    <string name="unreadable_profile">Couldn’t read the selected file.</string>
-    <string name="empty_profile">The selected file is empty.</string>
-    <string name="oversized_profile">The selected file exceeds %1$d MiB.</string>
-    <string name="rejected_profile">The parser couldn’t load this as a supported Clash or Mihomo profile.</string>
-    <string name="native_unavailable">The native profile parser is unavailable.</string>
-    <string name="picker_unavailable">The system file picker is unavailable.</string>
-    <string name="parsed_profile">Profile parsed</string>
-    <string name="nodes">Nodes</string>
-    <string name="groups">Groups</string>
-    <string name="rules">Rules</string>
-    <string name="node_count_note">Node count excludes built-in DIRECT and REJECT.</string>
+    <string name="app_name">ClashNext Instrument</string>
 </resources>

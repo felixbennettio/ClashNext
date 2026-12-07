@@ -154,13 +154,17 @@ jobs:
         if: always()
         run: |
           set +x
+          cleanup_status=0
+          rm -f "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP"/signing_key.pem "$RUNNER_TEMP"/*.cer "$RUNNER_TEMP"/*.p12 || cleanup_status=1
+          if [[ -e "$RUNNER_TEMP/clashnext-signing.keychain-db" ]]; then
+            security delete-keychain "$RUNNER_TEMP/clashnext-signing.keychain-db" || cleanup_status=1
+          fi
           if [[ -f "$RUNNER_TEMP/previous-keychains" ]]; then
             previous=()
             while IFS= read -r path; do previous+=("$path"); done < <(sed -E 's/^ *"(.*)"$/\1/' "$RUNNER_TEMP/previous-keychains")
-            security list-keychains -d user -s "${previous[@]}"
+            security list-keychains -d user -s "${previous[@]}" || cleanup_status=1
           fi
-          security delete-keychain "$RUNNER_TEMP/clashnext-signing.keychain-db" 2>/dev/null || true
-          rm -f "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP"/signing_key.pem "$RUNNER_TEMP"/*.cer "$RUNNER_TEMP"/*.p12
+          exit "$cleanup_status"
 
   apple-testflight:
     name: iOS Store Edition Archive and TestFlight
@@ -319,16 +323,20 @@ jobs:
         if: always()
         run: |
           set +x
+          cleanup_status=0
+          rm -f "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP"/signing_key.pem "$RUNNER_TEMP"/*.cer || cleanup_status=1
+          if [[ -e "$RUNNER_TEMP/clashnext-signing.keychain-db" ]]; then
+            security delete-keychain "$RUNNER_TEMP/clashnext-signing.keychain-db" || cleanup_status=1
+          fi
           if [[ -f "$RUNNER_TEMP/installed_profiles.txt" ]]; then
             while IFS= read -r prof; do
-              [[ -n "$prof" ]] && rm -f "$prof"
+              if [[ -n "$prof" ]]; then rm -f "$prof" || cleanup_status=1; fi
             done < "$RUNNER_TEMP/installed_profiles.txt"
-            rm -f "$RUNNER_TEMP/installed_profiles.txt"
+            rm -f "$RUNNER_TEMP/installed_profiles.txt" || cleanup_status=1
           fi
           if [[ -f "$RUNNER_TEMP/previous-keychains" ]]; then
             previous=()
             while IFS= read -r path; do previous+=("$path"); done < <(sed -E 's/^ *"(.*)"$/\1/' "$RUNNER_TEMP/previous-keychains")
-            security list-keychains -d user -s "${previous[@]}"
+            security list-keychains -d user -s "${previous[@]}" || cleanup_status=1
           fi
-          security delete-keychain "$RUNNER_TEMP/clashnext-signing.keychain-db" 2>/dev/null || true
-          rm -f "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP"/signing_key.pem "$RUNNER_TEMP"/*.cer
+          exit "$cleanup_status"

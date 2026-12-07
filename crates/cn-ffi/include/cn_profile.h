@@ -10,6 +10,10 @@ extern "C" {
 #define CN_FORMAT_SURGE 1u
 #define CN_FORMAT_SINGBOX 2u
 
+#define CN_MODE_RULE 0u
+#define CN_MODE_GLOBAL 1u
+#define CN_MODE_DIRECT 2u
+
 #define CN_MAX_PROFILE_BYTES 8388608u
 
 /* Returns owned, NUL-terminated UTF-8 JSON for an offline inspection. Pass NULL/0
@@ -83,6 +87,9 @@ uint32_t cn_runtime_reload(
 );
 
 uint32_t cn_runtime_stats(const CNRuntimeHandle *handle, CNRuntimeStats *out);
+
+uint32_t cn_runtime_get_mode(const CNRuntimeHandle *handle, uint32_t *out_mode);
+uint32_t cn_runtime_set_mode(const CNRuntimeHandle *handle, uint32_t mode);
 
 /* Shrinks dynamic caches (such as Fake-IP mappings) under OS memory pressure. */
 uint32_t cn_runtime_memory_warning(const CNRuntimeHandle *handle, size_t *evicted_entries);

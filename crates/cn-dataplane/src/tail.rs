@@ -55,6 +55,7 @@ impl ProxyRuntime {
         profile: &IrProfile,
         helper: &Path,
         cnrb: Option<&Path>,
+        all_outbounds: bool,
         roots: RootCertStore,
     ) -> Result<Arc<Self>, RuntimeError> {
         if !helper.is_absolute() || !helper.is_file() || profile.allow_lan {
@@ -70,20 +71,21 @@ impl ProxyRuntime {
         };
         let mut prepared = None;
         // Validate the complete routing graph before sending any registration credentials.
-        let table = OutboundTable::compile_profile(profile, cnrb.is_some(), |node| {
-            if !matches!(node.settings, OutboundSettings::Tailscale { .. }) {
-                return crate::outbound::compile_node(node, &roots);
-            }
-            if prepared.is_some() {
-                return Err(ConfigError::new(
-                    "tail-control",
-                    "one routed tailnet per runtime is supported",
-                ));
-            }
-            let (tail, cfg, feed) = Tail::prepare(node, &profile.dns.tailscale_magic_domain)?;
-            prepared = Some((cfg, feed));
-            Ok(RouteAction::Tail(Arc::new(tail)))
-        })?;
+        let table =
+            OutboundTable::compile_profile(profile, all_outbounds || cnrb.is_some(), |node| {
+                if !matches!(node.settings, OutboundSettings::Tailscale { .. }) {
+                    return crate::outbound::compile_node(node, &roots);
+                }
+                if prepared.is_some() {
+                    return Err(ConfigError::new(
+                        "tail-control",
+                        "one routed tailnet per runtime is supported",
+                    ));
+                }
+                let (tail, cfg, feed) = Tail::prepare(node, &profile.dns.tailscale_magic_domain)?;
+                prepared = Some((cfg, feed));
+                Ok(RouteAction::Tail(Arc::new(tail)))
+            })?;
         let (cfg, feed) = prepared.ok_or_else(|| {
             ConfigError::new("tail-control", "profile has no routed Tailscale node")
         })?;
@@ -100,6 +102,8 @@ impl ProxyRuntime {
         ));
         let runtime = Self::new_with_roots(Arc::new(rules), Arc::new(table), roots);
         runtime.set_bootstrap_dns(bootstrap);
+        runtime.set_routing_mode(profile.mode);
+        runtime.lock_supervised_outbounds();
         Ok(runtime)
     }
 }

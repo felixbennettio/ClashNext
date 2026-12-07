@@ -45,8 +45,9 @@ jobs:
             symbols=$("$tools/llvm-nm" --defined-only --extern-only --format=just-symbols \
               "target/$target/release/libcn_ffi.a")
             for symbol in cn_profile_inspect_json cn_cnrb_query_json cn_json_free \
-              cn_runtime_open cn_runtime_select_group cn_runtime_reload \
-              cn_runtime_stats cn_runtime_memory_warning cn_runtime_exchange_ipv4_udp \
+              cn_runtime_open cn_runtime_select_group cn_runtime_get_mode \
+              cn_runtime_set_mode cn_runtime_reload cn_runtime_stats \
+              cn_runtime_memory_warning cn_runtime_exchange_ipv4_udp \
               cn_runtime_close cn_tun_open cn_tun_send_packet cn_tun_recv_packet \
               cn_tun_memory_warning cn_tun_close; do
               if ! grep -Fxq "$symbol" <<< "$symbols"; then

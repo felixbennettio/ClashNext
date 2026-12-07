@@ -1,6 +1,7 @@
-use crate::{parse_profile_by_format, MAX_BYTES};
+use crate::{parse_profile_by_format, CN_MODE_DIRECT, CN_MODE_GLOBAL, CN_MODE_RULE, MAX_BYTES};
 use cn_dataplane::{runtime::ProxyRuntime, udp::exchange_runtime, Limits, MixedServer};
 use cn_dns::configured::SharedDns;
+use cn_ir::model::RoutingMode;
 use std::{
     net::{Ipv4Addr, SocketAddr},
     panic::{catch_unwind, AssertUnwindSafe},
@@ -214,6 +215,46 @@ pub unsafe extern "C" fn cn_runtime_stats(
             rule_count: rules.header().rule_count,
         };
         unsafe { out.write(stats) };
+        0
+    }))
+    .unwrap_or(2)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn cn_runtime_get_mode(
+    handle: *const CNRuntimeHandle,
+    out_mode: *mut u32,
+) -> u32 {
+    if handle.is_null() || out_mode.is_null() {
+        return 1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let h = unsafe { &*handle };
+        let raw = match h.proxy_runtime.routing_mode() {
+            RoutingMode::Rule => CN_MODE_RULE,
+            RoutingMode::Global => CN_MODE_GLOBAL,
+            RoutingMode::Direct => CN_MODE_DIRECT,
+        };
+        unsafe { out_mode.write(raw) };
+        0
+    }))
+    .unwrap_or(2)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn cn_runtime_set_mode(handle: *const CNRuntimeHandle, mode: u32) -> u32 {
+    if handle.is_null() {
+        return 1;
+    }
+    let parsed = match mode {
+        CN_MODE_RULE => RoutingMode::Rule,
+        CN_MODE_GLOBAL => RoutingMode::Global,
+        CN_MODE_DIRECT => RoutingMode::Direct,
+        _ => return 1,
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        let h = unsafe { &*handle };
+        h.proxy_runtime.set_routing_mode(parsed);
         0
     }))
     .unwrap_or(2)

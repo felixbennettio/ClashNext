@@ -42,7 +42,13 @@ pub(crate) struct Args {
 
 pub(crate) fn live(runtime: &ProxyRuntime) -> Value {
     let pool = runtime.dns().map(|dns| dns.fake_pool_usage());
-    json!({"ok": true, "schema": 1, "fake_pool":pool, "active_connections":runtime.snapshot().active_connections})
+    json!({
+        "ok": true,
+        "schema": 1,
+        "mode": runtime.routing_mode(),
+        "fake_pool": pool,
+        "active_connections": runtime.snapshot().active_connections,
+    })
 }
 
 async fn read_control(addr: SocketAddr) -> Result<Value, &'static str> {

@@ -69,9 +69,18 @@ impl BridgeSupervisor {
         profile: &IrProfile,
         executable: &Path,
         cnrb_path: Option<&Path>,
+        all_outbounds: bool,
         roots: RootCertStore,
     ) -> Result<(Arc<ProxyRuntime>, Self), RuntimeError> {
-        Self::start(profile, executable, cnrb_path, roots, Engine::Mihomo).await
+        Self::start(
+            profile,
+            executable,
+            cnrb_path,
+            all_outbounds,
+            roots,
+            Engine::Mihomo,
+        )
+        .await
     }
 
     /// Starts one Xray v25.10.15 worker per routed VLESS node. Xray validates TLS
@@ -80,11 +89,13 @@ impl BridgeSupervisor {
         profile: &IrProfile,
         executable: &Path,
         cnrb_path: Option<&Path>,
+        all_outbounds: bool,
     ) -> Result<(Arc<ProxyRuntime>, Self), RuntimeError> {
         Self::start(
             profile,
             executable,
             cnrb_path,
+            all_outbounds,
             cn_dns::resolver::webpki_root_store(),
             Engine::Xray,
         )
@@ -95,6 +106,7 @@ impl BridgeSupervisor {
         profile: &IrProfile,
         executable: &Path,
         cnrb_path: Option<&Path>,
+        all_outbounds: bool,
         roots: RootCertStore,
         engine: Engine,
     ) -> Result<(Arc<ProxyRuntime>, Self), RuntimeError> {
@@ -113,7 +125,12 @@ impl BridgeSupervisor {
             Some(path) => RuleTable::mmap_cnrb(path, true)?,
             None => RuleTable::compile(&profile.rules)?,
         };
-        let (outbounds, pending) = prepare_workers(profile, &roots, cnrb_path.is_some(), engine)?;
+        let (outbounds, pending) = prepare_workers(
+            profile,
+            &roots,
+            all_outbounds || cnrb_path.is_some(),
+            engine,
+        )?;
         if pending.is_empty() && matches!(engine, Engine::Mihomo) {
             return Err(bridge_error("profile has no routed Mihomo bridge nodes").into());
         }
@@ -135,6 +152,8 @@ impl BridgeSupervisor {
         ));
         let runtime = ProxyRuntime::new_with_roots(Arc::new(rules), Arc::new(outbounds), roots);
         runtime.set_bootstrap_dns(bootstrap);
+        runtime.set_routing_mode(profile.mode);
+        runtime.lock_supervised_outbounds();
         Ok((runtime, supervisor))
     }
 

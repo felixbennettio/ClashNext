@@ -174,6 +174,18 @@ precondition(
         }
     } == 0
 )
+var rtMode: UInt32 = 99
+precondition(cn_runtime_get_mode(runtimeHandle, &rtMode) == 0 && rtMode == CN_MODE_RULE)
+precondition(cn_runtime_set_mode(runtimeHandle, CN_MODE_GLOBAL) == 0)
+precondition(cn_runtime_get_mode(runtimeHandle, &rtMode) == 0 && rtMode == CN_MODE_GLOBAL)
+precondition(cn_runtime_set_mode(runtimeHandle, CN_MODE_DIRECT) == 0)
+precondition(cn_runtime_get_mode(runtimeHandle, &rtMode) == 0 && rtMode == CN_MODE_DIRECT)
+precondition(cn_runtime_set_mode(runtimeHandle, 99) == 1)
+precondition(cn_runtime_get_mode(nil, &rtMode) == 1)
+precondition(cn_runtime_get_mode(runtimeHandle, nil) == 1)
+precondition(cn_runtime_set_mode(nil, CN_MODE_RULE) == 1)
+precondition(cn_runtime_set_mode(runtimeHandle, CN_MODE_RULE) == 0)
+precondition(cn_runtime_get_mode(runtimeHandle, &rtMode) == 0 && rtMode == CN_MODE_RULE)
 var rtStats = CNRuntimeStats()
 precondition(cn_runtime_stats(runtimeHandle, &rtStats) == 0)
 precondition(rtStats.rule_count == 2 && rtStats.active_connections == 0)

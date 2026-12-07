@@ -50,6 +50,16 @@ jobs:
           grep -Fq 'test linux_kernel_answers_fresh_echo ... ok' "$RUNNER_TEMP/kernel-result"
           sudo ip netns exec "$ns" wg show wg0 latest-handshakes | grep -Eq '[[:space:]][1-9][0-9]*$'
           sudo ip netns exec "$ns" sudo -u "$(id -un)" python3 -I .github/scripts/wg_proxy.py "$PWD/target/debug/cn" "$fixture"
+      - name: Verify Standard vs LoopbackSandbox DIRECT scope on isolated non-loopback unicast IP
+        shell: bash
+        run: |
+          set -euo pipefail
+          ns="cn-scope-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          sudo ip netns add "$ns"
+          trap 'sudo ip netns del "$ns"' EXIT
+          sudo ip -n "$ns" link set lo up
+          sudo ip -n "$ns" addr add 192.0.2.1/32 dev lo
+          sudo ip netns exec "$ns" sudo -u "$(id -un)" python3 -I .github/scripts/direct_scope_netns.py "$PWD/target/debug/cn"
       - name: Exchange packets with independent AmneziaWG
         run: bash .github/scripts/awg_interop.sh
       - run: cargo build -p cn --features direct_edition

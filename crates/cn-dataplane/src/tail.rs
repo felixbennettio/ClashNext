@@ -94,11 +94,13 @@ impl ProxyRuntime {
         // Publish the receiver once. All consumers then observe the original control channel directly.
         feed.set(updates)
             .map_err(|_| ConfigError::new("tail-control", "control already active"))?;
-        Ok(Self::new_with_roots(
-            Arc::new(rules),
-            Arc::new(table),
-            roots,
-        ))
+        let bootstrap = Arc::new(crate::bootstrap::BootstrapDns::from_dns_config(
+            &profile.dns,
+            &roots,
+        ));
+        let runtime = Self::new_with_roots(Arc::new(rules), Arc::new(table), roots);
+        runtime.set_bootstrap_dns(bootstrap);
+        Ok(runtime)
     }
 }
 
@@ -414,33 +416,38 @@ impl Tail {
         &self,
         target: TargetAddr<'_>,
         routed_ip: Option<IpAddr>,
+        protector: Option<&crate::bootstrap::SocketProtector>,
     ) -> Result<BoxStream, DialFailure> {
         let (peer, remote) = self.authorize(target, 6)?;
         if routed_ip.is_some_and(|ip| ip.to_canonical() != remote.ip()) {
             return Err(denied());
         }
-        peer.connect_tcp(remote, outer(&peer)).await
+        peer.connect_tcp(remote, outer(&peer, protector)).await
     }
     pub(crate) async fn udp(
         &self,
         target: TargetAddr<'_>,
         routed_ip: Option<IpAddr>,
+        protector: Option<&crate::bootstrap::SocketProtector>,
     ) -> Result<TunnelUdp, DialFailure> {
         let (peer, remote) = self.authorize(target, 17)?;
         if routed_ip.is_some_and(|ip| ip.to_canonical() != remote.ip()) {
             return Err(denied());
         }
-        peer.connect_udp(remote, outer(&peer)).await
+        peer.connect_udp(remote, outer(&peer, protector)).await
     }
 }
-async fn outer(peer: &WireGuardOutbound) -> Result<OuterSocket, DialFailure> {
+async fn outer(
+    peer: &WireGuardOutbound,
+    protector: Option<&crate::bootstrap::SocketProtector>,
+) -> Result<(OuterSocket, IpAddr), DialFailure> {
     let endpoint = peer
         .upstream_endpoint()
         .direct_socket_addr()
         .ok_or_else(denied)?;
-    crate::runtime::connect_udp(endpoint)
+    crate::runtime::connect_udp(endpoint, protector)
         .await
-        .map(OuterSocket::direct)
+        .map(|sock| (OuterSocket::direct(sock), endpoint.ip()))
         .map_err(|_| DialFailure::general())
 }
 pub(crate) fn in_zone(name: &str, suffix: &str) -> bool {

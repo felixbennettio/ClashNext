@@ -129,10 +129,13 @@ impl BridgeSupervisor {
                 return Err(error.into());
             }
         }
-        Ok((
-            ProxyRuntime::new_with_roots(Arc::new(rules), Arc::new(outbounds), roots),
-            supervisor,
-        ))
+        let bootstrap = Arc::new(crate::bootstrap::BootstrapDns::from_dns_config(
+            &profile.dns,
+            &roots,
+        ));
+        let runtime = ProxyRuntime::new_with_roots(Arc::new(rules), Arc::new(outbounds), roots);
+        runtime.set_bootstrap_dns(bootstrap);
+        Ok((runtime, supervisor))
     }
 
     async fn start_worker(
@@ -304,10 +307,18 @@ impl PendingWorker {
         let quic = matches!(node.settings, OutboundSettings::Snell { quic: true, .. });
         let mut worker = Self::reserve(outbound, if quic { None } else { udp_limit })
             .map_err(|_| ConfigError::new(&path, "cannot prepare Mihomo ingress"))?;
-        if let OutboundSettings::Snell { quic: true, psk, .. } = &node.settings {
-            let ip = node.server.parse().map_err(|_| ConfigError::new(path, "invalid Snell server IP"))?;
+        if let OutboundSettings::Snell {
+            quic: true, psk, ..
+        } = &node.settings
+        {
+            let ip = node
+                .server
+                .parse()
+                .map_err(|_| ConfigError::new(path, "invalid Snell server IP"))?;
             worker.ingress.snell_quic = Some(Arc::new(snell_quic::Upstream::new(
-                SocketAddr::new(ip, node.port), psk, worker.alive.subscribe(),
+                SocketAddr::new(ip, node.port),
+                psk,
+                worker.alive.subscribe(),
             )));
         }
         Ok(worker)
@@ -566,7 +577,10 @@ fn mihomo_outbound(node: &OutboundNode, path: &str) -> Result<serde_json::Value,
             quic,
         } => {
             if *quic && (*version != 5 || !node.udp) {
-                return Err(ConfigError::new(path, "QUIC relay requires version 5 and udp: true"));
+                return Err(ConfigError::new(
+                    path,
+                    "QUIC relay requires version 5 and udp: true",
+                ));
             }
             if psk.trim().is_empty() {
                 return Err(ConfigError::new(path, "Snell PSK must not be blank"));
@@ -664,6 +678,7 @@ mod tests {
     async fn oversize_snell_datagrams_fail_before_send() {
         let worker = PendingWorker::new(&snell(3, true, None, None)).unwrap();
         let (ss, _) = worker.ingress.udp_ingress().unwrap();
+        let ss_addr = ss.direct_endpoint().unwrap();
         let remote: SocketAddr = "[2001:db8::1]:53".parse().unwrap();
         let payload = vec![0; SNELL_MAX_UDP_PAYLOAD + 1];
         let target = crate::outbound::TargetAddr {
@@ -672,13 +687,13 @@ mod tests {
         };
         assert!(timeout(
             Duration::from_secs(1),
-            ss.exchange_udp_verified(target, &payload)
+            ss.exchange_udp_verified(ss_addr, None, target, &payload)
         )
         .await
         .unwrap()
         .is_err());
         assert!(ss
-            .open_udp_session(remote)
+            .open_udp_session(ss_addr, None, remote)
             .await
             .unwrap()
             .send(&payload)

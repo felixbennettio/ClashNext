@@ -97,7 +97,7 @@ def run_cn(binary, directory, server_port, password, ca=None, *, auth_field="aut
         }],
         "rules": ["MATCH,edge"],
     }), encoding="utf-8")
-    command = [str(binary), "proxy", "serve", "--profile", str(profile), "--listen", f"{LOOPBACK}:0"]
+    command = [str(binary), "proxy", "serve", "--sandbox-loopback", "--profile", str(profile), "--listen", f"{LOOPBACK}:0"]
     if ca is not None:
         command.extend(("--tls-ca-cert", str(ca)))
     return run(command, cn_port)

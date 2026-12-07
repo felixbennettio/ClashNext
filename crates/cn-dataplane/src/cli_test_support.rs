@@ -52,7 +52,7 @@ impl CliProxy {
         command
             .args(["proxy", "serve", "--listen", "127.0.0.1:0", "--profile"])
             .arg(profile)
-            .args(["--format", format])
+            .args(["--format", format, "--sandbox-loopback"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());

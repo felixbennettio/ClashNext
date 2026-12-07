@@ -1,15 +1,17 @@
 //! Native outbound connectors for HTTP/HTTPS CONNECT, Trojan, Shadowsocks AEAD, and VLESS,
 //! composable over direct TCP sockets or multi-hop `BoxStream` proxy chains (`dialer-proxy`).
 
+use crate::vision::{self, RecordIo, VisionStream, VisionTls};
 use crate::{
+    bootstrap::{bind_protected_udp, SocketProtector},
     map_connect_error,
     outbound::{ConfigError, DialFailure, TargetAddr, TargetHost},
     reality::RealityTls,
     shadowtls::ShadowTls,
-    vless_udp::{packet_addr_prefix, Framing as UdpFraming, VlessUdp},
     telemetry::FailureKind,
-    xhttp::XhttpConfig,
+    vless_udp::{packet_addr_prefix, Framing as UdpFraming, VlessUdp},
     ws::CompiledStreamTransport,
+    xhttp::XhttpConfig,
     Reply,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -37,7 +39,6 @@ use tokio::{
     net::{TcpStream, UdpSocket},
 };
 use tokio_rustls::TlsConnector;
-use crate::vision::{self, RecordIo, VisionStream, VisionTls};
 use uuid::Uuid;
 pub(crate) trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
@@ -80,6 +81,10 @@ impl EndpointHost {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpstreamEndpoint {
     Direct(SocketAddr),
+    DirectDomain {
+        domain: String,
+        port: u16,
+    },
     Detour {
         via: String,
         host: EndpointHost,
@@ -91,20 +96,25 @@ impl UpstreamEndpoint {
     pub fn direct_socket_addr(&self) -> Option<SocketAddr> {
         match self {
             Self::Direct(addr) => Some(*addr),
-            Self::Detour { .. } => None,
+            Self::DirectDomain { .. } | Self::Detour { .. } => None,
         }
+    }
+
+    pub fn is_direct(&self) -> bool {
+        matches!(self, Self::Direct(_) | Self::DirectDomain { .. })
     }
 
     pub(crate) fn host(&self) -> EndpointHost {
         match self {
             Self::Direct(addr) => EndpointHost::Ip(addr.ip()),
+            Self::DirectDomain { domain, .. } => EndpointHost::Domain(domain.clone()),
             Self::Detour { host, .. } => host.clone(),
         }
     }
 
     pub(crate) fn detour_target(&self) -> Option<(&str, TargetAddr<'_>)> {
         match self {
-            Self::Direct(_) => None,
+            Self::Direct(_) | Self::DirectDomain { .. } => None,
             Self::Detour { via, host, port } => Some((
                 via.as_str(),
                 TargetAddr {
@@ -127,7 +137,13 @@ pub(crate) fn parse_node_endpoint(
             "custom socket options on outbound nodes are not supported yet",
         ));
     }
-    parse_outbound_endpoint(&node.server, node.port, node.dialer_proxy.as_deref(), &prefix, proto_label)
+    parse_outbound_endpoint(
+        &node.server,
+        node.port,
+        node.dialer_proxy.as_deref(),
+        &prefix,
+        proto_label,
+    )
 }
 
 fn parse_outbound_endpoint(
@@ -135,7 +151,7 @@ fn parse_outbound_endpoint(
     port: u16,
     dialer_proxy: Option<&str>,
     prefix: &str,
-    proto_label: &'static str,
+    _proto_label: &'static str,
 ) -> Result<UpstreamEndpoint, ConfigError> {
     if port == 0 {
         return Err(ConfigError::new(
@@ -168,8 +184,9 @@ fn parse_outbound_endpoint(
         } else {
             if server.is_empty()
                 || server.len() > 255
-                || !server.bytes()
-                    .all(|b| b.is_ascii_graphic() && !matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
+                || !server.bytes().all(|b| {
+                    b.is_ascii_graphic() && !matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#')
+                })
             {
                 return Err(ConfigError::new(
                     format!("{prefix}.server"),
@@ -184,22 +201,56 @@ fn parse_outbound_endpoint(
             port,
         });
     }
-    let ip: IpAddr = server.parse().map_err(|_| {
-        ConfigError::new(
-            format!("{prefix}.server"),
-            match proto_label {
-                "SOCKS5" => "SOCKS5 upstream server must be a numeric IP address",
-                _ => "outbound server must be a numeric IP address",
-            },
-        )
-    })?;
-    if ip.is_unspecified() || ip.is_multicast() {
+    let parsed_ip = match server.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        Some(v6_raw) => v6_raw.parse::<Ipv6Addr>().map(IpAddr::V6),
+        None => server.parse::<IpAddr>(),
+    };
+    if let Ok(ip) = parsed_ip {
+        if ip.is_unspecified()
+            || ip.is_multicast()
+            || matches!(ip.to_canonical(), IpAddr::V4(v4) if v4.is_broadcast())
+        {
+            return Err(ConfigError::new(
+                format!("{prefix}.server"),
+                "invalid outbound endpoint",
+            ));
+        }
+        return Ok(UpstreamEndpoint::Direct(SocketAddr::new(ip, port)));
+    }
+    let Some(domain) = parse_strict_ascii_domain(server) else {
         return Err(ConfigError::new(
             format!("{prefix}.server"),
-            "invalid outbound endpoint",
+            "invalid outbound server host",
         ));
+    };
+    Ok(UpstreamEndpoint::DirectDomain { domain, port })
+}
+
+fn parse_strict_ascii_domain(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > 255 {
+        return None;
     }
-    Ok(UpstreamEndpoint::Direct(SocketAddr::new(ip, port)))
+    let name = raw.strip_suffix('.').unwrap_or(raw);
+    if name.is_empty() || name.len() > 253 {
+        return None;
+    }
+    let mut last_label = "";
+    for label in name.split('.') {
+        if !(1..=63).contains(&label.len())
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return None;
+        }
+        last_label = label;
+    }
+    if !last_label.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    Some(name.to_owned())
 }
 
 #[derive(Clone)]
@@ -261,8 +312,11 @@ impl CompiledTls {
             }
             None => match host {
                 EndpointHost::Ip(ip) => ServerName::IpAddress((*ip).into()),
-                EndpointHost::Domain(domain) => ServerName::try_from(domain.clone())
-                    .map_err(|_| ConfigError::new(format!("{prefix}.sni"), "invalid TLS server name"))?,
+                EndpointHost::Domain(domain) => {
+                    ServerName::try_from(domain.clone()).map_err(|_| {
+                        ConfigError::new(format!("{prefix}.sni"), "invalid TLS server name")
+                    })?
+                }
             },
         };
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -272,9 +326,9 @@ impl CompiledTls {
         } else {
             builder.with_safe_default_protocol_versions()
         }
-            .map_err(|_| ConfigError::new(&prefix, "invalid TLS protocol configuration"))?
-            .with_root_certificates(roots.clone())
-            .with_no_client_auth();
+        .map_err(|_| ConfigError::new(&prefix, "invalid TLS protocol configuration"))?
+        .with_root_certificates(roots.clone())
+        .with_no_client_auth();
         if let Some(required) = required_alpn {
             if !tls.alpn.is_empty() && !tls.alpn.iter().any(|value| value.as_bytes() == required) {
                 return Err(ConfigError::new(
@@ -411,10 +465,7 @@ impl HttpConnectUpstream {
                     || u.bytes().any(|b| b == b'\r' || b == b'\n')
                     || p.bytes().any(|b| b == b'\r' || b == b'\n')
                 {
-                    return Err(ConfigError::new(
-                        prefix,
-                        "invalid HTTP proxy credentials",
-                    ));
+                    return Err(ConfigError::new(prefix, "invalid HTTP proxy credentials"));
                 }
                 let encoded = BASE64.encode(format!("{u}:{p}"));
                 Some(format!("Proxy-Authorization: Basic {encoded}\r\n"))
@@ -733,7 +784,10 @@ impl TrojanUpstream {
             .await
             .map_err(|_| DialFailure::general())?;
         stream.flush().await.map_err(|_| DialFailure::general())?;
-        Ok(TrojanUdpSession { stream, target_wire })
+        Ok(TrojanUdpSession {
+            stream,
+            target_wire,
+        })
     }
 }
 
@@ -784,7 +838,12 @@ impl TrojanUdpSession {
         if let Some(expected) = expected_target {
             udp_reply_payload_offset(&addr[..start + len], Some(expected))?;
         }
-        let resp_len = usize::from(stream.read_u16().await.map_err(|_| DialFailure::general())?);
+        let resp_len = usize::from(
+            stream
+                .read_u16()
+                .await
+                .map_err(|_| DialFailure::general())?,
+        );
         let mut crlf = [0; 2];
         stream
             .read_exact(&mut crlf)
@@ -854,7 +913,11 @@ pub struct ShadowsocksUpstream {
 
 impl ShadowsocksUpstream {
     #[cfg(feature = "direct_edition")]
-    pub(crate) fn bridge_udp(address: SocketAddr, password: &[u8], udp_payload_limit: usize) -> Self {
+    pub(crate) fn bridge_udp(
+        address: SocketAddr,
+        password: &[u8],
+        udp_payload_limit: usize,
+    ) -> Self {
         let cipher = ShadowsocksCipher::Aes128Gcm;
         Self {
             endpoint: UpstreamEndpoint::Direct(address),
@@ -875,9 +938,12 @@ impl ShadowsocksUpstream {
     }
 
     pub(crate) fn supports_udp(&self) -> bool {
-        self.udp_enabled && self.endpoint.direct_socket_addr().is_some()
+        self.udp_enabled && self.endpoint.is_direct()
     }
-    pub(crate) fn from_node(node: &OutboundNode, roots: &RootCertStore) -> Result<Self, ConfigError> {
+    pub(crate) fn from_node(
+        node: &OutboundNode,
+        roots: &RootCertStore,
+    ) -> Result<Self, ConfigError> {
         let endpoint = parse_node_endpoint(node, "Shadowsocks")?;
         let prefix = format!("proxies[{}]", node.name);
         if node.tls.as_ref().is_some_and(|t| t.enabled) {
@@ -952,10 +1018,13 @@ impl ShadowsocksUpstream {
             Vec::with_capacity(salt_len + 2 + SS_TAG_LEN + addr_wire.len() + SS_TAG_LEN);
         init_frame.extend_from_slice(&client_salt);
         seal_ss_chunk(&write_key, &mut write_nonce, &addr_wire, &mut init_frame)?;
-        stream.write_all(&init_frame).await.map_err(|_| DialFailure {
-            reply: Reply::GeneralFailure,
-            kind: FailureKind::GeneralFailure,
-        })?;
+        stream
+            .write_all(&init_frame)
+            .await
+            .map_err(|_| DialFailure {
+                reply: Reply::GeneralFailure,
+                kind: FailureKind::GeneralFailure,
+            })?;
         stream.flush().await.map_err(|_| DialFailure {
             reply: Reply::GeneralFailure,
             kind: FailureKind::GeneralFailure,
@@ -1014,31 +1083,41 @@ impl ShadowsocksUpstream {
 
     pub(crate) async fn exchange_udp(
         &self,
+        server: SocketAddr,
+        protector: Option<&SocketProtector>,
         target: TargetAddr<'_>,
         payload: &[u8],
     ) -> Result<Vec<u8>, DialFailure> {
-        self.exchange_udp_impl(target, payload, false).await
+        self.exchange_udp_impl(server, protector, target, payload, false)
+            .await
     }
 
     pub(crate) async fn exchange_udp_verified(
         &self,
+        server: SocketAddr,
+        protector: Option<&SocketProtector>,
         target: TargetAddr<'_>,
         payload: &[u8],
     ) -> Result<Vec<u8>, DialFailure> {
-        self.exchange_udp_impl(target, payload, true).await
+        self.exchange_udp_impl(server, protector, target, payload, true)
+            .await
     }
 
     pub(crate) async fn open_udp_session(
         &self,
+        server: SocketAddr,
+        protector: Option<&SocketProtector>,
         target: SocketAddr,
     ) -> Result<ShadowsocksUdpSession, DialFailure> {
-        let server = self.udp_server_addr()?;
+        if !self.supports_udp() {
+            return Err(Self::udp_unsupported());
+        }
         let target_wire = encode_socks5_target(TargetAddr {
             host: TargetHost::Ip(target.ip()),
             port: target.port(),
         })?;
         Ok(ShadowsocksUdpSession {
-            socket: Self::connect_udp_socket(server).await?,
+            socket: Self::connect_udp_socket(server, protector).await?,
             upstream: self.clone(),
             target_wire,
             salts: parking_lot::Mutex::new(ShadowsocksUdpSalts::default()),
@@ -1047,14 +1126,18 @@ impl ShadowsocksUpstream {
 
     async fn exchange_udp_impl(
         &self,
+        server: SocketAddr,
+        protector: Option<&SocketProtector>,
         target: TargetAddr<'_>,
         payload: &[u8],
         verify_target: bool,
     ) -> Result<Vec<u8>, DialFailure> {
-        let server = self.udp_server_addr()?;
+        if !self.supports_udp() {
+            return Err(Self::udp_unsupported());
+        }
         let addr_wire = encode_socks5_target(target)?;
         let packet = self.encode_udp_packet(&addr_wire, payload)?;
-        let sock = Self::connect_udp_socket(server).await?;
+        let sock = Self::connect_udp_socket(server, protector).await?;
         sock.send(&packet).await.map_err(ss_udp_io_failure)?;
 
         let mut recv_buf = vec![0; UDP_BUFFER_LEN];
@@ -1064,14 +1147,9 @@ impl ShadowsocksUpstream {
             return Err(DialFailure::protocol());
         }
         let expected = verify_target.then_some(addr_wire.as_slice());
-        Ok(self.decode_udp_packet(&mut recv_buf[..n], expected)?.to_vec())
-    }
-
-    fn udp_server_addr(&self) -> Result<SocketAddr, DialFailure> {
-        self.endpoint
-            .direct_socket_addr()
-            .filter(|_| self.udp_enabled)
-            .ok_or_else(Self::udp_unsupported)
+        Ok(self
+            .decode_udp_packet(&mut recv_buf[..n], expected)?
+            .to_vec())
     }
 
     fn udp_unsupported() -> DialFailure {
@@ -1081,10 +1159,12 @@ impl ShadowsocksUpstream {
         }
     }
 
-    async fn connect_udp_socket(server: SocketAddr) -> Result<UdpSocket, DialFailure> {
-        let sock = UdpSocket::bind(bind_udp_matching(server))
-            .await
-            .map_err(ss_udp_io_failure)?;
+    async fn connect_udp_socket(
+        server: SocketAddr,
+        protector: Option<&SocketProtector>,
+    ) -> Result<UdpSocket, DialFailure> {
+        let sock =
+            bind_protected_udp(bind_udp_matching(server), protector).map_err(ss_udp_io_failure)?;
         sock.connect(server).await.map_err(ss_udp_io_failure)?;
         Ok(sock)
     }
@@ -1152,8 +1232,12 @@ pub(crate) struct ShadowsocksUdpSession {
 
 impl ShadowsocksUdpSession {
     pub(crate) async fn send(&self, payload: &[u8]) -> Result<(), DialFailure> {
-        let packet = self.upstream.encode_udp_packet(&self.target_wire, payload)?;
-        let salt = self.packet_salt(&packet).ok_or_else(DialFailure::protocol)?;
+        let packet = self
+            .upstream
+            .encode_udp_packet(&self.target_wire, payload)?;
+        let salt = self
+            .packet_salt(&packet)
+            .ok_or_else(DialFailure::protocol)?;
         {
             let mut salts = self.salts.lock();
             // Reserve before sending so a reflected packet cannot race the receive task.
@@ -1168,13 +1252,19 @@ impl ShadowsocksUdpSession {
         Ok(())
     }
 
-    pub(crate) async fn recv<'a>(&self, buf: &'a mut [u8]) -> Result<Option<&'a [u8]>, DialFailure> {
+    pub(crate) async fn recv<'a>(
+        &self,
+        buf: &'a mut [u8],
+    ) -> Result<Option<&'a [u8]>, DialFailure> {
         let n = self.socket.recv(buf).await.map_err(ss_udp_io_failure)?;
         let packet = &mut buf[..n];
         let Some(salt) = self.packet_salt(packet) else {
             return Ok(None);
         };
-        let Ok(payload) = self.upstream.decode_udp_packet(packet, Some(&self.target_wire)) else {
+        let Ok(payload) = self
+            .upstream
+            .decode_udp_packet(packet, Some(&self.target_wire))
+        else {
             return Ok(None);
         };
         // Only authenticated replies for this peer enter the receive window.
@@ -1326,8 +1416,12 @@ impl VlessUpstream {
         let tls = tls_opts
             .map(|opts| {
                 if opts.reality.is_some() {
-                    return RealityTls::from_opts(&node.name, opts, compiled_transport.required_alpn())
-                        .map(VlessTls::Reality);
+                    return RealityTls::from_opts(
+                        &node.name,
+                        opts,
+                        compiled_transport.required_alpn(),
+                    )
+                    .map(VlessTls::Reality);
                 }
                 CompiledTls::compile(
                     &node.name,
@@ -1341,7 +1435,12 @@ impl VlessUpstream {
             })
             .transpose()?;
         let download = match transport {
-            TransportOpts::Xhttp { host, path, download: Some(overrides), .. } => {
+            TransportOpts::Xhttp {
+                host,
+                path,
+                download: Some(overrides),
+                ..
+            } => {
                 let field = format!("{prefix}.xhttp-opts.download-settings");
                 let server = overrides.server.as_deref().unwrap_or(&node.server);
                 let endpoint = parse_outbound_endpoint(
@@ -1351,11 +1450,14 @@ impl VlessUpstream {
                     &field,
                     "VLESS",
                 )?;
-                let mut options = tls_opts.cloned().ok_or_else(|| {
-                    ConfigError::new(&field, "XHTTP download requires TLS")
-                })?;
+                let mut options = tls_opts
+                    .cloned()
+                    .ok_or_else(|| ConfigError::new(&field, "XHTTP download requires TLS"))?;
                 if overrides.tls == Some(false) {
-                    return Err(ConfigError::new(format!("{field}.tls"), "XHTTP download requires TLS"));
+                    return Err(ConfigError::new(
+                        format!("{field}.tls"),
+                        "XHTTP download requires TLS",
+                    ));
                 }
                 if let Some(name) = &overrides.sni {
                     options.sni = (!name.is_empty()).then(|| name.clone());
@@ -1374,9 +1476,15 @@ impl VlessUpstream {
                     RealityTls::from_opts(&node.name, &options, Some(b"h2")).map(VlessTls::Reality)
                 } else {
                     CompiledTls::from_opts_with_alpn(
-                        &node.name, &endpoint_host, &options, roots, Some(b"h2"),
-                    ).map(VlessTls::Standard)
-                }.map_err(|err| {
+                        &node.name,
+                        &endpoint_host,
+                        &options,
+                        roots,
+                        Some(b"h2"),
+                    )
+                    .map(VlessTls::Standard)
+                }
+                .map_err(|err| {
                     let suffix = err.path.strip_prefix(prefix.as_str()).unwrap_or("");
                     let suffix = suffix.strip_prefix(".tls").unwrap_or(suffix);
                     ConfigError::new(format!("{field}{suffix}"), err.reason)
@@ -1386,14 +1494,24 @@ impl VlessUpstream {
                     EndpointHost::Ip(ip) => ip.to_string(),
                     EndpointHost::Domain(domain) => domain.clone(),
                 };
-                let authority = overrides.host.as_deref().or(host.as_deref())
+                let authority = overrides
+                    .host
+                    .as_deref()
+                    .or(host.as_deref())
                     .filter(|host| !host.is_empty())
                     .or(options.sni.as_deref().filter(|name| !name.is_empty()))
                     .unwrap_or(&default_host);
                 let request = XhttpConfig::new_download(
-                    &node.name, authority, overrides.path.as_deref().unwrap_or(path), &overrides.headers,
+                    &node.name,
+                    authority,
+                    overrides.path.as_deref().unwrap_or(path),
+                    &overrides.headers,
                 )?;
-                Some(Box::new(VlessDownload { endpoint, tls, request }))
+                Some(Box::new(VlessDownload {
+                    endpoint,
+                    tls,
+                    request,
+                }))
             }
             _ => None,
         };
@@ -1416,7 +1534,8 @@ impl VlessUpstream {
         target: TargetAddr<'_>,
     ) -> Result<BoxStream, DialFailure> {
         let target_wire = encode_vless_target(target)?;
-        self.open_request(stream, download_stream, VLESS_CMD_TCP, &target_wire).await
+        self.open_request(stream, download_stream, VLESS_CMD_TCP, &target_wire)
+            .await
     }
 
     pub(crate) fn supports_udp(&self) -> bool {
@@ -1437,8 +1556,16 @@ impl VlessUpstream {
             return Err(DialFailure::protocol());
         }
         let (command, destination, framing) = match self.packet_encoding {
-            VlessPacketEncoding::Fixed => (VLESS_CMD_UDP, encode_vless_target(target)?, UdpFraming::Fixed),
-            VlessPacketEncoding::Xudp => (VLESS_CMD_MUX, Vec::new(), UdpFraming::Xudp(encode_vless_target(target)?)),
+            VlessPacketEncoding::Fixed => (
+                VLESS_CMD_UDP,
+                encode_vless_target(target)?,
+                UdpFraming::Fixed,
+            ),
+            VlessPacketEncoding::Xudp => (
+                VLESS_CMD_MUX,
+                Vec::new(),
+                UdpFraming::Xudp(encode_vless_target(target)?),
+            ),
             VlessPacketEncoding::PacketAddr => {
                 let prefix = packet_addr_prefix(target)?;
                 const PACKET_ADDR_HOST: &[u8] = b"sp.packet-addr.v2fly.arpa";
@@ -1447,7 +1574,9 @@ impl VlessUpstream {
                 (VLESS_CMD_UDP, destination, UdpFraming::PacketAddr(prefix))
             }
         };
-        let stream = self.open_request(stream, download_stream, command, &destination).await?;
+        let stream = self
+            .open_request(stream, download_stream, command, &destination)
+            .await?;
         Ok(VlessUdp::new(stream, framing))
     }
 
@@ -1478,7 +1607,9 @@ impl VlessUpstream {
                 Some(VlessTls::Reality(tls)) => VisionTls::Reality(tls.connect_io(io).await?),
                 None => return Err(DialFailure::protocol()),
             };
-            tls.write_all(&header).await.map_err(|_| DialFailure::general())?;
+            tls.write_all(&header)
+                .await
+                .map_err(|_| DialFailure::general())?;
             tls.flush().await.map_err(|_| DialFailure::general())?;
             return Ok(Box::new(VisionStream::new(
                 VlessStream::new(tls),
@@ -1500,7 +1631,9 @@ impl VlessUpstream {
                 let CompiledStreamTransport::Xhttp(config) = &self.transport else {
                     return Err(DialFailure::protocol());
                 };
-                config.wrap_split(stream, Some((&download.request, stream_down))).await?
+                config
+                    .wrap_split(stream, Some((&download.request, stream_down)))
+                    .await?
             }
             (None, None) => self.transport.wrap_stream(stream).await?,
             _ => return Err(DialFailure::protocol()),
@@ -1741,7 +1874,8 @@ pub(crate) fn derive_aead_key(
         .expand(&[b"ss-subkey"], HkdfOutLen(len))
         .expect("valid Shadowsocks HKDF length");
     let mut subkey = [0u8; 32];
-    okm.fill(&mut subkey[..len]).expect("fill Shadowsocks subkey");
+    okm.fill(&mut subkey[..len])
+        .expect("fill Shadowsocks subkey");
     let unbound =
         UnboundKey::new(cipher.algorithm(), &subkey[..len]).expect("valid AEAD key length");
     LessSafeKey::new(unbound)
@@ -1809,7 +1943,12 @@ pub(crate) async fn open_ss_chunk<R: AsyncRead + Unpin>(
     increment_nonce_le(nonce);
     let len_plain = key
         .open_in_place(n1, Aad::empty(), &mut len_buf)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Shadowsocks length tag mismatch"))?;
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Shadowsocks length tag mismatch",
+            )
+        })?;
     let payload_len = usize::from(u16::from_be_bytes([len_plain[0], len_plain[1]]) & 0x3fff);
     if payload_len == 0 {
         return Err(io::Error::new(
@@ -1823,7 +1962,12 @@ pub(crate) async fn open_ss_chunk<R: AsyncRead + Unpin>(
     increment_nonce_le(nonce);
     let plain = key
         .open_in_place(n2, Aad::empty(), &mut payload_buf)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Shadowsocks payload tag mismatch"))?;
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Shadowsocks payload tag mismatch",
+            )
+        })?;
     let plain_len = plain.len();
     payload_buf.truncate(plain_len);
     Ok(Some(payload_buf))
@@ -1882,7 +2026,10 @@ pub async fn accept_shadowsocks_echo_once(
 
 pub(crate) fn parse_socks5_target_slice(buf: &[u8]) -> io::Result<(String, u16, usize)> {
     let Some(&atyp) = buf.first() else {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "empty SS header"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty SS header",
+        ));
     };
     match atyp {
         ATYP_IPV4 if buf.len() >= 7 => {
@@ -1925,7 +2072,9 @@ pub(crate) fn udp_reply_payload_offset(
     expected_target: Option<&[u8]>,
 ) -> Result<usize, DialFailure> {
     if let Some(expected) = expected_target {
-        let actual = frame.get(..expected.len()).ok_or_else(DialFailure::protocol)?;
+        let actual = frame
+            .get(..expected.len())
+            .ok_or_else(DialFailure::protocol)?;
         let matches = if expected.first() == Some(&ATYP_DOMAIN) {
             // Keep the address type, encoded length, and binary port comparisons exact.
             let port_start = expected.len() - 2;
@@ -1935,7 +2084,9 @@ pub(crate) fn udp_reply_payload_offset(
         } else {
             actual == expected
         };
-        return matches.then_some(expected.len()).ok_or_else(DialFailure::protocol);
+        return matches
+            .then_some(expected.len())
+            .ok_or_else(DialFailure::protocol);
     }
     parse_socks5_target_slice(frame)
         .map(|(_, _, consumed)| consumed)
@@ -2101,8 +2252,9 @@ mod shadowsocks_udp_tests {
         timeout(Duration::from_secs(3), async {
             let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let cipher = ShadowsocksCipher::Aes128Gcm;
+            let relay_addr = relay.local_addr().unwrap();
             let upstream = ShadowsocksUpstream {
-                endpoint: UpstreamEndpoint::Direct(relay.local_addr().unwrap()),
+                endpoint: UpstreamEndpoint::Direct(relay_addr),
                 cipher,
                 master_key: Arc::from(evp_bytes_to_key(b"test-password", cipher.key_len())),
                 udp_enabled: true,
@@ -2110,7 +2262,10 @@ mod shadowsocks_udp_tests {
                 shadowtls: None,
             };
             let target = "192.0.2.1:51820".parse().unwrap();
-            let session = upstream.open_udp_session(target).await.unwrap();
+            let session = upstream
+                .open_udp_session(relay_addr, None, target)
+                .await
+                .unwrap();
             let mut buf = vec![0; UDP_BUFFER_LEN];
             let mut source = None;
             let mut previous_salt = None;
@@ -2136,11 +2291,15 @@ mod shadowsocks_udp_tests {
             let peer = source.unwrap();
             let mut wrong_target = session.target_wire.clone();
             *wrong_target.last_mut().unwrap() ^= 1;
-            let wrong = upstream.encode_udp_packet(&wrong_target, b"wrong port").unwrap();
+            let wrong = upstream
+                .encode_udp_packet(&wrong_target, b"wrong port")
+                .unwrap();
             relay.send_to(&wrong, peer).await.unwrap();
             assert!(session.recv(&mut buf).await.unwrap().is_none());
 
-            let reply = upstream.encode_udp_packet(&session.target_wire, b"reply").unwrap();
+            let reply = upstream
+                .encode_udp_packet(&session.target_wire, b"reply")
+                .unwrap();
             let mut tampered = reply.clone();
             *tampered.last_mut().unwrap() ^= 1;
             relay.send_to(&tampered, peer).await.unwrap();

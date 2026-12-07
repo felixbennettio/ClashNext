@@ -98,7 +98,7 @@ def run_case(binary, directory, ca, camouflage_port, echo, version, method, ss_p
     peer_path = directory / "shadowtls-peer.json"
     peer_path.write_text(json.dumps(peer), encoding="utf-8")
     profile_path = directory / "shadowtls-client.json"
-    command = [os.environ["CLASHNEXT_TEST_CN"], "proxy", "serve", "--listen", f"{LOOPBACK}:0",
+    command = [os.environ["CLASHNEXT_TEST_CN"], "proxy", "serve", "--sandbox-loopback", "--listen", f"{LOOPBACK}:0",
                "--format", "singbox" if version == 1 else "clash", "--profile", str(profile_path)]
     trusted = command + ["--tls-ca-cert", str(ca)]
 

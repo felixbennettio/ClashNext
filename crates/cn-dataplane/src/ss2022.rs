@@ -1,6 +1,7 @@
 //! Shadowsocks 2022 TCP and UDP outbound.
 
 use crate::{
+    bootstrap::{bind_protected_udp, SocketProtector},
     outbound::{ConfigError, DialFailure, TargetAddr, TargetHost},
     protocols::{
         bind_udp_matching, encode_socks5_target, parse_node_endpoint, BoxStream, UpstreamEndpoint,
@@ -80,7 +81,10 @@ pub(crate) struct Shadowsocks2022Upstream {
 }
 
 impl Shadowsocks2022Upstream {
-    pub(crate) fn from_node(node: &OutboundNode, roots: &rustls::RootCertStore) -> Result<Self, ConfigError> {
+    pub(crate) fn from_node(
+        node: &OutboundNode,
+        roots: &rustls::RootCertStore,
+    ) -> Result<Self, ConfigError> {
         let prefix = format!("proxies[{}]", node.name);
         let err = |field, reason| ConfigError::new(format!("{prefix}.{field}"), reason);
         let OutboundSettings::Shadowsocks {
@@ -93,7 +97,9 @@ impl Shadowsocks2022Upstream {
             return Err(err("type", "expected Shadowsocks outbound settings"));
         };
         let shadowtls = crate::shadowtls::ShadowTls::from_plugin(node, roots)?;
-        if node.tls.is_some() || (shadowtls.is_none() && (plugin.is_some() || !plugin_opts.is_empty())) {
+        if node.tls.is_some()
+            || (shadowtls.is_none() && (plugin.is_some() || !plugin_opts.is_empty()))
+        {
             return Err(err(
                 "transport",
                 "Shadowsocks 2022 supports only the native ShadowTLS plugin",
@@ -102,7 +108,7 @@ impl Shadowsocks2022Upstream {
         let method = cipher_kind(cipher)
             .ok_or_else(|| err("cipher", "unsupported Shadowsocks 2022 cipher"))?;
         let endpoint = parse_node_endpoint(node, "Shadowsocks 2022")?;
-        if node.udp && endpoint.direct_socket_addr().is_none() {
+        if node.udp && !endpoint.is_direct() {
             return Err(err(
                 "udp",
                 "Shadowsocks 2022 UDP requires a direct upstream endpoint",
@@ -204,19 +210,18 @@ impl Shadowsocks2022Upstream {
 
     pub(crate) async fn open_udp(
         &self,
+        peer: SocketAddr,
+        protector: Option<&SocketProtector>,
         target: TargetAddr<'_>,
     ) -> Result<Shadowsocks2022Udp, DialFailure> {
-        let peer = self
-            .endpoint
-            .direct_socket_addr()
-            .filter(|_| self.udp_enabled)
-            .ok_or(DialFailure {
+        if !self.udp_enabled || !self.endpoint.is_direct() {
+            return Err(DialFailure {
                 reply: Reply::CommandNotSupported,
                 kind: FailureKind::ProtocolError,
-            })?;
+            });
+        }
         let target = target_address(target)?;
-        let socket = UdpSocket::bind(bind_udp_matching(peer))
-            .await
+        let socket = bind_protected_udp(bind_udp_matching(peer), protector)
             .map_err(|_| DialFailure::general())?;
         socket
             .connect(peer)

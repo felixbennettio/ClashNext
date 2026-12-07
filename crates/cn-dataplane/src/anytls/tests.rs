@@ -2,7 +2,7 @@ use super::*;
 use crate::{cli_test_support::CliProxy, outbound::TargetHost};
 use cn_dns::test_pki::{issue_localhost_chain, TestCertChain};
 use cn_ir::clash::import_clash_yaml;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{server::TlsStream, TlsAcceptor};
 
 const NAME: &str = "anytls.peer.test";
@@ -101,9 +101,9 @@ async fn check_payload(stream: &mut TlsStream<TcpStream>, id: u32, expected: &[u
 async fn reuses_tls_session_and_applies_padding_updates_to_new_connections() {
     timeout(Duration::from_secs(15), async {
         let listener = listener().await;
-        let port = listener.local_addr().unwrap().port();
+        let addr = listener.local_addr().unwrap();
         let chain = issue_localhost_chain(NAME, [39; 32], [51; 32]);
-        let profile = import_clash_yaml(&profile(port, PASSWORD)).unwrap();
+        let profile = import_clash_yaml(&profile(addr.port(), PASSWORD)).unwrap();
         let upstream =
             AnyTlsUpstream::from_node(profile.find_node("edge").unwrap(), &chain.root_store())
                 .unwrap();
@@ -149,7 +149,7 @@ async fn reuses_tls_session_and_applies_padding_updates_to_new_connections() {
         };
         let client = async {
             for id in [1, 2] {
-                let mut stream = upstream.connect(TARGET).await.unwrap();
+                let mut stream = upstream.connect(&[addr], None, TARGET).await.unwrap();
                 let mut pong = [0; 4];
                 stream.write_all(b"ping").await.unwrap();
                 stream.read_exact(&mut pong).await.unwrap();
@@ -172,7 +172,7 @@ async fn reuses_tls_session_and_applies_padding_updates_to_new_connections() {
                 }
                 tokio::task::yield_now().await;
             }
-            let mut stream = upstream.connect(TARGET).await.unwrap();
+            let mut stream = upstream.connect(&[addr], None, TARGET).await.unwrap();
             assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
         };
         tokio::join!(peer, client);
@@ -185,9 +185,9 @@ async fn reuses_tls_session_and_applies_padding_updates_to_new_connections() {
 async fn rejects_untrusted_tls_and_bad_auth_or_refused_stream() {
     timeout(Duration::from_secs(15), async {
         let listener = listener().await;
-        let port = listener.local_addr().unwrap().port();
+        let addr = listener.local_addr().unwrap();
         let chain = issue_localhost_chain(NAME, [40; 32], [52; 32]);
-        let node = |password| import_clash_yaml(&profile(port, password)).unwrap();
+        let node = |password| import_clash_yaml(&profile(addr.port(), password)).unwrap();
         let untrusted = node(PASSWORD);
         let rejected = node("wrong-password");
         let untrusted = AnyTlsUpstream::from_node(
@@ -215,9 +215,9 @@ async fn rejects_untrusted_tls_and_bad_auth_or_refused_stream() {
             reply(&mut stream, 7, 1, b"destination denied").await;
         };
         let client = async {
-            assert!(untrusted.connect(TARGET).await.is_err());
-            assert!(rejected.connect(TARGET).await.is_err());
-            assert!(rejected.connect(TARGET).await.is_err());
+            assert!(untrusted.connect(&[addr], None, TARGET).await.is_err());
+            assert!(rejected.connect(&[addr], None, TARGET).await.is_err());
+            assert!(rejected.connect(&[addr], None, TARGET).await.is_err());
         };
         tokio::join!(peer, client);
     })

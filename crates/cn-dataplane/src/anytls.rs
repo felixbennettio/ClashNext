@@ -1,4 +1,5 @@
 use crate::{
+    bootstrap::{connect_happy_eyeballs, SocketProtector},
     outbound::{ConfigError, DialFailure, TargetAddr},
     protocols::{
         encode_socks5_target, parse_node_endpoint, BoxStream, CompiledTls, UpstreamEndpoint,
@@ -25,7 +26,6 @@ use std::{
 };
 use tokio::{
     io::{self as tokio_io, AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
-    net::TcpStream,
     sync::{mpsc, oneshot, Mutex as AsyncMutex},
     time::{sleep, timeout},
 };
@@ -57,7 +57,6 @@ const DEFAULT_PADDING: &str = concat!(
 #[derive(Clone)]
 pub(crate) struct AnyTlsUpstream {
     endpoint: UpstreamEndpoint,
-    socket: SocketAddr,
     tls: CompiledTls,
     auth: [u8; 32],
     udp: bool,
@@ -90,9 +89,6 @@ impl AnyTlsUpstream {
             return Err(ConfigError::new(&prefix, "AnyTLS requires a password"));
         }
         let endpoint = parse_node_endpoint(node, "AnyTLS")?;
-        let socket = endpoint.direct_socket_addr().ok_or_else(|| {
-            ConfigError::new(&prefix, "AnyTLS requires a numeric upstream endpoint")
-        })?;
         let opts = node
             .tls
             .as_ref()
@@ -120,7 +116,6 @@ impl AnyTlsUpstream {
         };
         Ok(Self {
             endpoint,
-            socket,
             tls,
             auth: Sha256::digest(password.as_bytes()).into(),
             udp: node.udp,
@@ -146,11 +141,22 @@ impl AnyTlsUpstream {
         self.udp
     }
 
-    pub(crate) async fn connect(&self, target: TargetAddr<'_>) -> Result<BoxStream, DialFailure> {
-        self.open(encode_socks5_target(target)?, &[]).await
+    pub(crate) async fn connect(
+        &self,
+        addrs: &[SocketAddr],
+        protector: Option<&SocketProtector>,
+        target: TargetAddr<'_>,
+    ) -> Result<BoxStream, DialFailure> {
+        self.open(addrs, protector, encode_socks5_target(target)?, &[])
+            .await
     }
 
-    pub(crate) async fn open_udp(&self, target: TargetAddr<'_>) -> Result<AnyTlsUdp, DialFailure> {
+    pub(crate) async fn open_udp(
+        &self,
+        addrs: &[SocketAddr],
+        protector: Option<&SocketProtector>,
+        target: TargetAddr<'_>,
+    ) -> Result<AnyTlsUdp, DialFailure> {
         if !self.udp {
             return Err(DialFailure {
                 reply: Reply::CommandNotSupported,
@@ -162,7 +168,8 @@ impl AnyTlsUpstream {
         destination.extend_from_slice(&[0, 0]);
         let mut request = vec![1]; // Connected UDP-over-TCP v2.
         request.extend(encode_socks5_target(target)?);
-        let (reader, writer) = tokio_io::split(self.open(destination, &request).await?);
+        let (reader, writer) =
+            tokio_io::split(self.open(addrs, protector, destination, &request).await?);
         Ok(AnyTlsUdp {
             reader: AsyncMutex::new(DatagramReader {
                 reader,
@@ -175,19 +182,25 @@ impl AnyTlsUpstream {
         })
     }
 
-    async fn open(&self, target: Vec<u8>, initial: &[u8]) -> Result<BoxStream, DialFailure> {
+    async fn open(
+        &self,
+        addrs: &[SocketAddr],
+        protector: Option<&SocketProtector>,
+        target: Vec<u8>,
+        initial: &[u8],
+    ) -> Result<BoxStream, DialFailure> {
         let opened = async {
             let pooled = self.pool.take().await;
             let reused = pooled.is_some();
             let mut session = match pooled {
                 Some(session) => session,
-                None => self.dial().await?,
+                None => self.dial(addrs, protector).await?,
             };
             let id = match session.open(&self.pool, &target, initial).await {
                 Err(error) if reused && is_transport_closed(error.kind()) => {
                     // Only the destination has been sent. No application data is replayed.
                     drop(session);
-                    session = self.dial().await?;
+                    session = self.dial(addrs, protector).await?;
                     session.open(&self.pool, &target, initial).await
                 }
                 result => result,
@@ -210,8 +223,12 @@ impl AnyTlsUpstream {
             }))
     }
 
-    async fn dial(&self) -> Result<Session, DialFailure> {
-        let tcp = TcpStream::connect(self.socket)
+    async fn dial(
+        &self,
+        addrs: &[SocketAddr],
+        protector: Option<&SocketProtector>,
+    ) -> Result<Session, DialFailure> {
+        let tcp = connect_happy_eyeballs(addrs, protector)
             .await
             .map_err(|_| DialFailure::general())?;
         let mut tls = self.tls.wrap_stream(Box::new(tcp)).await?;

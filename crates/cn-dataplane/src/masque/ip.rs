@@ -5,6 +5,7 @@ use super::{
     HANDSHAKE_TIMEOUT,
 };
 use crate::{
+    bootstrap::SocketProtector,
     outbound::DialFailure,
     protocols::BoxStream,
     telemetry::FailureKind,
@@ -28,25 +29,31 @@ const UDP: u8 = 17;
 impl MasqueUpstream {
     pub(crate) async fn connect_ip_tcp(
         &self,
+        remote: SocketAddr,
+        protector: Option<&SocketProtector>,
         target: SocketAddr,
     ) -> Result<BoxStream, DialFailure> {
-        let tunnel = self.open_ip(target, TCP).await?;
+        let tunnel = self.open_ip(remote, protector, target, TCP).await?;
         IpStack::open_masque_tcp(tunnel, target).await
     }
 
     pub(crate) async fn connect_ip_udp(
         &self,
+        remote: SocketAddr,
+        protector: Option<&SocketProtector>,
         target: SocketAddr,
     ) -> Result<TunnelUdp, DialFailure> {
         if !self.udp_enabled {
             return Err(denied());
         }
-        let tunnel = self.open_ip(target, UDP).await?;
+        let tunnel = self.open_ip(remote, protector, target, UDP).await?;
         IpStack::open_masque_udp(tunnel, target).await
     }
 
     async fn open_ip(
         &self,
+        remote: SocketAddr,
+        protector: Option<&SocketProtector>,
         target: SocketAddr,
         protocol: u8,
     ) -> Result<ConnectIpTunnel, DialFailure> {
@@ -56,7 +63,9 @@ impl MasqueUpstream {
         let uri = expand_uri(&self.template, Some((target.ip(), protocol)))
             .ok_or_else(DialFailure::protocol)?;
         timeout(HANDSHAKE_TIMEOUT, async {
-            let channel = self.connect(uri, Protocol::CONNECT_IP).await?;
+            let channel = self
+                .connect(remote, protector, uri, Protocol::CONNECT_IP)
+                .await?;
             ConnectIpTunnel::negotiate(channel, target, protocol).await
         })
         .await

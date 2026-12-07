@@ -29,7 +29,7 @@ def client(directory, binary, upstream, routed_port, user):
                      "port": upstream, "uuid": user, "network": "tcp", "udp": False}],
         "rules": [f"DST-PORT,{routed_port},edge", f"IP-CIDR,{LOOPBACK}/32,DIRECT,no-resolve", "MATCH,REJECT"],
     }), encoding="utf-8")
-    command = [os.environ["CLASHNEXT_TEST_CN"], "proxy", "serve", "--profile", str(profile),
+    command = [os.environ["CLASHNEXT_TEST_CN"], "proxy", "serve", "--sandbox-loopback", "--profile", str(profile),
                "--listen", f"{LOOPBACK}:0", "--bridge-xray", str(binary)]
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
     with subprocess.Popen(command, stdout=subprocess.PIPE, text=True,

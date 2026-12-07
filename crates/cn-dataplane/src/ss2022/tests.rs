@@ -179,18 +179,15 @@ async fn native_udp_drops_replayed_authenticated_packets() {
             let method = cipher_kind(name).unwrap();
             let key = vec![21; method.key_len()];
             let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let profile = cn_ir::clash::import_clash_yaml(&yaml(
-                name,
-                peer.local_addr().unwrap().port(),
-                &key,
-            ))
-            .unwrap();
+            let peer_addr = peer.local_addr().unwrap();
+            let profile =
+                cn_ir::clash::import_clash_yaml(&yaml(name, peer_addr.port(), &key)).unwrap();
             let upstream = Shadowsocks2022Upstream::from_node(
                 profile.find_node("edge").unwrap(),
                 &rustls::RootCertStore::empty(),
             )
             .unwrap();
-            let flow = upstream.open_udp(TARGET).await.unwrap();
+            let flow = upstream.open_udp(peer_addr, None, TARGET).await.unwrap();
             let client = async {
                 flow.send(b"udp ping").await.unwrap();
                 assert_eq!(flow.recv().await.unwrap(), b"udp pong");

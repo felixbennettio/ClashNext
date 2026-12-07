@@ -1,8 +1,10 @@
 //! TUIC v4 and v5 over QUIC with verified TLS and bounded UDP associations.
 
 use crate::{
+    bootstrap::SocketProtector,
     outbound::{ConfigError, DialFailure, TargetAddr, TargetHost},
     protocols::{bind_udp_matching, parse_node_endpoint, BoxStream, UpstreamEndpoint},
+    quic_obfs::quinn_client_endpoint,
     telemetry::FailureKind,
     Reply,
 };
@@ -254,7 +256,11 @@ impl TuicUpstream {
         self.udp.is_some()
     }
 
-    async fn session(&self) -> Result<Arc<Session>, DialFailure> {
+    async fn session(
+        &self,
+        remote: SocketAddr,
+        protector: Option<&SocketProtector>,
+    ) -> Result<Arc<Session>, DialFailure> {
         timeout(COMMAND_TIMEOUT, async {
             let mut slot = self.session.lock().await;
             if let Some(session) = slot.as_ref() {
@@ -264,12 +270,8 @@ impl TuicUpstream {
                     return Ok(session.clone());
                 }
             }
-            let remote = self
-                .endpoint
-                .direct_socket_addr()
-                .ok_or_else(DialFailure::protocol)?;
-            let endpoint =
-                Endpoint::client(bind_udp_matching(remote)).map_err(|_| DialFailure::general())?;
+            let endpoint = quinn_client_endpoint(bind_udp_matching(remote), protector)
+                .map_err(|_| DialFailure::general())?;
             let connection = endpoint
                 .connect_with(self.config.clone(), remote, &self.server_name)
                 .map_err(|_| DialFailure::general())?
@@ -284,9 +286,14 @@ impl TuicUpstream {
         .map_err(|_| timed_out())?
     }
 
-    pub(crate) async fn connect(&self, target: TargetAddr<'_>) -> Result<BoxStream, DialFailure> {
+    pub(crate) async fn connect(
+        &self,
+        remote: SocketAddr,
+        protector: Option<&SocketProtector>,
+        target: TargetAddr<'_>,
+    ) -> Result<BoxStream, DialFailure> {
         let target = Address::from_target(target)?;
-        let session = self.session().await?;
+        let session = self.session(remote, protector).await?;
         timeout(COMMAND_TIMEOUT, async {
             let version = self.auth.version();
             let mut header = BytesMut::from(&[version, CONNECT][..]);
@@ -322,13 +329,18 @@ impl TuicUpstream {
         .map_err(|_| timed_out())?
     }
 
-    pub(crate) async fn open_udp(&self, target: TargetAddr<'_>) -> Result<TuicUdp, DialFailure> {
+    pub(crate) async fn open_udp(
+        &self,
+        remote: SocketAddr,
+        protector: Option<&SocketProtector>,
+        target: TargetAddr<'_>,
+    ) -> Result<TuicUdp, DialFailure> {
         let mode = self.udp.ok_or(DialFailure {
             reply: Reply::CommandNotSupported,
             kind: FailureKind::ProtocolError,
         })?;
         let destination = Address::from_target(target)?;
-        let session = self.session().await?;
+        let session = self.session(remote, protector).await?;
         if mode == UdpMode::Datagram && session.connection.max_datagram_size().is_none() {
             return Err(DialFailure::protocol());
         }

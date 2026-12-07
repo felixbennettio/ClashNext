@@ -2,12 +2,14 @@
 
 use crate::{
     anytls::AnyTlsUdp,
+    bootstrap::{
+        bind_protected_udp, connect_happy_eyeballs, BootstrapDns, NetworkScope, SocketProtector,
+    },
     hysteria1::Hysteria1Udp,
     hysteria2::Hysteria2Udp,
-    masque::MasqueUdp,
     juicity::JuicityUdp,
-    tuic::TuicUdp,
     map_connect_error,
+    masque::MasqueUdp,
     outbound::{
         hash_target_addr, ConfigError, DialFailure, OutboundTable, RouteAction, SelectionError,
         Socks5UdpSession, TargetAddr, TargetHost, MAX_CHAIN_HOPS,
@@ -22,6 +24,7 @@ use crate::{
         ConnectionSnapshot, FailureKind, NodeLease, SessionGuard, Telemetry, TelemetrySnapshot,
         TrafficWindowSnapshot,
     },
+    tuic::TuicUdp,
     vless_udp::VlessUdp,
     vmess::VmessUdp,
     wg_outbound::{OuterSocket, TunnelUdp},
@@ -30,7 +33,9 @@ use crate::{
 use arc_swap::ArcSwap;
 use cn_dns::{configured::SharedDns, resolver::webpki_root_store};
 use cn_ir::model::{IrProfile, RuleType};
-use cn_rules::{cnrb::LoadError as CnrbLoadError, CompileError as RuleCompileError, Decision, Query, RuleTable};
+use cn_rules::{
+    cnrb::LoadError as CnrbLoadError, CompileError as RuleCompileError, Decision, Query, RuleTable,
+};
 use parking_lot::RwLock;
 use rustls::RootCertStore;
 use std::{
@@ -49,7 +54,7 @@ use std::{
 use thiserror::Error;
 use tokio::{
     io::{self as tokio_io, AsyncReadExt},
-    net::{TcpStream, UdpSocket},
+    net::UdpSocket,
     sync::mpsc,
     time::timeout,
 };
@@ -115,6 +120,8 @@ pub(crate) enum UdpFlowTransport {
     Socks5(Socks5UdpSession),
     Shadowsocks {
         upstream: ShadowsocksUpstream,
+        server_addr: SocketAddr,
+        protector: Option<SocketProtector>,
         host: Host,
         port: u16,
     },
@@ -143,7 +150,9 @@ impl ProxyUdpSession {
     pub(crate) async fn send(&self, payload: &[u8]) -> Result<(), DialFailure> {
         match self {
             #[cfg(feature = "direct_edition")]
-            Self::Bridge(session, alive) => crate::bridge::while_worker_alive(alive, session.send(payload)).await,
+            Self::Bridge(session, alive) => {
+                crate::bridge::while_worker_alive(alive, session.send(payload)).await
+            }
             #[cfg(feature = "direct_edition")]
             Self::SnellQuic(session) => session.send(payload).await,
             Self::Vmess(session) => session.send(payload).await,
@@ -161,14 +170,17 @@ impl ProxyUdpSession {
     pub(crate) async fn recv(&self) -> Result<Vec<u8>, DialFailure> {
         match self {
             #[cfg(feature = "direct_edition")]
-            Self::Bridge(session, alive) => crate::bridge::while_worker_alive(alive, async {
-                let mut buf = vec![0; UDP_BUFFER_LEN];
-                loop {
-                    if let Some(payload) = session.recv(&mut buf).await? {
-                        return Ok(payload.to_vec());
+            Self::Bridge(session, alive) => {
+                crate::bridge::while_worker_alive(alive, async {
+                    let mut buf = vec![0; UDP_BUFFER_LEN];
+                    loop {
+                        if let Some(payload) = session.recv(&mut buf).await? {
+                            return Ok(payload.to_vec());
+                        }
                     }
-                }
-            }).await,
+                })
+                .await
+            }
             #[cfg(feature = "direct_edition")]
             Self::SnellQuic(session) => session.recv().await,
             Self::Vmess(session) => session.recv().await,
@@ -207,6 +219,9 @@ pub struct ProxyRuntime {
     policy: ArcSwap<CompiledPolicy>,
     selections: RwLock<BTreeMap<String, String>>,
     dns: RwLock<Option<SharedDns>>,
+    bootstrap: RwLock<Arc<BootstrapDns>>,
+    scope: RwLock<NetworkScope>,
+    protector: RwLock<Option<SocketProtector>>,
     tls_roots: RwLock<RootCertStore>,
     telemetry: Arc<Telemetry>,
     listener_addr: RwLock<Option<SocketAddr>>,
@@ -230,12 +245,39 @@ impl ProxyRuntime {
             policy: ArcSwap::from_pointee(CompiledPolicy::new(rules, outbounds)),
             selections: RwLock::new(selections),
             dns: RwLock::new(None),
+            bootstrap: RwLock::new(Arc::new(BootstrapDns::empty())),
+            scope: RwLock::new(NetworkScope::Standard),
+            protector: RwLock::new(None),
             tls_roots: RwLock::new(roots),
             telemetry,
             listener_addr: RwLock::new(None),
             sniff_enabled: AtomicBool::new(false),
             signed_rule_source: AtomicBool::new(false),
         })
+    }
+
+    pub fn set_network_scope(&self, scope: NetworkScope) {
+        *self.scope.write() = scope;
+    }
+
+    pub fn network_scope(&self) -> NetworkScope {
+        *self.scope.read()
+    }
+
+    pub fn set_socket_protector(&self, protector: Option<SocketProtector>) {
+        *self.protector.write() = protector;
+    }
+
+    pub fn socket_protector(&self) -> Option<SocketProtector> {
+        self.protector.read().clone()
+    }
+
+    pub fn bootstrap_dns(&self) -> Arc<BootstrapDns> {
+        Arc::clone(&self.bootstrap.read())
+    }
+
+    pub(crate) fn set_bootstrap_dns(&self, bootstrap: Arc<BootstrapDns>) {
+        *self.bootstrap.write() = bootstrap;
     }
 
     pub fn from_profile(profile: &IrProfile) -> Result<Arc<Self>, RuntimeError> {
@@ -254,7 +296,10 @@ impl ProxyRuntime {
         }
         let rules = Arc::new(RuleTable::compile(&profile.rules)?);
         let outbounds = Arc::new(OutboundTable::from_profile_with_roots(profile, &roots)?);
-        Ok(Self::new_with_roots(rules, outbounds, roots))
+        let bootstrap = Arc::new(BootstrapDns::from_dns_config(&profile.dns, &roots));
+        let runtime = Self::new_with_roots(rules, outbounds, roots);
+        runtime.set_bootstrap_dns(bootstrap);
+        Ok(runtime)
     }
 
     /// Builds a runtime whose rule table is backed directly by a memory-mapped
@@ -294,7 +339,10 @@ impl ProxyRuntime {
             profile, &roots,
         )?);
         Self::validate_rule_targets(&rules, &outbounds)?;
-        Ok(Self::new_with_roots(Arc::new(rules), outbounds, roots))
+        let bootstrap = Arc::new(BootstrapDns::from_dns_config(&profile.dns, &roots));
+        let runtime = Self::new_with_roots(Arc::new(rules), outbounds, roots);
+        runtime.set_bootstrap_dns(bootstrap);
+        Ok(runtime)
     }
 
     fn validate_rule_targets(
@@ -319,7 +367,9 @@ impl ProxyRuntime {
 
     fn allow_profile_reload(&self) -> Result<(), RuntimeError> {
         if self.signed_rule_source.load(Ordering::Acquire) {
-            return Err(ConfigError::new("rules", "profile reload would replace signed rules").into());
+            return Err(
+                ConfigError::new("rules", "profile reload would replace signed rules").into(),
+            );
         }
         Ok(())
     }
@@ -431,6 +481,10 @@ impl ProxyRuntime {
             outbounds.ensure_not_listener(bound)?;
         }
         self.telemetry.ensure_nodes(outbounds.proxy_node_names());
+        let next_bootstrap = {
+            let roots = self.tls_roots.read();
+            Arc::new(BootstrapDns::from_dns_config(&profile.dns, &roots))
+        };
         {
             let mut selections = self.selections.write();
             let mut next = outbounds.default_selections();
@@ -444,6 +498,7 @@ impl ProxyRuntime {
                 }
             }
             *selections = next;
+            *self.bootstrap.write() = next_bootstrap;
             self.policy
                 .store(Arc::new(CompiledPolicy::new(rules, outbounds)));
         }
@@ -462,7 +517,10 @@ impl ProxyRuntime {
             .read()
             .as_ref()
             .map_or(0, SharedDns::on_memory_warning);
-        dns_evicted.saturating_add(self.telemetry.shrink_on_memory_warning())
+        let bootstrap_evicted = self.bootstrap.read().shrink_on_memory_warning();
+        dns_evicted
+            .saturating_add(bootstrap_evicted)
+            .saturating_add(self.telemetry.shrink_on_memory_warning())
     }
 
     pub fn set_sniff_enabled(&self, enabled: bool) {
@@ -633,31 +691,48 @@ impl ProxyRuntime {
                     saw_reject = true;
                 }
                 RouteAction::Direct => {
-                    let ip = match target_addr.host {
-                        TargetHost::Ip(ip) => ip,
+                    let scope = self.network_scope();
+                    let listener = *self.listener_addr.read();
+                    let ips = match target_addr.host {
+                        TargetHost::Ip(ip) => vec![ip],
                         TargetHost::Domain(name) => {
                             if name
                                 .strip_suffix('.')
                                 .unwrap_or(name)
                                 .eq_ignore_ascii_case("localhost")
                             {
-                                IpAddr::V4(Ipv4Addr::LOCALHOST)
+                                vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]
                             } else if let Some(dns_handle) = dns.as_ref() {
-                                dns_handle
+                                let ip = dns_handle
                                     .resolve_ip_for_routing(name)
                                     .await
                                     .ok()
                                     .flatten()
-                                    .ok_or(ProbeError::ConnectFailed)?
+                                    .ok_or(ProbeError::ConnectFailed)?;
+                                vec![ip]
                             } else {
-                                return Err(ProbeError::ConnectFailed);
+                                let resolved = self
+                                    .bootstrap_dns()
+                                    .resolve(name, scope)
+                                    .await
+                                    .map_err(|_| ProbeError::ConnectFailed)?;
+                                if resolved.is_empty() {
+                                    return Err(ProbeError::ConnectFailed);
+                                }
+                                resolved
                             }
                         }
                     };
-                    if !ip.is_loopback() {
+                    let allowed: Vec<SocketAddr> = ips
+                        .into_iter()
+                        .filter(|&ip| scope.allows_direct_ip(ip, target_addr.port, listener))
+                        .map(|ip| SocketAddr::new(ip, target_addr.port))
+                        .collect();
+                    if allowed.is_empty() {
                         return Err(ProbeError::Rejected);
                     }
-                    if let Ok(tcp) = TcpStream::connect(SocketAddr::new(ip, target_addr.port)).await {
+                    let protector = self.socket_protector();
+                    if let Ok(tcp) = connect_happy_eyeballs(&allowed, protector.as_ref()).await {
                         return Ok((Box::new(tcp), None, Vec::new()));
                     }
                 }
@@ -869,28 +944,50 @@ impl ProxyRuntime {
                     return Err(Reply::NotAllowed);
                 }
                 RouteAction::Direct => {
-                    let resolved_ip = match (destination, domain, dns.as_ref()) {
-                        (Some(ip), _, _) => ip,
+                    let scope = self.network_scope();
+                    let listener = *self.listener_addr.read();
+                    let resolved_ips = match (destination, domain, dns.as_ref()) {
+                        (Some(ip), _, _) => vec![ip],
                         (None, Some(name), Some(dns_handle)) => {
                             match dns_handle.resolve_ip_for_routing(name).await {
-                                Ok(Some(ip)) => ip,
+                                Ok(Some(ip)) => vec![ip],
                                 Ok(None) | Err(_) => {
                                     self.telemetry.record_rejected();
                                     return Err(Reply::HostUnreachable);
                                 }
                             }
                         }
-                        (None, _, _) => {
+                        (None, Some(name), None) => {
+                            match self.bootstrap_dns().resolve(name, scope).await {
+                                Ok(ips) if !ips.is_empty() => ips,
+                                _ => {
+                                    self.telemetry.record_rejected();
+                                    return Err(Reply::HostUnreachable);
+                                }
+                            }
+                        }
+                        (None, None, _) => {
                             self.telemetry.record_rejected();
                             return Err(Reply::HostUnreachable);
                         }
                     };
-                    if !resolved_ip.is_loopback() {
+                    let allowed: Vec<SocketAddr> = resolved_ips
+                        .into_iter()
+                        .filter(|&ip| scope.allows_direct_ip(ip, request.port, listener))
+                        .map(|ip| SocketAddr::new(ip, request.port))
+                        .collect();
+                    if allowed.is_empty() {
                         self.telemetry.record_rejected();
                         return Err(Reply::NotAllowed);
                     }
-                    match TcpStream::connect(SocketAddr::new(resolved_ip, request.port)).await {
+                    let protector = self.socket_protector();
+                    match connect_happy_eyeballs(&allowed, protector.as_ref()).await {
                         Ok(stream) => {
+                            let peer_ip = stream
+                                .peer_addr()
+                                .ok()
+                                .map(|addr| addr.ip())
+                                .or_else(|| Some(allowed[0].ip()));
                             let local = stream.local_addr().ok();
                             let chains = if target == "DIRECT" {
                                 vec!["DIRECT".to_string()]
@@ -900,7 +997,7 @@ impl ProxyRuntime {
                             guard.set_route_metadata(
                                 "tcp",
                                 src_port,
-                                Some(resolved_ip),
+                                peer_ip,
                                 request.port,
                                 domain.unwrap_or(""),
                                 rule_label,
@@ -956,8 +1053,9 @@ impl ProxyRuntime {
         hop_num: usize,
     ) -> Pin<
         Box<
-            dyn Future<Output = Result<(BoxStream, Option<SocketAddr>, Vec<NodeLease>), DialFailure>>
-                + Send
+            dyn Future<
+                    Output = Result<(BoxStream, Option<SocketAddr>, Vec<NodeLease>), DialFailure>,
+                > + Send
                 + 'a,
         >,
     > {
@@ -967,9 +1065,14 @@ impl ProxyRuntime {
             }
             let started = Instant::now();
             let opened = async {
+                let protector = self.socket_protector();
                 #[cfg(feature = "direct_edition")]
                 if let RouteAction::Tail(tail) = action {
-                    return Ok((tail.tcp(target, destination).await?, None, Vec::new()));
+                    return Ok((
+                        tail.tcp(target, destination, protector.as_ref()).await?,
+                        None,
+                        Vec::new(),
+                    ));
                 }
                 let endpoint = action.upstream_endpoint().ok_or(DialFailure {
                     reply: Reply::NotAllowed,
@@ -982,27 +1085,34 @@ impl ProxyRuntime {
                     return Ok((stream, None, Vec::new()));
                 }
                 if let RouteAction::Hysteria1(upstream) = action {
-                    let stream = upstream.connect(target).await?;
+                    let peer = self.resolve_direct_upstream(endpoint).await?;
+                    let stream = upstream.connect(peer, protector.as_ref(), target).await?;
                     return Ok((stream, None, Vec::new()));
                 }
                 if let RouteAction::Hysteria2(upstream) = action {
-                    let stream = upstream.connect(&target).await?;
+                    let peer = self.resolve_direct_upstream(endpoint).await?;
+                    let stream = upstream.connect(peer, protector.as_ref(), &target).await?;
                     return Ok((stream, None, Vec::new()));
                 }
                 if let RouteAction::AnyTls(upstream) = action {
-                    let stream = upstream.connect(target).await?;
+                    let addrs = self.resolve_direct_upstream_addrs(endpoint).await?;
+                    let stream = upstream.connect(&addrs, protector.as_ref(), target).await?;
                     return Ok((stream, None, Vec::new()));
                 }
                 if let RouteAction::Juicity(upstream) = action {
-                    let stream = upstream.connect(target).await?;
+                    let peer = self.resolve_direct_upstream(endpoint).await?;
+                    let stream = upstream.connect(peer, protector.as_ref(), target).await?;
                     return Ok((stream, None, Vec::new()));
                 }
                 if let RouteAction::Tuic(upstream) = action {
-                    let stream = upstream.connect(target).await?;
+                    let peer = self.resolve_direct_upstream(endpoint).await?;
+                    let stream = upstream.connect(peer, protector.as_ref(), target).await?;
                     return Ok((stream, None, Vec::new()));
                 }
                 if let RouteAction::Ssh(upstream) = action {
-                    let (stream, local_addr) = upstream.connect(target).await?;
+                    let addrs = self.resolve_direct_upstream_addrs(endpoint).await?;
+                    let (stream, local_addr) =
+                        upstream.connect(&addrs, protector.as_ref(), target).await?;
                     return Ok((stream, local_addr, Vec::new()));
                 }
                 if let RouteAction::Masque(upstream) = action {
@@ -1012,8 +1122,11 @@ impl ProxyRuntime {
                             kind: FailureKind::ProtocolError,
                         });
                     }
+                    let peer = self.resolve_direct_upstream(endpoint).await?;
                     let remote = self.resolve_ip_tunnel_target(target, destination).await?;
-                    let stream = upstream.connect_ip_tcp(remote).await?;
+                    let stream = upstream
+                        .connect_ip_tcp(peer, protector.as_ref(), remote)
+                        .await?;
                     return Ok((stream, None, Vec::new()));
                 }
                 if matches!(action, RouteAction::ShadowTls(_)) {
@@ -1023,12 +1136,21 @@ impl ProxyRuntime {
                     let (upload, download, local, leases) = self
                         .open_vless_transports(policy, upstream, hop_num)
                         .await?;
-                    let stream = upstream.connect_over_stream(upload, download, target).await?;
+                    let stream = upstream
+                        .connect_over_stream(upload, download, target)
+                        .await?;
                     return Ok((stream, local, leases));
                 }
                 let (transport, local_addr, leases) = self
-                    .open_endpoint_transport(policy, endpoint, hop_num,
-                        matches!(action, RouteAction::Shadowsocks(_) | RouteAction::Shadowsocks2022(_)))
+                    .open_endpoint_transport(
+                        policy,
+                        endpoint,
+                        hop_num,
+                        matches!(
+                            action,
+                            RouteAction::Shadowsocks(_) | RouteAction::Shadowsocks2022(_)
+                        ),
+                    )
                     .await?;
                 let stream = match action {
                     #[cfg(feature = "direct_edition")]
@@ -1053,7 +1175,9 @@ impl ProxyRuntime {
                     RouteAction::Http(u) => u.connect_over_stream(transport, target).await,
                     RouteAction::Trojan(u) => u.connect_over_stream(transport, target).await,
                     RouteAction::Shadowsocks(u) => u.connect_over_stream(transport, target).await,
-                    RouteAction::Shadowsocks2022(u) => u.connect_over_stream(transport, target).await,
+                    RouteAction::Shadowsocks2022(u) => {
+                        u.connect_over_stream(transport, target).await
+                    }
                     RouteAction::Vless(_) => unreachable!(),
                     RouteAction::Vmess(u) => u.connect_over_stream(transport, &target).await,
                 }?;
@@ -1082,7 +1206,15 @@ impl ProxyRuntime {
         policy: &CompiledPolicy,
         upstream: &VlessUpstream,
         hop_num: usize,
-    ) -> Result<(BoxStream, Option<BoxStream>, Option<SocketAddr>, Vec<NodeLease>), DialFailure> {
+    ) -> Result<
+        (
+            BoxStream,
+            Option<BoxStream>,
+            Option<SocketAddr>,
+            Vec<NodeLease>,
+        ),
+        DialFailure,
+    > {
         let (upload, local, mut leases) = self
             .open_endpoint_transport(policy, upstream.upstream_endpoint(), hop_num, false)
             .await?;
@@ -1098,92 +1230,167 @@ impl ProxyRuntime {
         Ok((upload, download, local, leases))
     }
 
-    async fn open_endpoint_transport(
-        &self,
-        policy: &CompiledPolicy,
-        endpoint: &UpstreamEndpoint,
+    fn open_endpoint_transport<'a>(
+        &'a self,
+        policy: &'a CompiledPolicy,
+        endpoint: &'a UpstreamEndpoint,
         hop_num: usize,
         allow_shadowtls: bool,
-    ) -> Result<(BoxStream, Option<SocketAddr>, Vec<NodeLease>), DialFailure> {
-        match endpoint {
-            UpstreamEndpoint::Direct(addr) => match TcpStream::connect(*addr).await {
-                Ok(tcp) => {
-                    let local = tcp.local_addr().ok();
-                    Ok((Box::new(tcp) as BoxStream, local, Vec::new()))
-                }
-                Err(err) => Err(transport_io_failure(err)),
-            },
-            UpstreamEndpoint::Detour { via, host, port } => {
-                let detour_candidates = {
-                    let selections = self.selections.read();
-                    policy
-                        .outbounds
-                        .resolve_candidates(via, &selections, &self.telemetry)
-                };
-                let hop_target = TargetAddr {
-                    host: host.as_target_host(),
-                    port: *port,
-                };
-                let mut last_err = DialFailure {
-                    reply: Reply::NotAllowed,
-                    kind: FailureKind::PermissionDenied,
-                };
-                #[cfg(feature = "direct_edition")]
-                let detour_candidates = policy.outbounds.isolate_tail(detour_candidates, hop_target, None);
-                for (detour_name, detour_action) in detour_candidates {
-                    if matches!(
-                        detour_action,
-                        RouteAction::Direct | RouteAction::Reject | RouteAction::RejectDrop
-                    ) {
-                        last_err = DialFailure {
-                            reply: Reply::NotAllowed,
-                            kind: FailureKind::PermissionDenied,
-                        };
-                        continue;
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<(BoxStream, Option<SocketAddr>, Vec<NodeLease>), DialFailure>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            match endpoint {
+                UpstreamEndpoint::Direct(_) | UpstreamEndpoint::DirectDomain { .. } => {
+                    let addrs = self.resolve_direct_upstream_addrs(endpoint).await?;
+                    let protector = self.socket_protector();
+                    match connect_happy_eyeballs(&addrs, protector.as_ref()).await {
+                        Ok(tcp) => {
+                            let local = tcp.local_addr().ok();
+                            Ok((Box::new(tcp) as BoxStream, local, Vec::new()))
+                        }
+                        Err(err) => Err(transport_io_failure(err)),
                     }
-                    if let RouteAction::ShadowTls(carrier) = detour_action {
-                        if !allow_shadowtls || hop_num >= MAX_CHAIN_HOPS {
+                }
+                UpstreamEndpoint::Detour { via, host, port } => {
+                    let detour_candidates = {
+                        let selections = self.selections.read();
+                        policy
+                            .outbounds
+                            .resolve_candidates(via, &selections, &self.telemetry)
+                    };
+                    let hop_target = TargetAddr {
+                        host: host.as_target_host(),
+                        port: *port,
+                    };
+                    let mut last_err = DialFailure {
+                        reply: Reply::NotAllowed,
+                        kind: FailureKind::PermissionDenied,
+                    };
+                    #[cfg(feature = "direct_edition")]
+                    let detour_candidates =
+                        policy
+                            .outbounds
+                            .isolate_tail(detour_candidates, hop_target, None);
+                    for (detour_name, detour_action) in detour_candidates {
+                        if matches!(
+                            detour_action,
+                            RouteAction::Direct | RouteAction::Reject | RouteAction::RejectDrop
+                        ) {
+                            last_err = DialFailure {
+                                reply: Reply::NotAllowed,
+                                kind: FailureKind::PermissionDenied,
+                            };
                             continue;
                         }
-                        let start = Instant::now();
-                        let prepare = Box::pin(self.open_endpoint_transport(
-                            policy, carrier.upstream_endpoint(), hop_num + 1, false,
-                        ));
-                        let established = async {
-                            let (stream, local, leases) = prepare.await?;
-                            let stream = carrier.wrap(stream).await?;
-                            Ok::<_, DialFailure>((stream, local, leases))
-                        }.await;
-                        match established {
-                            Ok((stream, local, mut leases)) => {
-                                leases.push(self.telemetry.record_node_success(detour_name, start.elapsed()));
-                                return Ok((stream, local, leases));
-                            }
-                            Err(failure) => {
-                                self.telemetry.record_node_failure(detour_name, failure.kind);
-                                last_err = failure;
+                        if let RouteAction::ShadowTls(carrier) = detour_action {
+                            if !allow_shadowtls || hop_num >= MAX_CHAIN_HOPS {
                                 continue;
                             }
+                            let start = Instant::now();
+                            let prepare = self.open_endpoint_transport(
+                                policy,
+                                carrier.upstream_endpoint(),
+                                hop_num + 1,
+                                false,
+                            );
+                            let established = async {
+                                let (stream, local, leases) = prepare.await?;
+                                let stream = carrier.wrap(stream).await?;
+                                Ok::<_, DialFailure>((stream, local, leases))
+                            }
+                            .await;
+                            match established {
+                                Ok((stream, local, mut leases)) => {
+                                    leases.push(
+                                        self.telemetry
+                                            .record_node_success(detour_name, start.elapsed()),
+                                    );
+                                    return Ok((stream, local, leases));
+                                }
+                                Err(failure) => {
+                                    self.telemetry
+                                        .record_node_failure(detour_name, failure.kind);
+                                    last_err = failure;
+                                    continue;
+                                }
+                            }
+                        }
+                        match self
+                            .dial_route_action(
+                                policy,
+                                detour_name,
+                                detour_action,
+                                hop_target,
+                                None,
+                                hop_num + 1,
+                            )
+                            .await
+                        {
+                            Ok(res) => return Ok(res),
+                            Err(df) => last_err = df,
                         }
                     }
-                    match self
-                        .dial_route_action(
-                            policy,
-                            detour_name,
-                            detour_action,
-                            hop_target,
-                            None,
-                            hop_num + 1,
-                        )
-                        .await
-                    {
-                        Ok(res) => return Ok(res),
-                        Err(df) => last_err = df,
-                    }
+                    Err(last_err)
                 }
-                Err(last_err)
             }
+        })
+    }
+
+    async fn resolve_direct_upstream_addrs(
+        &self,
+        endpoint: &UpstreamEndpoint,
+    ) -> Result<Vec<SocketAddr>, DialFailure> {
+        let scope = self.network_scope();
+        let listener = *self.listener_addr.read();
+        match endpoint {
+            UpstreamEndpoint::Direct(addr) => {
+                if !scope.allows_upstream_ip(addr.ip(), addr.port(), listener) {
+                    return Err(DialFailure {
+                        reply: Reply::NotAllowed,
+                        kind: FailureKind::PermissionDenied,
+                    });
+                }
+                Ok(vec![*addr])
+            }
+            UpstreamEndpoint::DirectDomain { domain, port } => {
+                let ips = match self.bootstrap_dns().resolve(domain, scope).await {
+                    Ok(ips) if !ips.is_empty() => ips,
+                    _ => {
+                        return Err(DialFailure {
+                            reply: Reply::HostUnreachable,
+                            kind: FailureKind::HostUnreachable,
+                        })
+                    }
+                };
+                let allowed: Vec<SocketAddr> = ips
+                    .into_iter()
+                    .filter(|&ip| scope.allows_upstream_ip(ip, *port, listener))
+                    .map(|ip| SocketAddr::new(ip, *port))
+                    .collect();
+                if allowed.is_empty() {
+                    return Err(DialFailure {
+                        reply: Reply::NotAllowed,
+                        kind: FailureKind::PermissionDenied,
+                    });
+                }
+                Ok(allowed)
+            }
+            UpstreamEndpoint::Detour { .. } => Err(DialFailure::protocol()),
         }
+    }
+
+    async fn resolve_direct_upstream(
+        &self,
+        endpoint: &UpstreamEndpoint,
+    ) -> Result<SocketAddr, DialFailure> {
+        let addrs = self.resolve_direct_upstream_addrs(endpoint).await?;
+        Ok(addrs[0])
     }
 
     async fn resolve_ip_tunnel_target(
@@ -1196,7 +1403,10 @@ impl ProxyRuntime {
             // The existing DIRECT policy synthesizes loopback for localhost. A
             // domain target on WireGuard must still follow the configured DNS route.
             (TargetHost::Domain(name), Some(ip))
-                if !name.strip_suffix('.').unwrap_or(name).eq_ignore_ascii_case("localhost") =>
+                if !name
+                    .strip_suffix('.')
+                    .unwrap_or(name)
+                    .eq_ignore_ascii_case("localhost") =>
             {
                 Some(ip)
             }
@@ -1217,11 +1427,13 @@ impl ProxyRuntime {
         policy: &CompiledPolicy,
         endpoint: &UpstreamEndpoint,
         hop_num: usize,
-    ) -> Result<OuterSocket, DialFailure> {
-        if let UpstreamEndpoint::Direct(remote) = endpoint {
-            return connect_udp(*remote)
+    ) -> Result<(OuterSocket, IpAddr), DialFailure> {
+        if endpoint.is_direct() {
+            let remote = self.resolve_direct_upstream(endpoint).await?;
+            let protector = self.socket_protector();
+            return connect_udp(remote, protector.as_ref())
                 .await
-                .map(OuterSocket::direct)
+                .map(|sock| (OuterSocket::direct(sock), remote.ip()))
                 .map_err(transport_io_failure);
         }
         // OutboundTable's cycle check covers all group members and dialer-proxy edges.
@@ -1258,7 +1470,13 @@ impl ProxyRuntime {
             let started = Instant::now();
             let open = async {
                 if let RouteAction::Shadowsocks(upstream) = action {
-                    let session = upstream.open_udp_session(remote).await?;
+                    let ss_server = self
+                        .resolve_direct_upstream(upstream.upstream_endpoint())
+                        .await?;
+                    let protector = self.socket_protector();
+                    let session = upstream
+                        .open_udp_session(ss_server, protector.as_ref(), remote)
+                        .await?;
                     return Ok((WireGuardOuterTransport::Shadowsocks(session), Vec::new()));
                 }
                 let (transport, leases) = self
@@ -1269,11 +1487,14 @@ impl ProxyRuntime {
             let failure = match timeout(WG_OUTER_IO_TIMEOUT, open).await {
                 Ok(Ok((transport, mut leases))) => {
                     leases.push(self.telemetry.record_node_success(node, started.elapsed()));
-                    return Ok(relay_wireguard_outer(
-                        transport,
-                        node.to_owned(),
-                        self.telemetry.clone(),
-                        leases,
+                    return Ok((
+                        relay_wireguard_outer(
+                            transport,
+                            node.to_owned(),
+                            self.telemetry.clone(),
+                            leases,
+                        ),
+                        ip,
                     ));
                 }
                 Ok(Err(failure)) => failure,
@@ -1293,7 +1514,11 @@ impl ProxyRuntime {
         destination: Option<IpAddr>,
         hop_num: usize,
     ) -> Pin<
-        Box<dyn Future<Output = Result<(UdpFlowTransport, Vec<NodeLease>), DialFailure>> + Send + 'a>,
+        Box<
+            dyn Future<Output = Result<(UdpFlowTransport, Vec<NodeLease>), DialFailure>>
+                + Send
+                + 'a,
+        >,
     > {
         Box::pin(async move {
             if hop_num > MAX_CHAIN_HOPS {
@@ -1304,31 +1529,51 @@ impl ProxyRuntime {
                     #[cfg(feature = "direct_edition")]
                     if let Some(quic) = &upstream.snell_quic {
                         let session = quic.route(target)?.open().await?;
-                        return Ok((UdpFlowTransport::Proxy(ProxyUdpSession::SnellQuic(session)), Vec::new()));
+                        return Ok((
+                            UdpFlowTransport::Proxy(ProxyUdpSession::SnellQuic(session)),
+                            Vec::new(),
+                        ));
                     }
                     #[cfg(feature = "direct_edition")]
                     if let Some((ss, alive)) = upstream.udp_ingress() {
                         let session = crate::bridge::while_worker_alive(alive, async {
                             // The pinned SSR peer returns a numeric source address. Keep
                             // the persistent AEAD session's exact reply-target check.
+                            let ss_addr = ss.direct_endpoint().ok_or_else(DialFailure::protocol)?;
                             let remote = self.resolve_ip_tunnel_target(target, destination).await?;
-                            ss.open_udp_session(remote).await
-                        }).await?;
+                            ss.open_udp_session(ss_addr, None, remote).await
+                        })
+                        .await?;
                         let session = ProxyUdpSession::Bridge(session, alive.clone());
                         return Ok((UdpFlowTransport::Proxy(session), Vec::new()));
                     }
-                    let session = upstream.open_udp(target).await?;
+                    let server_addr = self
+                        .resolve_direct_upstream(upstream.upstream_endpoint())
+                        .await?;
+                    let protector = self.socket_protector();
+                    let session = upstream
+                        .open_udp(server_addr, protector.as_ref(), target)
+                        .await?;
                     Ok((UdpFlowTransport::Socks5(session), Vec::new()))
                 }
                 RouteAction::Trojan(upstream) => {
                     let (stream, _, leases) = self
-                        .open_endpoint_transport(policy, upstream.upstream_endpoint(), hop_num, false)
+                        .open_endpoint_transport(
+                            policy,
+                            upstream.upstream_endpoint(),
+                            hop_num,
+                            false,
+                        )
                         .await?;
                     let session = upstream.open_udp_over_stream(stream, target).await?;
                     Ok((UdpFlowTransport::Trojan(session), leases))
                 }
                 RouteAction::Shadowsocks2022(upstream) if upstream.supports_udp() => {
-                    let session = upstream.open_udp(target).await?;
+                    let peer = self
+                        .resolve_direct_upstream(upstream.upstream_endpoint())
+                        .await?;
+                    let protector = self.socket_protector();
+                    let session = upstream.open_udp(peer, protector.as_ref(), target).await?;
                     Ok((
                         UdpFlowTransport::Proxy(ProxyUdpSession::Shadowsocks2022(session)),
                         Vec::new(),
@@ -1338,53 +1583,114 @@ impl ProxyRuntime {
                     let (upload, download, _, leases) = self
                         .open_vless_transports(policy, upstream, hop_num)
                         .await?;
-                    let session = upstream.open_udp_over_stream(upload, download, target).await?;
-                    Ok((UdpFlowTransport::Proxy(ProxyUdpSession::Vless(session)), leases))
+                    let session = upstream
+                        .open_udp_over_stream(upload, download, target)
+                        .await?;
+                    Ok((
+                        UdpFlowTransport::Proxy(ProxyUdpSession::Vless(session)),
+                        leases,
+                    ))
                 }
                 RouteAction::Vmess(upstream) if upstream.supports_udp() => {
                     let (stream, _, leases) = self
-                        .open_endpoint_transport(policy, upstream.upstream_endpoint(), hop_num, false)
+                        .open_endpoint_transport(
+                            policy,
+                            upstream.upstream_endpoint(),
+                            hop_num,
+                            false,
+                        )
                         .await?;
                     let session = upstream.open_udp_over_stream(stream, &target).await?;
-                    Ok((UdpFlowTransport::Proxy(ProxyUdpSession::Vmess(session)), leases))
+                    Ok((
+                        UdpFlowTransport::Proxy(ProxyUdpSession::Vmess(session)),
+                        leases,
+                    ))
                 }
                 RouteAction::Masque(upstream) if upstream.supports_udp() => {
+                    let peer = self
+                        .resolve_direct_upstream(upstream.upstream_endpoint())
+                        .await?;
+                    let protector = self.socket_protector();
                     if upstream.is_connect_ip() {
                         let remote = self.resolve_ip_tunnel_target(target, destination).await?;
-                        let session = upstream.connect_ip_udp(remote).await?;
+                        let session = upstream
+                            .connect_ip_udp(peer, protector.as_ref(), remote)
+                            .await?;
                         return Ok((UdpFlowTransport::Tunnel(session), Vec::new()));
                     }
-                    let session = upstream.open_udp(target).await?;
-                    Ok((UdpFlowTransport::Proxy(ProxyUdpSession::Masque(session)), Vec::new()))
+                    let session = upstream.open_udp(peer, protector.as_ref(), target).await?;
+                    Ok((
+                        UdpFlowTransport::Proxy(ProxyUdpSession::Masque(session)),
+                        Vec::new(),
+                    ))
                 }
                 RouteAction::Hysteria1(upstream) if upstream.supports_udp() => {
-                    let session = upstream.open_udp(target).await?;
-                    Ok((UdpFlowTransport::Proxy(ProxyUdpSession::Hysteria1(session)), Vec::new()))
+                    let peer = self
+                        .resolve_direct_upstream(upstream.upstream_endpoint())
+                        .await?;
+                    let protector = self.socket_protector();
+                    let session = upstream.open_udp(peer, protector.as_ref(), target).await?;
+                    Ok((
+                        UdpFlowTransport::Proxy(ProxyUdpSession::Hysteria1(session)),
+                        Vec::new(),
+                    ))
                 }
                 RouteAction::Hysteria2(upstream) if upstream.udp_enabled() => {
-                    let session = upstream.open_udp(&target).await?;
-                    Ok((UdpFlowTransport::Proxy(ProxyUdpSession::Hysteria2(session)), Vec::new()))
+                    let peer = self
+                        .resolve_direct_upstream(upstream.upstream_endpoint())
+                        .await?;
+                    let protector = self.socket_protector();
+                    let session = upstream.open_udp(peer, protector.as_ref(), &target).await?;
+                    Ok((
+                        UdpFlowTransport::Proxy(ProxyUdpSession::Hysteria2(session)),
+                        Vec::new(),
+                    ))
                 }
                 RouteAction::AnyTls(upstream) if upstream.supports_udp() => {
-                    let session = upstream.open_udp(target).await?;
+                    let addrs = self
+                        .resolve_direct_upstream_addrs(upstream.upstream_endpoint())
+                        .await?;
+                    let protector = self.socket_protector();
+                    let session = upstream
+                        .open_udp(&addrs, protector.as_ref(), target)
+                        .await?;
                     Ok((
                         UdpFlowTransport::Proxy(ProxyUdpSession::AnyTls(session)),
                         Vec::new(),
                     ))
                 }
                 RouteAction::Juicity(upstream) if upstream.supports_udp() => {
-                    let session = upstream.open_udp(target).await?;
-                    Ok((UdpFlowTransport::Proxy(ProxyUdpSession::Juicity(session)), Vec::new()))
+                    let peer = self
+                        .resolve_direct_upstream(upstream.upstream_endpoint())
+                        .await?;
+                    let protector = self.socket_protector();
+                    let session = upstream.open_udp(peer, protector.as_ref(), target).await?;
+                    Ok((
+                        UdpFlowTransport::Proxy(ProxyUdpSession::Juicity(session)),
+                        Vec::new(),
+                    ))
                 }
                 RouteAction::Tuic(upstream) if upstream.supports_udp() => {
-                    let session = upstream.open_udp(target).await?;
-                    Ok((UdpFlowTransport::Proxy(ProxyUdpSession::Tuic(session)), Vec::new()))
+                    let peer = self
+                        .resolve_direct_upstream(upstream.upstream_endpoint())
+                        .await?;
+                    let protector = self.socket_protector();
+                    let session = upstream.open_udp(peer, protector.as_ref(), target).await?;
+                    Ok((
+                        UdpFlowTransport::Proxy(ProxyUdpSession::Tuic(session)),
+                        Vec::new(),
+                    ))
                 }
                 #[cfg(feature = "direct_edition")]
-                RouteAction::Tail(tail) => Ok((
-                    UdpFlowTransport::Tunnel(tail.udp(target, destination).await?),
-                    Vec::new(),
-                )),
+                RouteAction::Tail(tail) => {
+                    let protector = self.socket_protector();
+                    Ok((
+                        UdpFlowTransport::Tunnel(
+                            tail.udp(target, destination, protector.as_ref()).await?,
+                        ),
+                        Vec::new(),
+                    ))
+                }
                 RouteAction::WireGuard(upstream, _) if upstream.udp_enabled() => {
                     let remote = self.resolve_ip_tunnel_target(target, destination).await?;
                     let outer =
@@ -1407,7 +1713,6 @@ impl ProxyRuntime {
         request: Request,
         src_port: u16,
     ) -> Result<(Host, Option<IpAddr>, &'a str), Reply> {
-
         let effective_host = match request.host {
             Host::Ip(ip) => match dns.and_then(|d| d.lookup_fake_ip_domain(ip)) {
                 Some(recovered) => Host::Domain(recovered),
@@ -1481,24 +1786,34 @@ impl ProxyRuntime {
         target: TargetAddr<'_>,
         dns: Option<&SharedDns>,
     ) -> Result<SocketAddr, Reply> {
-        let ip = match (destination, target.host, dns) {
-            (Some(ip), _, _) => Some(ip),
+        let scope = self.network_scope();
+        let listener = *self.listener_addr.read();
+        let ips = match (destination, target.host, dns) {
+            (Some(ip), _, _) => vec![ip],
             (None, TargetHost::Domain(name), Some(dns)) => {
-                dns.resolve_ip_for_routing(name).await.ok().flatten()
+                match dns.resolve_ip_for_routing(name).await {
+                    Ok(Some(ip)) => vec![ip],
+                    _ => Vec::new(),
+                }
             }
-            _ => None,
+            (None, TargetHost::Domain(name), None) => self
+                .bootstrap_dns()
+                .resolve(name, scope)
+                .await
+                .unwrap_or_default(),
+            _ => Vec::new(),
         };
-        match ip {
-            Some(ip) if ip.is_loopback() => Ok(SocketAddr::new(ip, target.port)),
-            invalid => {
-                self.telemetry.record_rejected();
-                Err(if invalid.is_some() {
-                    Reply::NotAllowed
-                } else {
-                    Reply::HostUnreachable
-                })
+        if ips.is_empty() {
+            self.telemetry.record_rejected();
+            return Err(Reply::HostUnreachable);
+        }
+        for ip in ips {
+            if scope.allows_direct_ip(ip, target.port, listener) {
+                return Ok(SocketAddr::new(ip, target.port));
             }
         }
+        self.telemetry.record_rejected();
+        Err(Reply::NotAllowed)
     }
 
     pub(crate) async fn open_udp_flow(
@@ -1546,34 +1861,61 @@ impl ProxyRuntime {
                     let remote = self
                         .udp_direct_endpoint(destination, target_addr, dns.as_ref())
                         .await?;
-                    last_failure = match timeout(attempt_timeout, connect_udp(remote)).await {
-                        Ok(Ok(socket)) => {
-                            return Ok(UdpFlow {
-                                transport: UdpFlowTransport::Direct(socket),
-                                node: None,
-                                _leases: Vec::new(),
-                            });
-                        }
-                        Ok(Err(error)) => map_connect_error(error),
-                        Err(_) => Reply::GeneralFailure,
-                    };
+                    let protector = self.socket_protector();
+                    last_failure =
+                        match timeout(attempt_timeout, connect_udp(remote, protector.as_ref()))
+                            .await
+                        {
+                            Ok(Ok(socket)) => {
+                                return Ok(UdpFlow {
+                                    transport: UdpFlowTransport::Direct(socket),
+                                    node: None,
+                                    _leases: Vec::new(),
+                                });
+                            }
+                            Ok(Err(error)) => map_connect_error(error),
+                            Err(_) => Reply::GeneralFailure,
+                        };
                     continue;
                 }
                 RouteAction::Shadowsocks(upstream) => {
-                    return Ok(UdpFlow {
-                        transport: UdpFlowTransport::Shadowsocks {
-                            upstream: upstream.clone(),
-                            host,
-                            port,
-                        },
-                        node: Some(node.to_owned()),
-                        _leases: Vec::new(),
-                    });
+                    match timeout(
+                        attempt_timeout,
+                        self.resolve_direct_upstream(upstream.upstream_endpoint()),
+                    )
+                    .await
+                    {
+                        Ok(Ok(server_addr)) => {
+                            return Ok(UdpFlow {
+                                transport: UdpFlowTransport::Shadowsocks {
+                                    upstream: upstream.clone(),
+                                    server_addr,
+                                    protector: self.socket_protector(),
+                                    host,
+                                    port,
+                                },
+                                node: Some(node.to_owned()),
+                                _leases: Vec::new(),
+                            });
+                        }
+                        Ok(Err(DialFailure { reply, kind })) => {
+                            self.telemetry.record_node_failure(node, kind);
+                            last_failure = reply;
+                            continue;
+                        }
+                        Err(_) => {
+                            self.telemetry
+                                .record_node_failure(node, FailureKind::TimedOut);
+                            last_failure = Reply::GeneralFailure;
+                            continue;
+                        }
+                    }
                 }
                 _ => {}
             }
             let started = Instant::now();
-            let opened = self.open_udp_proxy_transport(&policy, action, target_addr, destination, 1);
+            let opened =
+                self.open_udp_proxy_transport(&policy, action, target_addr, destination, 1);
             match timeout(attempt_timeout, opened).await {
                 Ok(Ok((transport, mut leases))) => {
                     leases.push(self.telemetry.record_node_success(node, started.elapsed()));
@@ -1588,7 +1930,8 @@ impl ProxyRuntime {
                     last_failure = reply;
                 }
                 Err(_) => {
-                    self.telemetry.record_node_failure(node, FailureKind::TimedOut);
+                    self.telemetry
+                        .record_node_failure(node, FailureKind::TimedOut);
                     last_failure = Reply::GeneralFailure;
                 }
             }
@@ -1623,14 +1966,20 @@ impl ProxyRuntime {
         payload: &[u8],
         deadline: Duration,
     ) -> Result<Vec<u8>, Reply> {
-        match self.dispatch_udp_datagram(request, src_port, payload, deadline).await? {
+        match self
+            .dispatch_udp_datagram(request, src_port, payload, deadline)
+            .await?
+        {
             UdpDispatch::Reply(bytes) => Ok(bytes),
             #[cfg(feature = "direct_edition")]
             UdpDispatch::SnellQuic(route) => timeout(deadline, async {
                 let session = route.open().await?;
                 session.send(payload).await?;
                 session.recv().await
-            }).await.map_err(|_| Reply::GeneralFailure)?.map_err(|error| error.reply),
+            })
+            .await
+            .map_err(|_| Reply::GeneralFailure)?
+            .map_err(|error| error.reply),
         }
     }
 
@@ -1682,8 +2031,9 @@ impl ProxyRuntime {
                     let remote = self
                         .udp_direct_endpoint(destination, target_addr, dns.as_ref())
                         .await?;
+                    let protector = self.socket_protector();
                     let direct_res = timeout(deadline, async {
-                        let sock = connect_udp(remote).await?;
+                        let sock = connect_udp(remote, protector.as_ref()).await?;
                         sock.send(payload).await?;
                         let mut buf = vec![0u8; 65_535];
                         let n = sock.recv(&mut buf).await?;
@@ -1710,19 +2060,35 @@ impl ProxyRuntime {
                 RouteAction::Socks5(u) => {
                     #[cfg(feature = "direct_edition")]
                     if let Some(quic) = &u.snell_quic {
-                        return quic.route(target_addr).map(UdpDispatch::SnellQuic).map_err(|err| err.reply);
+                        return quic
+                            .route(target_addr)
+                            .map(UdpDispatch::SnellQuic)
+                            .map_err(|err| err.reply);
                     }
                     let started = Instant::now();
                     let exchange = async {
                         #[cfg(feature = "direct_edition")]
                         if let Some((ss, alive)) = u.udp_ingress() {
                             return crate::bridge::while_worker_alive(alive, async {
-                                let remote = self.resolve_ip_tunnel_target(target_addr, destination).await?;
-                                let numeric = TargetAddr { host: TargetHost::Ip(remote.ip()), port: remote.port() };
-                                ss.exchange_udp_verified(numeric, payload).await
-                            }).await;
+                                let ss_addr =
+                                    ss.direct_endpoint().ok_or_else(DialFailure::protocol)?;
+                                let remote = self
+                                    .resolve_ip_tunnel_target(target_addr, destination)
+                                    .await?;
+                                let numeric = TargetAddr {
+                                    host: TargetHost::Ip(remote.ip()),
+                                    port: remote.port(),
+                                };
+                                ss.exchange_udp_verified(ss_addr, None, numeric, payload)
+                                    .await
+                            })
+                            .await;
                         }
-                        u.exchange_udp(target_addr, payload).await
+                        let server_addr =
+                            self.resolve_direct_upstream(u.upstream_endpoint()).await?;
+                        let protector = self.socket_protector();
+                        u.exchange_udp(server_addr, protector.as_ref(), target_addr, payload)
+                            .await
                     };
                     match timeout(deadline, exchange).await {
                         Ok(Ok(reply_bytes)) => {
@@ -1746,7 +2112,14 @@ impl ProxyRuntime {
                 }
                 RouteAction::Shadowsocks(u) => {
                     let started = Instant::now();
-                    match timeout(deadline, u.exchange_udp(target_addr, payload)).await {
+                    let fut = async {
+                        let server_addr =
+                            self.resolve_direct_upstream(u.upstream_endpoint()).await?;
+                        let protector = self.socket_protector();
+                        u.exchange_udp(server_addr, protector.as_ref(), target_addr, payload)
+                            .await
+                    };
+                    match timeout(deadline, fut).await {
                         Ok(Ok(reply_bytes)) => {
                             let _lease = self
                                 .telemetry
@@ -1812,7 +2185,8 @@ impl ProxyRuntime {
                             UdpFlowTransport::Tunnel(session) => {
                                 send_tunnel_datagram(&session, payload).await?;
                                 let mut buf = vec![0; 65_535];
-                                let n = session.recv(&mut buf).await.map_err(transport_io_failure)?;
+                                let n =
+                                    session.recv(&mut buf).await.map_err(transport_io_failure)?;
                                 buf.truncate(n);
                                 Ok(buf)
                             }
@@ -1931,7 +2305,9 @@ async fn pump_wireguard_outer(
                 let mut buf = vec![0; 65_535];
                 loop {
                     let n = socket.recv(&mut buf).await.map_err(transport_io_failure)?;
-                    if let Ok(payload) = Socks5UdpSession::reply_payload(&buf[..n], Some(&target_wire)) {
+                    if let Ok(payload) =
+                        Socks5UdpSession::reply_payload(&buf[..n], Some(&target_wire))
+                    {
                         let _ = output.try_send(payload.to_vec());
                     }
                 }
@@ -1977,9 +2353,12 @@ async fn pump_wireguard_outer(
         WireGuardOuterTransport::Proxy(UdpFlowTransport::Tunnel(session)) => {
             let upload = async {
                 while let Some(payload) = input.recv().await {
-                    timeout(WG_OUTER_IO_TIMEOUT, send_tunnel_datagram(&session, &payload))
-                        .await
-                        .map_err(|_| outer_timed_out())??;
+                    timeout(
+                        WG_OUTER_IO_TIMEOUT,
+                        send_tunnel_datagram(&session, &payload),
+                    )
+                    .await
+                    .map_err(|_| outer_timed_out())??;
                 }
                 Ok(())
             };
@@ -2018,13 +2397,18 @@ async fn pump_wireguard_outer(
             }
         }
         WireGuardOuterTransport::Proxy(
-            UdpFlowTransport::Direct(_) | UdpFlowTransport::Shadowsocks { .. } | UdpFlowTransport::Proxy(_),
+            UdpFlowTransport::Direct(_)
+            | UdpFlowTransport::Shadowsocks { .. }
+            | UdpFlowTransport::Proxy(_),
         ) => Err(DialFailure::protocol()),
     }
 }
 
-pub(crate) async fn connect_udp(remote: SocketAddr) -> io::Result<UdpSocket> {
-    let socket = UdpSocket::bind(bind_udp_matching(remote)).await?;
+pub(crate) async fn connect_udp(
+    remote: SocketAddr,
+    protector: Option<&SocketProtector>,
+) -> io::Result<UdpSocket> {
+    let socket = bind_protected_udp(bind_udp_matching(remote), protector)?;
     socket.connect(remote).await?;
     Ok(socket)
 }

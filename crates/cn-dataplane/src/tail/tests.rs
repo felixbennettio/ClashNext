@@ -176,7 +176,8 @@ async fn encrypted_tcp_udp_close_on_filter_replacement_or_control_loss() {
             let (tail, cfg, tx) = fixture(true);
             let (peer, target) = tail.authorize(ip("10.77.0.1"), 6).unwrap();
             let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let socket = crate::runtime::connect_udp(server.local_addr().unwrap())
+            let server_addr = server.local_addr().unwrap();
+            let socket = crate::runtime::connect_udp(server_addr, None)
                 .await
                 .unwrap();
             let wg = cn_mesh::Peer::new(
@@ -192,7 +193,9 @@ async fn encrypted_tcp_udp_close_on_filter_replacement_or_control_loss() {
             // Inject only the loopback outer socket. The key, local address, routes,
             // generation, ACL grant and TCP/IP stack come from the production selection path.
             let mut tcp = peer
-                .connect_tcp(target, async { Ok(OuterSocket::direct(socket)) })
+                .connect_tcp(target, async move {
+                    Ok((OuterSocket::direct(socket), server_addr.ip()))
+                })
                 .await
                 .unwrap();
             let probe = b"live TCP probe";

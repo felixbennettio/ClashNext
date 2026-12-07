@@ -2,13 +2,19 @@
 
 use super::{discard_message, target_host, Hysteria1Upstream, Session, OPEN_TIMEOUT};
 use crate::{
+    bootstrap::SocketProtector,
     outbound::{DialFailure, TargetAddr},
     telemetry::FailureKind,
     Reply,
 };
 use bytes::{BufMut, Bytes, BytesMut};
 use quinn::{RecvStream, SendStream};
-use std::{collections::HashMap, net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     sync::{Mutex, OwnedSemaphorePermit},
     time::{timeout, Instant},
@@ -38,6 +44,8 @@ impl Hysteria1Upstream {
 
     pub(crate) async fn open_udp(
         &self,
+        remote: SocketAddr,
+        protector: Option<&SocketProtector>,
         target: TargetAddr<'_>,
     ) -> Result<Hysteria1Udp, DialFailure> {
         if !self.udp_enabled {
@@ -51,7 +59,7 @@ impl Hysteria1Upstream {
             .try_acquire_owned()
             .map_err(|_| DialFailure::general())?;
         timeout(OPEN_TIMEOUT, async {
-            let session = Arc::new(self.connect_session().await?);
+            let session = Arc::new(self.connect_session(remote, protector).await?);
             let (mut send, mut recv) = session
                 .connection
                 .open_bi()

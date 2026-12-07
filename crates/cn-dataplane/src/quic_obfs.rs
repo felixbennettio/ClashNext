@@ -1,9 +1,9 @@
 //! UDP socket adapters for QUIC packet obfuscation and remote port hopping.
 
 mod hopping;
-pub(crate) use hopping::PortHopping;
-
+use crate::bootstrap::{bind_protected_std_udp, SocketProtector};
 use blake2::{digest::consts::U32, Blake2b, Digest};
+pub(crate) use hopping::PortHopping;
 use quinn::{
     udp::{RecvMeta, Transmit},
     AsyncUdpSocket, Runtime, TokioRuntime, UdpPoller,
@@ -13,7 +13,7 @@ use sha2::Sha256;
 use std::{
     fmt,
     io::{self, IoSliceMut},
-    net::{SocketAddr, UdpSocket},
+    net::SocketAddr,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -50,11 +50,12 @@ impl PacketMask {
 /// `remote` is the stable peer address passed to Quinn's `connect_with`.
 pub(crate) fn hysteria_socket(
     bind: SocketAddr,
+    protector: Option<&SocketProtector>,
     mask: Option<PacketMask>,
     remote: SocketAddr,
     hopping: Option<PortHopping>,
 ) -> io::Result<Arc<dyn AsyncUdpSocket>> {
-    let socket = bind_udp(bind)?;
+    let socket = bind_udp(bind, protector)?;
     let socket = match hopping {
         Some(config) => hopping::socket(socket, remote, config)?,
         None => socket,
@@ -62,12 +63,26 @@ pub(crate) fn hysteria_socket(
     Ok(with_mask(socket, mask))
 }
 
-fn bind_udp(bind: SocketAddr) -> io::Result<Arc<dyn AsyncUdpSocket>> {
-    let socket = UdpSocket::bind(bind)?;
-    socket.set_nonblocking(true)?;
-    TokioRuntime.wrap_udp_socket(socket)
+pub(crate) fn quinn_client_endpoint(
+    bind: SocketAddr,
+    protector: Option<&SocketProtector>,
+) -> io::Result<quinn::Endpoint> {
+    let socket = bind_udp(bind, protector)?;
+    quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        None,
+        socket,
+        Arc::new(TokioRuntime),
+    )
 }
 
+fn bind_udp(
+    bind: SocketAddr,
+    protector: Option<&SocketProtector>,
+) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+    let socket = bind_protected_std_udp(bind, protector)?;
+    TokioRuntime.wrap_udp_socket(socket)
+}
 fn with_mask(socket: Arc<dyn AsyncUdpSocket>, mask: Option<PacketMask>) -> Arc<dyn AsyncUdpSocket> {
     match mask {
         Some(mask) => Arc::new(MaskedSocket {

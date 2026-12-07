@@ -6,6 +6,7 @@ mod udp;
 pub(crate) use udp::Hysteria1Udp;
 
 use crate::{
+    bootstrap::SocketProtector,
     outbound::{ConfigError, DialFailure, TargetAddr, TargetHost},
     protocols::{bind_udp_matching, parse_node_endpoint, BoxStream, UpstreamEndpoint},
     quic_obfs::{self, PacketMask},
@@ -18,6 +19,7 @@ use quinn::{crypto::rustls::QuicClientConfig, Connection, Endpoint, RecvStream, 
 use rustls::{pki_types::ServerName, RootCertStore};
 use std::{
     io,
+    net::SocketAddr,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -174,7 +176,11 @@ impl Hysteria1Upstream {
         &self.endpoint
     }
 
-    async fn session(&self) -> Result<Arc<Session>, DialFailure> {
+    async fn session(
+        &self,
+        remote: SocketAddr,
+        protector: Option<&SocketProtector>,
+    ) -> Result<Arc<Session>, DialFailure> {
         let mut slot = self.session.lock().await;
         if let Some(session) = slot
             .as_ref()
@@ -182,18 +188,19 @@ impl Hysteria1Upstream {
         {
             return Ok(session.clone());
         }
-        let session = Arc::new(self.connect_session().await?);
+        let session = Arc::new(self.connect_session(remote, protector).await?);
         *slot = Some(session.clone());
         Ok(session)
     }
 
-    async fn connect_session(&self) -> Result<Session, DialFailure> {
-        let remote = self
-            .endpoint
-            .direct_socket_addr()
-            .ok_or_else(DialFailure::protocol)?;
+    async fn connect_session(
+        &self,
+        remote: SocketAddr,
+        protector: Option<&SocketProtector>,
+    ) -> Result<Session, DialFailure> {
         let socket = quic_obfs::hysteria_socket(
             bind_udp_matching(remote),
+            protector,
             self.packet_mask.clone(),
             remote,
             self.hopping.clone(),
@@ -254,10 +261,15 @@ impl Hysteria1Upstream {
         })
     }
 
-    pub(crate) async fn connect(&self, target: TargetAddr<'_>) -> Result<BoxStream, DialFailure> {
+    pub(crate) async fn connect(
+        &self,
+        remote: SocketAddr,
+        protector: Option<&SocketProtector>,
+        target: TargetAddr<'_>,
+    ) -> Result<BoxStream, DialFailure> {
         let request = tcp_request(target)?;
         timeout(OPEN_TIMEOUT, async {
-            let session = self.session().await?;
+            let session = self.session(remote, protector).await?;
             let (mut send, mut recv) = session
                 .connection
                 .open_bi()

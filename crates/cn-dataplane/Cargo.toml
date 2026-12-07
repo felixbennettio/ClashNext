@@ -27,6 +27,7 @@ h3-quinn = "0.0.10"
 hex.workspace = true
 http = "1"
 ipnet.workspace = true
+lru.workspace = true
 md-5.workspace = true
 parking_lot.workspace = true
 percent-encoding.workspace = true
@@ -59,5 +60,6 @@ x509-cert = { version = "=0.2.5", default-features = false }
 zeroize = "1"
 
 [dev-dependencies]
+hickory-proto.workspace = true
 # Enable the upstream classic AEAD server for the ShadowTLS test peer.
 shadowsocks = { version = "=1.22.0", default-features = false, features = ["aead-cipher"] }

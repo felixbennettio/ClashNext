@@ -3,10 +3,12 @@
 mod wire;
 
 use crate::{
+    bootstrap::SocketProtector,
     outbound::{ConfigError, DialFailure, TargetAddr},
     protocols::{
         bind_udp_matching, encode_socks5_target, parse_node_endpoint, BoxStream, UpstreamEndpoint,
     },
+    quic_obfs::quinn_client_endpoint,
     telemetry::FailureKind,
     Reply,
 };
@@ -17,6 +19,7 @@ use quinn::{
 use rustls::{pki_types::ServerName, RootCertStore};
 use std::{
     io,
+    net::SocketAddr,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -153,13 +156,13 @@ impl JuicityUpstream {
         self.udp
     }
 
-    async fn new_session(&self) -> Result<Session, DialFailure> {
-        let remote = self
-            .endpoint
-            .direct_socket_addr()
-            .ok_or_else(DialFailure::protocol)?;
-        let endpoint =
-            Endpoint::client(bind_udp_matching(remote)).map_err(|_| DialFailure::general())?;
+    async fn new_session(
+        &self,
+        remote: SocketAddr,
+        protector: Option<&SocketProtector>,
+    ) -> Result<Session, DialFailure> {
+        let endpoint = quinn_client_endpoint(bind_udp_matching(remote), protector)
+            .map_err(|_| DialFailure::general())?;
         let connection = endpoint
             .connect_with(self.config.clone(), remote, &self.server_name)
             .map_err(|_| DialFailure::general())?
@@ -189,7 +192,13 @@ impl JuicityUpstream {
         })
     }
 
-    async fn open(&self, network: u8, address: &[u8]) -> Result<JuicityStream, DialFailure> {
+    async fn open(
+        &self,
+        remote: SocketAddr,
+        protector: Option<&SocketProtector>,
+        network: u8,
+        address: &[u8],
+    ) -> Result<JuicityStream, DialFailure> {
         timeout(OPEN_TIMEOUT, async {
             let session = {
                 let mut pool = self.pool.lock().await;
@@ -197,7 +206,7 @@ impl JuicityUpstream {
                     entry.opened >= MAX_STREAMS || entry.session.connection.close_reason().is_some()
                 }) {
                     *pool = Some(PoolEntry {
-                        session: Arc::new(self.new_session().await?),
+                        session: Arc::new(self.new_session(remote, protector).await?),
                         opened: 0,
                     });
                 }
@@ -229,11 +238,24 @@ impl JuicityUpstream {
         })?
     }
 
-    pub(crate) async fn connect(&self, target: TargetAddr<'_>) -> Result<BoxStream, DialFailure> {
-        Ok(Box::new(self.open(TCP, &target_wire(target)?).await?))
+    pub(crate) async fn connect(
+        &self,
+        remote: SocketAddr,
+        protector: Option<&SocketProtector>,
+        target: TargetAddr<'_>,
+    ) -> Result<BoxStream, DialFailure> {
+        Ok(Box::new(
+            self.open(remote, protector, TCP, &target_wire(target)?)
+                .await?,
+        ))
     }
 
-    pub(crate) async fn open_udp(&self, target: TargetAddr<'_>) -> Result<JuicityUdp, DialFailure> {
+    pub(crate) async fn open_udp(
+        &self,
+        remote: SocketAddr,
+        protector: Option<&SocketProtector>,
+        target: TargetAddr<'_>,
+    ) -> Result<JuicityUdp, DialFailure> {
         if !self.udp {
             return Err(DialFailure {
                 reply: Reply::CommandNotSupported,
@@ -241,7 +263,7 @@ impl JuicityUpstream {
             });
         }
         let address = target_wire(target)?;
-        let stream = self.open(UDP, &address).await?;
+        let stream = self.open(remote, protector, UDP, &address).await?;
         Ok(JuicityUdp::new(address, stream))
     }
 }

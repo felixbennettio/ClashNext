@@ -72,7 +72,7 @@ fn spawn_proxy(cfg: &Profile, extra_args: &[&str]) -> (Server, SocketAddr) {
 
 fn spawn_proxy_with_status(cfg: &Profile, extra_args: &[&str]) -> (Server, Value) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cn"));
-    cmd.args(["proxy", "serve", "--profile"])
+    cmd.args(["proxy", "serve", "--sandbox-loopback", "--profile"])
         .arg(&cfg.0)
         .args(extra_args)
         .stdout(Stdio::piped())
@@ -439,10 +439,10 @@ fn invalid_listeners_and_unsupported_outbounds_fail_before_readiness() {
             "points to listener",
         ),
         (
-            "hostname-upstream",
-            "proxies:\n  - {name: edge, type: socks5, server: proxy.example.org, port: 1080}\nrules:\n  - MATCH,edge\n",
+            "invalid-host-upstream",
+            "proxies:\n  - {name: edge, type: socks5, server: 'bad host:1080', port: 1080}\nrules:\n  - MATCH,edge\n",
             vec!["--listen", "127.0.0.1:0"],
-            "numeric IP",
+            "invalid outbound server host",
         ),
         (
             "unsupported-proto",
@@ -1589,4 +1589,247 @@ fn reject_drop_is_silent_on_mixed_listener_and_never_falls_back() {
         dns.recv(&mut [0; 1]).unwrap_err().kind(),
         io::ErrorKind::WouldBlock
     );
+}
+
+#[test]
+fn standard_mode_bootstrap_dns_resolves_trojan_domain_relays_tcp_udp_and_blocks_self_loop() {
+    use cn_dns::test_pki::issue_localhost_chain;
+    use hickory_proto::{
+        op::{Message, MessageType},
+        rr::{rdata::A, RData, Record, RecordType},
+        serialize::binary::{BinDecodable, BinDecoder},
+    };
+    use sha2::{Digest as _, Sha224};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::TlsAcceptor;
+
+    let chain = issue_localhost_chain("edge.bootstrap.test", [71u8; 32], [72u8; 32]);
+    let temp_dir = tempfile::tempdir().unwrap();
+    let ca_file = temp_dir.path().join("bootstrap-ca.der");
+    fs::write(&ca_file, &chain.ca_der).unwrap();
+
+    let dns_std = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    dns_std.set_nonblocking(true).unwrap();
+    let dns_port = dns_std.local_addr().unwrap().port();
+
+    let trojan_std = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    trojan_std.set_nonblocking(true).unwrap();
+    let trojan_port = trojan_std.local_addr().unwrap().port();
+
+    let dns_queries = Arc::new(AtomicUsize::new(0));
+    let dns_queries_bg = Arc::clone(&dns_queries);
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_cfg = chain.server_config();
+
+    let bg_thread = thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let dns_sock = tokio::net::UdpSocket::from_std(dns_std).unwrap();
+            let trojan_listener = tokio::net::TcpListener::from_std(trojan_std).unwrap();
+            let acceptor = TlsAcceptor::from(server_cfg);
+
+            let dns_job = tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => break,
+                        recv = dns_sock.recv_from(&mut buf) => {
+                            let Ok((n, peer)) = recv else { break };
+                            let mut dec = BinDecoder::new(&buf[..n]);
+                            let req = Message::read(&mut dec).unwrap();
+                            let q = req.queries()[0].clone();
+                            let mut resp = Message::new();
+                            resp.set_id(req.id())
+                                .set_message_type(MessageType::Response)
+                                .set_recursion_desired(true)
+                                .set_recursion_available(true)
+                                .add_query(q.clone());
+                            if q.name().to_ascii().eq_ignore_ascii_case("edge.bootstrap.test.")
+                                && q.query_type() == RecordType::A
+                            {
+                                dns_queries_bg.fetch_add(1, Ordering::Relaxed);
+                                resp.add_answer(Record::from_rdata(
+                                    q.name().clone(),
+                                    120,
+                                    RData::A(A(Ipv4Addr::LOCALHOST)),
+                                ));
+                            }
+                            let wire = resp.to_vec().unwrap();
+                            dns_sock.send_to(&wire, peer).await.unwrap();
+                        }
+                    }
+                }
+            });
+
+            let trojan_job = tokio::spawn(async move {
+                let expected_cred = hex::encode(Sha224::digest(b"bootstrap-trojan-secret"));
+                for _ in 0..2 {
+                    let (tcp, _) = tokio::time::timeout(WAIT, trojan_listener.accept())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let mut tls = acceptor.accept(tcp).await.unwrap();
+                    assert_eq!(tls.get_ref().1.server_name(), Some("edge.bootstrap.test"));
+
+                    let mut cred = [0u8; 58];
+                    tls.read_exact(&mut cred).await.unwrap();
+                    assert_eq!(&cred[..56], expected_cred.as_bytes());
+                    assert_eq!(&cred[56..], b"\r\n");
+
+                    let mut cmd_atyp_len = [0u8; 3];
+                    tls.read_exact(&mut cmd_atyp_len).await.unwrap();
+                    let cmd = cmd_atyp_len[0];
+                    assert_eq!(cmd_atyp_len[1], 3);
+                    let mut host = vec![0u8; usize::from(cmd_atyp_len[2])];
+                    tls.read_exact(&mut host).await.unwrap();
+                    let _dst_port = tls.read_u16().await.unwrap();
+                    let mut crlf = [0u8; 2];
+                    tls.read_exact(&mut crlf).await.unwrap();
+                    assert_eq!(&crlf, b"\r\n");
+
+                    match cmd {
+                        1 => {
+                            assert_eq!(host, b"tcp.remote.test");
+                            let mut body = Vec::new();
+                            tls.read_to_end(&mut body).await.unwrap();
+                            tls.write_all(b"TRJ-TCP:").await.unwrap();
+                            tls.write_all(&body).await.unwrap();
+                            let _ = tls.shutdown().await;
+                        }
+                        3 => {
+                            assert_eq!(host, b"udp.remote.test");
+                            let atyp = tls.read_u8().await.unwrap();
+                            assert_eq!(atyp, 3);
+                            let dlen = tls.read_u8().await.unwrap();
+                            let mut dhost = vec![0u8; usize::from(dlen)];
+                            tls.read_exact(&mut dhost).await.unwrap();
+                            assert_eq!(dhost, b"udp.remote.test");
+                            let dport = tls.read_u16().await.unwrap();
+                            let plen = usize::from(tls.read_u16().await.unwrap());
+                            tls.read_exact(&mut crlf).await.unwrap();
+                            assert_eq!(&crlf, b"\r\n");
+                            let mut payload = vec![0u8; plen];
+                            tls.read_exact(&mut payload).await.unwrap();
+
+                            let mut reply_payload = b"TRJ-UDP:".to_vec();
+                            reply_payload.extend_from_slice(&payload);
+                            let mut frame = Vec::new();
+                            frame.push(3);
+                            frame.push(dlen);
+                            frame.extend_from_slice(&dhost);
+                            frame.extend_from_slice(&dport.to_be_bytes());
+                            frame.extend_from_slice(&(reply_payload.len() as u16).to_be_bytes());
+                            frame.extend_from_slice(b"\r\n");
+                            frame.extend_from_slice(&reply_payload);
+                            tls.write_all(&frame).await.unwrap();
+                            tls.flush().await.unwrap();
+                        }
+                        other => panic!("unexpected Trojan command {other}"),
+                    }
+                }
+            });
+
+            trojan_job.await.unwrap();
+            dns_job.await.unwrap();
+        });
+    });
+
+    let cfg = profile(
+        "bootstrap-standard",
+        &format!(
+            "\
+mixed-port: 0
+dns:
+  enable: false
+  direct-nameserver: ['127.0.0.1:{dns_port}']
+proxies:
+  - name: edge-trojan
+    type: trojan
+    server: edge.bootstrap.test
+    port: {trojan_port}
+    password: bootstrap-trojan-secret
+    udp: true
+rules:
+  - DOMAIN,tcp.remote.test,edge-trojan
+  - DOMAIN,udp.remote.test,edge-trojan
+  - IP-CIDR,127.0.0.1/32,DIRECT,no-resolve
+  - MATCH,REJECT
+"
+        ),
+    );
+
+    // Spawn WITHOUT `--sandbox-loopback` so `NetworkScope::Standard` is active.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cn"));
+    cmd.args(["proxy", "serve", "--profile"])
+        .arg(&cfg.0)
+        .arg("--tls-ca-cert")
+        .arg(&ca_file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut daemon = Server(cmd.spawn().unwrap());
+    let stdout = daemon.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(BufReader::new(stdout).lines().next());
+    });
+    let ready_line = rx.recv_timeout(WAIT).unwrap().unwrap().unwrap();
+    let ready: Value = serde_json::from_str(&ready_line).unwrap();
+    let proxy_addr: SocketAddr = ready["listening"].as_str().unwrap().parse().unwrap();
+
+    // 1. TCP over Trojan resolved via Bootstrap DNS with automatic SAN/SNI `edge.bootstrap.test`.
+    let (mut tcp_cli, rep_tcp) = socks5_connect(proxy_addr, &domain_wire("tcp.remote.test"), 8443);
+    assert_eq!(rep_tcp, 0);
+    tcp_cli.write_all(b"hello-bootstrap").unwrap();
+    tcp_cli.shutdown(Shutdown::Write).unwrap();
+    let mut tcp_out = Vec::new();
+    tcp_cli.read_to_end(&mut tcp_out).unwrap();
+    assert_eq!(tcp_out, b"TRJ-TCP:hello-bootstrap");
+    assert!(dns_queries.load(Ordering::Relaxed) >= 1);
+
+    // 2. UDP over Trojan via SOCKS5 UDP ASSOCIATE.
+    let mut s5_ctrl = TcpStream::connect_timeout(&proxy_addr, WAIT).unwrap();
+    s5_ctrl.set_read_timeout(Some(WAIT)).unwrap();
+    s5_ctrl.set_write_timeout(Some(WAIT)).unwrap();
+    s5_ctrl.write_all(&[5, 1, 0]).unwrap();
+    let mut greet = [0u8; 2];
+    s5_ctrl.read_exact(&mut greet).unwrap();
+    assert_eq!(greet, [5, 0]);
+    s5_ctrl.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+    let mut assoc = [0u8; 10];
+    s5_ctrl.read_exact(&mut assoc).unwrap();
+    assert_eq!(&assoc[..4], &[5, 0, 0, 1]);
+    let relay_port = u16::from_be_bytes([assoc[8], assoc[9]]);
+    let relay_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, relay_port));
+
+    let udp_cli = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    udp_cli.set_read_timeout(Some(WAIT)).unwrap();
+    udp_cli.set_write_timeout(Some(WAIT)).unwrap();
+    let dom = b"udp.remote.test";
+    let mut dgram = vec![0, 0, 0, 3, dom.len() as u8];
+    dgram.extend_from_slice(dom);
+    dgram.extend_from_slice(&5353u16.to_be_bytes());
+    let hdr_len = dgram.len();
+    dgram.extend_from_slice(b"dgram-bootstrap");
+    udp_cli.send_to(&dgram, relay_addr).unwrap();
+    let mut rbuf = [0u8; 256];
+    let (rn, _) = udp_cli.recv_from(&mut rbuf).unwrap();
+    assert_eq!(&rbuf[hdr_len..rn], b"TRJ-UDP:dgram-bootstrap");
+    drop(s5_ctrl);
+
+    // 3. `DIRECT` self-listener loop to `proxy_addr` is rejected with `Reply::NotAllowed` (2).
+    let (mut loop_cli, rep_loop) =
+        socks5_connect(proxy_addr, &[1, 127, 0, 0, 1], proxy_addr.port());
+    assert_eq!(rep_loop, 2);
+    assert_eq!(loop_cli.read(&mut [0u8; 1]).unwrap(), 0);
+
+    let _ = stop_tx.send(());
+    bg_thread.join().unwrap();
+    daemon.stop();
 }

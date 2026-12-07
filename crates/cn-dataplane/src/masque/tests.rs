@@ -133,7 +133,8 @@ async fn streamed_capsules_and_authentication_status() {
     timeout(Duration::from_secs(12), async {
         let chain = issue_localhost_chain(HOST, [2; 32], [3; 32]);
         let peer = peer(&chain, false);
-        let port = peer.local_addr().unwrap().port();
+        let remote = peer.local_addr().unwrap();
+        let port = remote.port();
         let server = async {
             let (_conn, mut stream) = accept(&peer, false, "%3A%3A1", TOKEN, 200).await;
             let mut incoming = Vec::new();
@@ -161,7 +162,7 @@ async fn streamed_capsules_and_authentication_status() {
                     &chain.root_store(),
                 )
                 .unwrap();
-                match upstream.open_udp(target).await {
+                match upstream.open_udp(remote, None, target).await {
                     Ok(session) if accepted => {
                         session.send(PING).await.unwrap();
                         assert_eq!(session.recv().await.unwrap(), PONG);

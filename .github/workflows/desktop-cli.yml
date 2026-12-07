@@ -78,6 +78,7 @@ jobs:
           python -I -c 'import os, pathlib, subprocess; p = os.environ["CLASHNEXT_TEST_CN"]; help_text = subprocess.check_output([p, "proxy", "serve", "--help"]); assert b"--engine-bin" not in help_text; assert b"mihomo" not in help_text; assert b"cannot start bridge executable" not in pathlib.Path(p).read_bytes(); print("default edition excludes external engine options and bridge startup code", flush=True)'
           python -I -c 'import os, subprocess; assert b"--tail-control" not in subprocess.check_output([os.environ["CLASHNEXT_TEST_CN"], "proxy", "serve", "--help"])'
           python -I -c 'import os, subprocess; help_text = subprocess.check_output([os.environ["CLASHNEXT_TEST_CN"], "doctor", "--help"]); assert b"--engine-bin" not in help_text; assert b"mihomo" not in help_text; print("Store doctor excludes external engine probes", flush=True)'
+          python -I .github/scripts/tui_pty_test.py
           cargo +stable test -p cn-ir --lib snell
           cargo +stable test -p cn-dataplane --lib snell::tests
           cargo +stable test -p cn-dataplane --lib --features direct_edition tail::tests

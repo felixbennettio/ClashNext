@@ -1,5 +1,7 @@
+mod cui;
 mod doctor;
 mod live_cli;
+mod tui;
 mod update_rules;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -71,6 +73,10 @@ enum Command {
     Connections(live_cli::ConnectionsArgs),
     /// Display live upload/download rates, totals, and 60-second traffic history.
     Traffic(live_cli::TrafficArgs),
+    /// Interactive fuzzy group & outbound selector (`Enter` switches and confirms, `Esc` cancels).
+    Cui(cui::CuiArgs),
+    /// Full-screen real-time signal console (`ratatui` + `crossterm`).
+    Tui(tui::TuiArgs),
     /// Serve profile DNS or query a resolver.
     #[command(subcommand)]
     Dns(DnsAction),
@@ -697,6 +703,8 @@ fn run() -> Result<Option<Value>, String> {
         Command::Nodes(args) => live_cli::run_nodes(args),
         Command::Connections(args) => live_cli::run_connections(args),
         Command::Traffic(args) => live_cli::run_traffic(args),
+        Command::Cui(args) => cui::run(args),
+        Command::Tui(args) => tui::run(args),
         Command::Dns(DnsAction::Query { name, resolver }) => {
             // All routes point at the selected resolver, including domestic and MagicDNS names.
             let endpoint = resolver.to_string();

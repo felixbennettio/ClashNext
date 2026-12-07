@@ -60,7 +60,7 @@ axum = { version = "0.7", features = ["ws", "json", "macros"] }
 tower-http = { version = "0.6", features = ["cors"] }
 uniffi = { version = "0.28", features = ["tokio"] }
 clap = { version = "4.5", features = ["derive", "env"] }
-ratatui = "0.29"
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
 crossterm = "0.28"
 
 # Internal workspace crates

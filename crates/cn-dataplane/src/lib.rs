@@ -1820,10 +1820,6 @@ rules: ['MATCH,h9']
 ";
         for (yaml, expected_reason) in [
             (
-                "mode: global\nrules: ['MATCH,DIRECT']",
-                "proxy requires rule mode",
-            ),
-            (
                 "proxies:\n  - {name: edge, type: socks5, server: 999.999.999.999, port: 1080}\nrules: ['MATCH,edge']",
                 "invalid outbound server host",
             ),

@@ -19,6 +19,10 @@ pub const CN_FORMAT_CLASH: u32 = 0;
 pub const CN_FORMAT_SURGE: u32 = 1;
 pub const CN_FORMAT_SINGBOX: u32 = 2;
 
+pub const CN_MODE_RULE: u32 = 0;
+pub const CN_MODE_GLOBAL: u32 = 1;
+pub const CN_MODE_DIRECT: u32 = 2;
+
 pub(crate) fn parse_profile_by_format(format: u32, input: &str) -> Option<IrProfile> {
     match format {
         CN_FORMAT_CLASH => import_clash_yaml(input).ok(),
@@ -206,6 +210,29 @@ rules: []
             unsafe { cn_runtime_select_group(handle, b"Main".as_ptr(), 4, b"DIRECT".as_ptr(), 6) },
             0
         );
+
+        // Verify FFI routing mode getter/setter and error contracts
+        let mut mode_out = 99u32;
+        assert_eq!(
+            unsafe { cn_runtime_get_mode(std::ptr::null(), &mut mode_out) },
+            1
+        );
+        assert_eq!(
+            unsafe { cn_runtime_get_mode(handle, std::ptr::null_mut()) },
+            1
+        );
+        assert_eq!(
+            unsafe { cn_runtime_set_mode(std::ptr::null(), CN_MODE_RULE) },
+            1
+        );
+        assert_eq!(unsafe { cn_runtime_set_mode(handle, 99) }, 1);
+        assert_eq!(unsafe { cn_runtime_get_mode(handle, &mut mode_out) }, 0);
+        assert_eq!(mode_out, CN_MODE_RULE);
+        for next_mode in [CN_MODE_GLOBAL, CN_MODE_DIRECT, CN_MODE_RULE] {
+            assert_eq!(unsafe { cn_runtime_set_mode(handle, next_mode) }, 0);
+            assert_eq!(unsafe { cn_runtime_get_mode(handle, &mut mode_out) }, 0);
+            assert_eq!(mode_out, next_mode);
+        }
 
         // Allocate 2 Fake-IP entries on the attached SharedDns and verify `cn_runtime_memory_warning` evicts them!
         let dns = unsafe { &*handle }.proxy_runtime.dns().unwrap();

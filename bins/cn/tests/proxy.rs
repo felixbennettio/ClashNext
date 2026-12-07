@@ -636,7 +636,7 @@ fn live_group_selection_failover_stats_and_hot_reload_work_end_to_end() {
     assert!(stats_resp["stats"]["bytes_downloaded"].as_u64().unwrap() >= 14);
 
     // 3. Write an invalid profile and trigger reload -> fails closed while preserving active rules and `held`.
-    fs::write(&cfg.0, "mode: global\nrules: ['MATCH,DIRECT']\n").unwrap();
+    fs::write(&cfg.0, "allow-lan: true\nrules: ['MATCH,DIRECT']\n").unwrap();
     let bad_reload = control_call(control_addr, json!({"op": "reload"}));
     assert_eq!(bad_reload["ok"], false);
 

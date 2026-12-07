@@ -198,12 +198,11 @@ struct Proxy {
     cnrb: Option<PathBuf>,
     /// Follow committed signed CNRB updates in this app-private rules update state directory.
     #[arg(long, conflicts_with = "cnrb")]
-    #[cfg_attr(feature = "direct_edition", arg(conflicts_with_all = ["bridge_mihomo", "bridge_xray", "tail_control"]))]
     rule_state_dir: Option<PathBuf>,
     /// Loopback bind address; defaults to 127.0.0.1:<mixed-port>.
     #[arg(long)]
     listen: Option<SocketAddr>,
-    /// Optional loopback JSON-line control socket (`stats`, `select`, `reload`).
+    /// Optional loopback JSON-line control socket (`stats`, `select`, `set_mode`, `reload`).
     #[arg(long)]
     control: Option<SocketAddr>,
     /// Optional loopback Clash-compatible HTTP REST controller (`/version`, `/proxies`, `/rules`, `/traffic`, `/configs`).
@@ -232,15 +231,15 @@ struct Proxy {
     tls_ca_cert: Option<PathBuf>,
     /// Explicit Mihomo path for SSR, Snell, and Mieru. Snell v4/v5 requires a capable engine (e.g. v1.19.34).
     #[cfg(feature = "direct_edition")]
-    #[arg(long, conflicts_with_all = ["control", "http_controller"])]
+    #[arg(long)]
     bridge_mihomo: Option<PathBuf>,
     /// Path to a trusted Xray v25.10.15 executable for TCP-only VLESS (system TLS roots).
     #[cfg(feature = "direct_edition")]
-    #[arg(long, value_name = "EXECUTABLE", conflicts_with_all = ["control", "http_controller", "bridge_mihomo", "tail_control", "tls_ca_cert"])]
+    #[arg(long, value_name = "EXECUTABLE", conflicts_with_all = ["bridge_mihomo", "tail_control", "tls_ca_cert"])]
     bridge_xray: Option<PathBuf>,
     /// Absolute path to a trusted TS2021 control helper. Rust forwards through direct peer endpoints.
     #[cfg(feature = "direct_edition")]
-    #[arg(long, conflicts_with_all = ["control", "http_controller", "bridge_mihomo"])]
+    #[arg(long, conflicts_with = "bridge_mihomo")]
     tail_control: Option<PathBuf>,
 }
 #[derive(Subcommand)]
@@ -354,6 +353,18 @@ fn read_profile(path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "profile is not UTF-8".into())
 }
 
+fn parse_routing_mode(raw: &str) -> Option<cn_ir::model::RoutingMode> {
+    if raw.eq_ignore_ascii_case("rule") {
+        Some(cn_ir::model::RoutingMode::Rule)
+    } else if raw.eq_ignore_ascii_case("global") {
+        Some(cn_ir::model::RoutingMode::Global)
+    } else if raw.eq_ignore_ascii_case("direct") {
+        Some(cn_ir::model::RoutingMode::Direct)
+    } else {
+        None
+    }
+}
+
 async fn handle_control_client(
     stream: TcpStream,
     runtime: Arc<ProxyRuntime>,
@@ -372,8 +383,22 @@ async fn handle_control_client(
                 Some("diagnostics") => doctor::live(&runtime),
                 Some("stats") => json!({
                     "ok": true,
+                    "mode": runtime.routing_mode(),
                     "stats": runtime.snapshot(),
                 }),
+                Some("set_mode") => {
+                    match cmd
+                        .get("mode")
+                        .and_then(Value::as_str)
+                        .and_then(parse_routing_mode)
+                    {
+                        Some(mode) => {
+                            runtime.set_routing_mode(mode);
+                            json!({"ok": true, "mode": runtime.routing_mode()})
+                        }
+                        None => json!({"ok": false, "error": "invalid routing mode"}),
+                    }
+                }
                 Some("select") => {
                     let group = cmd.get("group").and_then(Value::as_str);
                     let member = cmd.get("member").and_then(Value::as_str);
@@ -622,13 +647,23 @@ fn run() -> Result<Option<Value>, String> {
                         .map_err(io::Error::other)
                     };
                     #[cfg(feature = "direct_edition")]
-                    let mut stop = args
-                        .bridge_mihomo
-                        .as_ref()
-                        .or(args.bridge_xray.as_ref())
-                        .or(args.tail_control.as_ref())
-                        .map(|_| bridge_shutdown())
-                        .transpose()?;
+                    let has_supervised = args.bridge_mihomo.is_some()
+                        || args.bridge_xray.is_some()
+                        || args.tail_control.is_some();
+                    #[cfg(feature = "direct_edition")]
+                    let mut stop = has_supervised.then(bridge_shutdown).transpose()?;
+                    #[cfg(feature = "direct_edition")]
+                    let all_outbounds = args.cnrb.is_some() || args.rule_state_dir.is_some();
+                    #[cfg(feature = "direct_edition")]
+                    let initial_supervised_rules = if has_supervised {
+                        args.rule_state_dir
+                            .as_deref()
+                            .map(cn_updater::read_committed_rules)
+                            .transpose()
+                            .map_err(io::Error::other)?
+                    } else {
+                        None
+                    };
                     #[cfg(feature = "direct_edition")]
                     let (runtime, bridge) = if let Some(path) = &args.bridge_mihomo {
                         let (runtime, bridge) =
@@ -636,6 +671,7 @@ fn run() -> Result<Option<Value>, String> {
                                 &ir,
                                 path,
                                 args.cnrb.as_deref(),
+                                all_outbounds,
                                 roots.clone(),
                             )
                             .await
@@ -646,6 +682,7 @@ fn run() -> Result<Option<Value>, String> {
                             &ir,
                             path,
                             args.cnrb.as_deref(),
+                            all_outbounds,
                         )
                         .await
                         .map_err(io::Error::other)?;
@@ -656,6 +693,7 @@ fn run() -> Result<Option<Value>, String> {
                                 &ir,
                                 path,
                                 args.cnrb.as_deref(),
+                                all_outbounds,
                                 roots.clone(),
                             )
                             .map_err(io::Error::other)?,
@@ -668,6 +706,14 @@ fn run() -> Result<Option<Value>, String> {
                     let runtime = native_runtime()?;
 
                     let result = async {
+                        #[cfg(feature = "direct_edition")]
+                        if has_supervised {
+                            runtime.lock_supervised_outbounds();
+                            if let Some(rules) = initial_supervised_rules {
+                                runtime.reload_rules(rules).map_err(io::Error::other)?;
+                                runtime.require_signed_rule_updates();
+                            }
+                        }
                         runtime.set_sniff_enabled(args.sniff);
                         if args.sandbox_loopback {
                             runtime.set_network_scope(cn_dataplane::NetworkScope::LoopbackSandbox);

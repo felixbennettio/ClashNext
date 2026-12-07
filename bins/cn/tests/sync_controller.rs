@@ -675,3 +675,273 @@ rules:
     daemon.stop();
     let _ = stop_mock.send(());
 }
+
+#[test]
+fn live_routing_modes_switch_over_http_and_json_controllers_without_interrupting_stream() {
+    use std::net::{Ipv4Addr, Shutdown, TcpListener};
+
+    let s1_std = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    s1_std.set_nonblocking(true).unwrap();
+    let s1_port = s1_std.local_addr().unwrap().port();
+
+    let s2_std = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    s2_std.set_nonblocking(true).unwrap();
+    let s2_port = s2_std.local_addr().unwrap().port();
+
+    let direct_std = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    direct_std.set_nonblocking(true).unwrap();
+    let direct_port = direct_std.local_addr().unwrap().port();
+
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let s1 = tokio::net::TcpListener::from_std(s1_std).unwrap();
+            let s2 = tokio::net::TcpListener::from_std(s2_std).unwrap();
+            let direct = tokio::net::TcpListener::from_std(direct_std).unwrap();
+
+            async fn serve_tagged_socks(listener: tokio::net::TcpListener, prefix: &'static [u8]) {
+                while let Ok((mut c, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut greet = [0u8; 2];
+                        if c.read_exact(&mut greet).await.is_err() {
+                            return;
+                        }
+                        let mut methods = vec![0u8; usize::from(greet[1])];
+                        if c.read_exact(&mut methods).await.is_err() {
+                            return;
+                        }
+                        if c.write_all(&[5, 0]).await.is_err() {
+                            return;
+                        }
+                        let mut hdr = [0u8; 4];
+                        if c.read_exact(&mut hdr).await.is_err() || hdr[1] != 1 {
+                            return;
+                        }
+                        let skip = match hdr[3] {
+                            1 => 4 + 2,
+                            4 => 16 + 2,
+                            3 => {
+                                let Ok(len) = c.read_u8().await else { return };
+                                usize::from(len) + 2
+                            }
+                            _ => return,
+                        };
+                        let mut rest = vec![0u8; skip];
+                        if c.read_exact(&mut rest).await.is_err() {
+                            return;
+                        }
+                        if c.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let mut byte = [0u8; 1];
+                        while c.read_exact(&mut byte).await.is_ok() {
+                            let mut out = prefix.to_vec();
+                            out.push(byte[0]);
+                            if c.write_all(&out).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            }
+
+            tokio::spawn(serve_tagged_socks(s1, b"S1:"));
+            tokio::spawn(serve_tagged_socks(s2, b"S2:"));
+            tokio::spawn(async move {
+                while let Ok((mut c, _)) = direct.accept().await {
+                    tokio::spawn(async move {
+                        let mut byte = [0u8; 1];
+                        while c.read_exact(&mut byte).await.is_ok() {
+                            if c.write_all(&[b'D', b'R', b':', byte[0]]).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+
+            loop {
+                if stop_rx.try_recv().is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+    });
+
+    let profile_file = temp("s22-live-modes.yaml");
+    fs::write(
+        &profile_file.0,
+        format!(
+            "\
+mixed-port: 0
+mode: global
+secret: s22-secret
+proxies:
+  - {{name: s1, type: socks5, server: 127.0.0.1, port: {s1_port}}}
+  - {{name: s2, type: socks5, server: 127.0.0.1, port: {s2_port}}}
+proxy-groups:
+  - {{name: Main, type: select, proxies: [s1, s2]}}
+rules:
+  - DOMAIN,rule.corp.test,s2
+  - MATCH,REJECT
+"
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cn"))
+        .args([
+            "proxy",
+            "serve",
+            "--sandbox-loopback",
+            "--control",
+            "127.0.0.1:0",
+            "--http-controller",
+            "127.0.0.1:0",
+            "--profile",
+        ])
+        .arg(&profile_file.0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut daemon = Daemon(child);
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(BufReader::new(stdout).lines().next());
+    });
+    let ready_line = rx.recv_timeout(WAIT).unwrap().unwrap().unwrap();
+    let ready: Value = serde_json::from_str(&ready_line).unwrap();
+    let proxy_addr: SocketAddr = ready["listening"].as_str().unwrap().parse().unwrap();
+    let ctrl_addr: SocketAddr = ready["control"].as_str().unwrap().parse().unwrap();
+    let http_addr: SocketAddr = ready["http_controller"].as_str().unwrap().parse().unwrap();
+
+    let control_call = |payload: Value| -> Value {
+        let mut s = TcpStream::connect_timeout(&ctrl_addr, WAIT).unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        s.set_write_timeout(Some(WAIT)).unwrap();
+        let mut line = payload.to_string();
+        line.push('\n');
+        s.write_all(line.as_bytes()).unwrap();
+        let mut resp = String::new();
+        BufReader::new(s).read_line(&mut resp).unwrap();
+        serde_json::from_str(&resp).unwrap()
+    };
+
+    let socks_open = |addr_wire: &[u8], port: u16| -> (TcpStream, u8) {
+        let mut s = TcpStream::connect_timeout(&proxy_addr, WAIT).unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        s.set_write_timeout(Some(WAIT)).unwrap();
+        s.write_all(&[5, 1, 0]).unwrap();
+        let mut greet = [0u8; 2];
+        s.read_exact(&mut greet).unwrap();
+        assert_eq!(greet, [5, 0]);
+        let mut req = vec![5, 1, 0];
+        req.extend_from_slice(addr_wire);
+        req.extend_from_slice(&port.to_be_bytes());
+        s.write_all(&req).unwrap();
+        let mut rep = [0u8; 10];
+        s.read_exact(&mut rep).unwrap();
+        (s, rep[1])
+    };
+
+    // 1. Verify initial Global mode on both controllers
+    let (code, cfg) = http_req(http_addr, "GET", "/configs", Some("s22-secret"), None);
+    assert_eq!(code, 200);
+    assert_eq!(cfg, json!({"mode": "global", "allow-lan": false}));
+    assert_eq!(control_call(json!({"op": "stats"}))["mode"], "global");
+    assert_eq!(control_call(json!({"op": "diagnostics"}))["mode"], "global");
+
+    // 2. Open long-lived TCP stream in Global mode -> routes via GLOBAL -> Main -> s1
+    let (mut held, rep) = socks_open(&[1, 127, 0, 0, 1], direct_port);
+    assert_eq!(rep, 0);
+    let mut buf4 = [0u8; 4];
+    held.write_all(b"1").unwrap();
+    held.read_exact(&mut buf4).unwrap();
+    assert_eq!(&buf4, b"S1:1");
+
+    // 3. Switch GLOBAL selector to s2 via PUT /proxies/GLOBAL while `held` stays on s1
+    let (sel_code, _) = http_req(
+        http_addr,
+        "PUT",
+        "/proxies/GLOBAL",
+        Some("s22-secret"),
+        Some(&json!({"name": "s2"})),
+    );
+    assert_eq!(sel_code, 204);
+    let (mut c_s2, rep) = socks_open(&[1, 127, 0, 0, 1], direct_port);
+    assert_eq!(rep, 0);
+    c_s2.write_all(b"a").unwrap();
+    c_s2.read_exact(&mut buf4).unwrap();
+    assert_eq!(&buf4, b"S2:a");
+    let _ = c_s2.shutdown(Shutdown::Both);
+
+    held.write_all(b"2").unwrap();
+    held.read_exact(&mut buf4).unwrap();
+    assert_eq!(&buf4, b"S1:2");
+
+    // 4. Switch Global -> Direct via HTTP PATCH /configs -> new connection hits direct server
+    let (patch_code, _) = http_req(
+        http_addr,
+        "PATCH",
+        "/configs",
+        Some("s22-secret"),
+        Some(&json!({"mode": "Direct"})),
+    );
+    assert_eq!(patch_code, 204);
+    assert_eq!(control_call(json!({"op": "stats"}))["mode"], "direct");
+    let (mut c_dir, rep) = socks_open(&[1, 127, 0, 0, 1], direct_port);
+    assert_eq!(rep, 0);
+    c_dir.write_all(b"b").unwrap();
+    c_dir.read_exact(&mut buf4).unwrap();
+    assert_eq!(&buf4, b"DR:b");
+    let _ = c_dir.shutdown(Shutdown::Both);
+
+    held.write_all(b"3").unwrap();
+    held.read_exact(&mut buf4).unwrap();
+    assert_eq!(&buf4, b"S1:3");
+
+    // 5. Switch Direct -> Rule via JSON-line `set_mode` -> rules take effect while `held` continues
+    let bad_mode = control_call(json!({"op": "set_mode", "mode": "unknown"}));
+    assert_eq!(bad_mode["ok"], false);
+    assert_eq!(bad_mode["error"], "invalid routing mode");
+
+    let set_rule = control_call(json!({"op": "set_mode", "mode": "RULE"}));
+    assert_eq!(set_rule, json!({"ok": true, "mode": "rule"}));
+    let (code, cfg) = http_req(http_addr, "GET", "/configs", Some("s22-secret"), None);
+    assert_eq!(code, 200);
+    assert_eq!(cfg["mode"], "rule");
+
+    // Unmatched IP hits `MATCH,REJECT` (SOCKS5 reply 2)
+    let (_, denied_rep) = socks_open(&[1, 127, 0, 0, 1], direct_port);
+    assert_eq!(denied_rep, 2);
+
+    // `rule.corp.test` matches `DOMAIN,rule.corp.test,s2`
+    let dom = b"rule.corp.test";
+    let mut dom_wire = vec![3, dom.len() as u8];
+    dom_wire.extend_from_slice(dom);
+    let (mut c_rule, rep) = socks_open(&dom_wire, direct_port);
+    assert_eq!(rep, 0);
+    c_rule.write_all(b"c").unwrap();
+    c_rule.read_exact(&mut buf4).unwrap();
+    assert_eq!(&buf4, b"S2:c");
+    let _ = c_rule.shutdown(Shutdown::Both);
+
+    // Pre-existing `held` connection is still alive!
+    held.write_all(b"4").unwrap();
+    held.read_exact(&mut buf4).unwrap();
+    assert_eq!(&buf4, b"S1:4");
+
+    daemon.stop();
+    let _ = stop_tx.send(());
+}

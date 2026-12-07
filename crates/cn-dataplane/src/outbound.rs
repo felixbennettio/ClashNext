@@ -830,8 +830,7 @@ pub struct OutboundTable {
 }
 
 impl OutboundTable {
-    /// Only permits loopback-bounded `DIRECT`, `REJECT` and `REJECT-DROP`.
-    pub fn direct_only() -> Self {
+    fn builtins() -> Self {
         let mut nodes = HashMap::with_capacity(3);
         nodes.insert("DIRECT".to_string(), RouteAction::Direct);
         nodes.insert("REJECT".to_string(), RouteAction::Reject);
@@ -841,6 +840,22 @@ impl OutboundTable {
             groups: HashMap::new(),
             drop_targets: HashSet::from(["REJECT-DROP".to_owned()]),
         }
+    }
+
+    /// Only permits `DIRECT`, `REJECT` and `REJECT-DROP`, plus the default `GLOBAL` selector.
+    pub fn direct_only() -> Self {
+        let mut table = Self::builtins();
+        table.groups.insert(
+            "GLOBAL".to_string(),
+            CompiledGroup {
+                strategy: GroupStrategy::Select {
+                    default: "DIRECT".to_string(),
+                },
+                members: vec!["DIRECT".to_string(), "REJECT".to_string()],
+                test_url: "https://www.gstatic.com/generate_204".to_string(),
+            },
+        );
+        table
     }
 
     /// Compiles every route target and reachable group member referenced by
@@ -884,12 +899,10 @@ impl OutboundTable {
         all_outbounds: bool,
         mut compile: impl FnMut(&OutboundNode) -> Result<RouteAction, ConfigError>,
     ) -> Result<Self, ConfigError> {
-        if profile.mode != RoutingMode::Rule {
-            return Err(ConfigError::new("profile.mode", "proxy requires rule mode"));
-        }
-        let mut table = Self::direct_only();
+        let compile_all = all_outbounds || profile.mode == RoutingMode::Global;
+        let mut table = Self::builtins();
         let mut visiting = HashSet::new();
-        if all_outbounds {
+        if compile_all {
             for (index, node) in profile.nodes.iter().enumerate() {
                 table.compile_target(
                     profile,
@@ -912,6 +925,16 @@ impl OutboundTable {
                     0,
                 )?;
             }
+        } else if profile.find_group("GLOBAL").is_some() {
+            table.compile_target(
+                profile,
+                &mut compile,
+                "GLOBAL",
+                "proxy-groups[GLOBAL]",
+                &mut visiting,
+                0,
+                0,
+            )?;
         }
         for (index, rule) in profile.rules.iter().enumerate() {
             table.compile_target(
@@ -924,8 +947,49 @@ impl OutboundTable {
                 0,
             )?;
         }
+        table.synthesize_global_group(profile);
         table.verify_chain_bounds()?;
         Ok(table)
+    }
+
+    fn synthesize_global_group(&mut self, profile: &IrProfile) {
+        if self.groups.contains_key("GLOBAL") || self.nodes.contains_key("GLOBAL") {
+            return;
+        }
+        let mut members = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_unique = |name: &str| {
+            if seen.insert(name.to_owned()) {
+                members.push(name.to_owned());
+            }
+        };
+        for group in &profile.groups {
+            if self.groups.contains_key(&group.name) {
+                push_unique(&group.name);
+            }
+        }
+        for node in &profile.nodes {
+            if !matches!(node.name.as_str(), "DIRECT" | "REJECT" | "REJECT-DROP")
+                && self.nodes.contains_key(&node.name)
+            {
+                push_unique(&node.name);
+            }
+        }
+        push_unique("DIRECT");
+        push_unique("REJECT");
+
+        let default = members[0].clone();
+        if members.iter().any(|member| self.can_drop(member)) {
+            self.drop_targets.insert("GLOBAL".to_owned());
+        }
+        self.groups.insert(
+            "GLOBAL".to_owned(),
+            CompiledGroup {
+                strategy: GroupStrategy::Select { default },
+                members,
+                test_url: "https://www.gstatic.com/generate_204".to_owned(),
+            },
+        );
     }
 
     #[allow(clippy::too_many_arguments)]

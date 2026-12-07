@@ -1,7 +1,10 @@
 //! Loopback Clash-compatible HTTP/1.1 REST controller with constant-time Bearer `secret` auth.
 
 use crate::{outbound::SelectionError, prober::ProbeError, runtime::ProxyRuntime};
-use cn_ir::{clash::import_clash_yaml, singbox::import_singbox_json, surge::import_surge_conf};
+use cn_ir::{
+    clash::import_clash_yaml, model::RoutingMode, singbox::import_singbox_json,
+    surge::import_surge_conf,
+};
 use percent_encoding::percent_decode_str;
 use ring::constant_time::verify_slices_are_equal;
 use serde_json::{json, Value};
@@ -127,12 +130,8 @@ async fn handle_connection(
             Ok(Some(r)) => r,
             Ok(None) => return,
             Err(status) => {
-                let _ = write_json_response(
-                    &mut stream,
-                    status,
-                    Some(&json!({"message": status})),
-                )
-                .await;
+                let _ = write_json_response(&mut stream, status, Some(&json!({"message": status})))
+                    .await;
                 return;
             }
         };
@@ -167,9 +166,7 @@ fn verify_bearer(header: Option<&str>, expected: &[u8]) -> bool {
     verify_slices_are_equal(token, expected).is_ok()
 }
 
-async fn read_http_request(
-    stream: &mut TcpStream,
-) -> Result<Option<HttpRequest>, &'static str> {
+async fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, &'static str> {
     let mut buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 1024];
     let header_end = loop {
@@ -179,7 +176,10 @@ async fn read_http_request(
         if buf.len() >= MAX_HEADER_BYTES {
             return Err("431 Request Header Fields Too Large");
         }
-        let n = stream.read(&mut chunk).await.map_err(|_| "400 Bad Request")?;
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|_| "400 Bad Request")?;
         if n == 0 {
             if buf.is_empty() {
                 return Ok(None);
@@ -258,9 +258,8 @@ async fn write_json_response(
 ) -> io::Result<()> {
     match body {
         None => {
-            let head = format!(
-                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
-            );
+            let head =
+                format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
             stream.write_all(head.as_bytes()).await?;
         }
         Some(val) => {
@@ -325,14 +324,20 @@ async fn dispatch_request(
         ("GET", p) if p.starts_with("/proxies/") && p.ends_with("/delay") => {
             let inner = &p["/proxies/".len()..p.len() - "/delay".len()];
             if inner.is_empty() {
-                return ("400 Bad Request", Some(json!({"message": "Missing proxy name"})));
+                return (
+                    "400 Bad Request",
+                    Some(json!({"message": "Missing proxy name"})),
+                );
             }
             let Ok(name) = percent_decode_str(inner).decode_utf8() else {
-                return ("400 Bad Request", Some(json!({"message": "Invalid proxy name"})));
+                return (
+                    "400 Bad Request",
+                    Some(json!({"message": "Invalid proxy name"})),
+                );
             };
             let (url_opt, timeout_opt) = parse_query_params(req.query.as_deref());
-            let probe_url = url_opt
-                .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string());
+            let probe_url =
+                url_opt.unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string());
             let timeout_ms = timeout_opt.unwrap_or(5_000);
             match runtime
                 .probe_delay(&name, &probe_url, Duration::from_millis(timeout_ms))
@@ -343,10 +348,9 @@ async fn dispatch_request(
                     "404 Not Found",
                     Some(json!({ "message": "Proxy not found" })),
                 ),
-                Err(ProbeError::InvalidUrl(reason)) => (
-                    "400 Bad Request",
-                    Some(json!({ "message": reason })),
-                ),
+                Err(ProbeError::InvalidUrl(reason)) => {
+                    ("400 Bad Request", Some(json!({ "message": reason })))
+                }
                 Err(ProbeError::TimedOut) => (
                     "504 Gateway Timeout",
                     Some(json!({ "message": "Request Timeout" })),
@@ -360,7 +364,10 @@ async fn dispatch_request(
         ("GET", p) if p.starts_with("/proxies/") => {
             let raw_name = &p["/proxies/".len()..];
             let Ok(name) = percent_decode_str(raw_name).decode_utf8() else {
-                return ("400 Bad Request", Some(json!({"message": "Invalid proxy name"})));
+                return (
+                    "400 Bad Request",
+                    Some(json!({"message": "Invalid proxy name"})),
+                );
             };
             let mut map = runtime.proxies_json();
             match map.remove(name.as_ref()) {
@@ -371,10 +378,16 @@ async fn dispatch_request(
         ("PUT", p) if p.starts_with("/proxies/") => {
             let raw_name = &p["/proxies/".len()..];
             let Ok(group_name) = percent_decode_str(raw_name).decode_utf8() else {
-                return ("400 Bad Request", Some(json!({"message": "Invalid group name"})));
+                return (
+                    "400 Bad Request",
+                    Some(json!({"message": "Invalid group name"})),
+                );
             };
             let Ok(payload) = serde_json::from_slice::<Value>(&req.body) else {
-                return ("400 Bad Request", Some(json!({"message": "Invalid JSON body"})));
+                return (
+                    "400 Bad Request",
+                    Some(json!({"message": "Invalid JSON body"})),
+                );
             };
             let Some(member) = payload.get("name").and_then(Value::as_str) else {
                 return (
@@ -388,10 +401,7 @@ async fn dispatch_request(
                     "404 Not Found",
                     Some(json!({"message": "Unknown proxy group"})),
                 ),
-                Err(err) => (
-                    "400 Bad Request",
-                    Some(json!({"message": err.to_string()})),
-                ),
+                Err(err) => ("400 Bad Request", Some(json!({"message": err.to_string()}))),
             }
         }
         ("GET", "/rules") => {
@@ -465,14 +475,28 @@ async fn dispatch_request(
         ("DELETE", p) if p.starts_with("/connections/") => {
             let id_raw = &p["/connections/".len()..];
             let Ok(id) = id_raw.parse::<u64>() else {
-                return ("400 Bad Request", Some(json!({"message": "Invalid connection ID"})));
+                return (
+                    "400 Bad Request",
+                    Some(json!({"message": "Invalid connection ID"})),
+                );
             };
             if runtime.close_connection(id) {
                 ("204 No Content", None)
             } else {
-                ("404 Not Found", Some(json!({"message": "Connection not found"})))
+                (
+                    "404 Not Found",
+                    Some(json!({"message": "Connection not found"})),
+                )
             }
         }
+        ("GET", "/configs") => (
+            "200 OK",
+            Some(json!({
+                "mode": routing_mode_str(runtime.routing_mode()),
+                "allow-lan": false,
+            })),
+        ),
+        ("PATCH", "/configs") => handle_patch_configs(&req.body, runtime),
         ("PUT", "/configs") => handle_reload_configs(&req.body, runtime, config),
         ("POST", "/memory-warning") => {
             let evicted = runtime.on_memory_warning();
@@ -494,6 +518,49 @@ fn read_bounded_utf8(path: &Path) -> Result<String, &'static str> {
     String::from_utf8(bytes).map_err(|_| "profile is not UTF-8")
 }
 
+fn routing_mode_str(mode: RoutingMode) -> &'static str {
+    match mode {
+        RoutingMode::Rule => "rule",
+        RoutingMode::Global => "global",
+        RoutingMode::Direct => "direct",
+    }
+}
+
+fn parse_routing_mode(raw: &str) -> Option<RoutingMode> {
+    if raw.eq_ignore_ascii_case("rule") {
+        Some(RoutingMode::Rule)
+    } else if raw.eq_ignore_ascii_case("global") {
+        Some(RoutingMode::Global)
+    } else if raw.eq_ignore_ascii_case("direct") {
+        Some(RoutingMode::Direct)
+    } else {
+        None
+    }
+}
+
+fn handle_patch_configs(raw_body: &[u8], runtime: &ProxyRuntime) -> (&'static str, Option<Value>) {
+    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(raw_body) else {
+        return (
+            "400 Bad Request",
+            Some(json!({"message": "Invalid JSON body"})),
+        );
+    };
+    let Some(mode_raw) = obj.get("mode").and_then(Value::as_str) else {
+        return (
+            "400 Bad Request",
+            Some(json!({"message": "Missing string field `mode`"})),
+        );
+    };
+    let Some(mode) = parse_routing_mode(mode_raw) else {
+        return (
+            "400 Bad Request",
+            Some(json!({"message": "Unsupported routing mode"})),
+        );
+    };
+    runtime.set_routing_mode(mode);
+    ("204 No Content", None)
+}
+
 fn handle_reload_configs(
     raw_body: &[u8],
     runtime: &ProxyRuntime,
@@ -504,7 +571,12 @@ fn handle_reload_configs(
     } else {
         match serde_json::from_slice(raw_body) {
             Ok(v) => v,
-            Err(_) => return ("400 Bad Request", Some(json!({"message": "Invalid JSON body"}))),
+            Err(_) => {
+                return (
+                    "400 Bad Request",
+                    Some(json!({"message": "Invalid JSON body"})),
+                )
+            }
         }
     };
 
@@ -550,10 +622,7 @@ fn handle_reload_configs(
     };
     match res {
         Ok(()) => ("204 No Content", None),
-        Err(err) => (
-            "400 Bad Request",
-            Some(json!({"message": err.to_string()})),
-        ),
+        Err(err) => ("400 Bad Request", Some(json!({"message": err.to_string()}))),
     }
 }
 
@@ -622,7 +691,9 @@ rules:
 ";
         let ir = import_clash_yaml(yaml).unwrap();
         let dns = SharedDns::from_config(&ir.dns).unwrap();
-        let _ = dns.allocate_fake_ip("cached.example", IpFamily::V4).unwrap();
+        let _ = dns
+            .allocate_fake_ip("cached.example", IpFamily::V4)
+            .unwrap();
         let runtime = ProxyRuntime::from_profile_with_dns(&ir, dns).unwrap();
 
         // Non-loopback bind must fail closed
@@ -654,7 +725,9 @@ rules:
         // Unauthenticated & wrong token -> 401
         assert_eq!(http_call(addr, "GET", "/version", None, None).await.0, 401);
         assert_eq!(
-            http_call(addr, "GET", "/version", Some("wrong"), None).await.0,
+            http_call(addr, "GET", "/version", Some("wrong"), None)
+                .await
+                .0,
             401
         );
 
@@ -719,6 +792,135 @@ rules:
             http_call(addr, "POST", "/memory-warning", Some("s3cr3t-token"), None).await;
         assert_eq!(code, 200);
         assert_eq!(mem["evicted"], 1);
+
+        let _ = stop_tx.send(());
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn configs_mode_switching_global_selector_and_supervised_outbound_lock() {
+        let yaml = "\
+proxies:
+  - {name: node-a, type: socks5, server: 127.0.0.1, port: 1081}
+  - {name: node-b, type: socks5, server: 127.0.0.1, port: 1082}
+proxy-groups:
+  - {name: Main, type: select, proxies: [node-a, node-b, DIRECT]}
+rules:
+  - MATCH,Main
+";
+        let ir = import_clash_yaml(yaml).unwrap();
+        let runtime = ProxyRuntime::from_profile(&ir).unwrap();
+        let srv = HttpControllerServer::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            Arc::clone(&runtime),
+            ControllerConfig {
+                secret: Some("mode-secret".to_string()),
+                default_profile_path: None,
+                default_format: "clash".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        let addr = srv.local_addr().unwrap();
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let task = tokio::spawn(srv.serve(async move {
+            let _ = stop_rx.await;
+        }));
+
+        let (code, cfg) = http_call(addr, "GET", "/configs", Some("mode-secret"), None).await;
+        assert_eq!(code, 200);
+        assert_eq!(cfg, json!({"mode": "rule", "allow-lan": false}));
+
+        for (raw, expected, expected_str) in [
+            ("Global", RoutingMode::Global, "global"),
+            ("DIRECT", RoutingMode::Direct, "direct"),
+            ("RuLe", RoutingMode::Rule, "rule"),
+        ] {
+            let (code, _) = http_call(
+                addr,
+                "PATCH",
+                "/configs",
+                Some("mode-secret"),
+                Some(&json!({"mode": raw})),
+            )
+            .await;
+            assert_eq!(code, 204);
+            assert_eq!(runtime.routing_mode(), expected);
+            let (code, cfg) = http_call(addr, "GET", "/configs", Some("mode-secret"), None).await;
+            assert_eq!(code, 200);
+            assert_eq!(cfg, json!({"mode": expected_str, "allow-lan": false}));
+        }
+
+        // Missing or invalid mode on PATCH /configs -> 400 Bad Request
+        for bad in [json!({}), json!({"mode": "script"}), json!(["global"])] {
+            let (code, _) =
+                http_call(addr, "PATCH", "/configs", Some("mode-secret"), Some(&bad)).await;
+            assert_eq!(code, 400);
+        }
+        assert_eq!(runtime.routing_mode(), RoutingMode::Rule);
+
+        // Synthesized GLOBAL selector allows switching between groups, leaf nodes, and DIRECT/REJECT
+        let (code, global_doc) =
+            http_call(addr, "GET", "/proxies/GLOBAL", Some("mode-secret"), None).await;
+        assert_eq!(code, 200);
+        assert_eq!(global_doc["now"], "Main");
+        assert_eq!(
+            global_doc["all"],
+            json!(["Main", "node-a", "node-b", "DIRECT", "REJECT"])
+        );
+
+        let (code, _) = http_call(
+            addr,
+            "PUT",
+            "/proxies/GLOBAL",
+            Some("mode-secret"),
+            Some(&json!({"name": "node-b"})),
+        )
+        .await;
+        assert_eq!(code, 204);
+        let (_, global_doc) =
+            http_call(addr, "GET", "/proxies/GLOBAL", Some("mode-secret"), None).await;
+        assert_eq!(global_doc["now"], "node-b");
+
+        // Locking supervised outbounds blocks PUT /configs while keeping PATCH /configs + PUT /proxies/GLOBAL live
+        runtime.lock_supervised_outbounds();
+        let (put_code, put_err) = http_call(
+            addr,
+            "PUT",
+            "/configs",
+            Some("mode-secret"),
+            Some(&json!({"payload": "rules: ['MATCH,DIRECT']"})),
+        )
+        .await;
+        assert_eq!(put_code, 400);
+        assert!(put_err["message"]
+            .as_str()
+            .unwrap()
+            .contains("supervised external workers"));
+
+        let (patch_code, _) = http_call(
+            addr,
+            "PATCH",
+            "/configs",
+            Some("mode-secret"),
+            Some(&json!({"mode": "global"})),
+        )
+        .await;
+        assert_eq!(patch_code, 204);
+        assert_eq!(runtime.routing_mode(), RoutingMode::Global);
+
+        let (sel_code, _) = http_call(
+            addr,
+            "PUT",
+            "/proxies/GLOBAL",
+            Some("mode-secret"),
+            Some(&json!({"name": "DIRECT"})),
+        )
+        .await;
+        assert_eq!(sel_code, 204);
+        let (_, global_doc) =
+            http_call(addr, "GET", "/proxies/GLOBAL", Some("mode-secret"), None).await;
+        assert_eq!(global_doc["now"], "DIRECT");
 
         let _ = stop_tx.send(());
         task.await.unwrap().unwrap();

@@ -32,7 +32,7 @@ use crate::{
 };
 use arc_swap::ArcSwap;
 use cn_dns::{configured::SharedDns, resolver::webpki_root_store};
-use cn_ir::model::{IrProfile, RuleType};
+use cn_ir::model::{IrProfile, RoutingMode, RuleType};
 use cn_rules::{
     cnrb::LoadError as CnrbLoadError, CompileError as RuleCompileError, Decision, Query, RuleTable,
 };
@@ -46,7 +46,7 @@ use std::{
     path::Path,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -61,6 +61,21 @@ use tokio::{
 
 const WG_OUTER_QUEUE: usize = 8;
 const WG_OUTER_IO_TIMEOUT: Duration = Duration::from_secs(3);
+const fn encode_routing_mode(mode: RoutingMode) -> u8 {
+    match mode {
+        RoutingMode::Rule => 0,
+        RoutingMode::Global => 1,
+        RoutingMode::Direct => 2,
+    }
+}
+
+const fn decode_routing_mode(raw: u8) -> RoutingMode {
+    match raw {
+        1 => RoutingMode::Global,
+        2 => RoutingMode::Direct,
+        _ => RoutingMode::Rule,
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -225,8 +240,10 @@ pub struct ProxyRuntime {
     tls_roots: RwLock<RootCertStore>,
     telemetry: Arc<Telemetry>,
     listener_addr: RwLock<Option<SocketAddr>>,
+    mode: AtomicU8,
     sniff_enabled: AtomicBool,
     signed_rule_source: AtomicBool,
+    supervised_outbounds: AtomicBool,
 }
 impl ProxyRuntime {
     pub fn new(rules: Arc<RuleTable>, outbounds: Arc<OutboundTable>) -> Arc<Self> {
@@ -251,9 +268,24 @@ impl ProxyRuntime {
             tls_roots: RwLock::new(roots),
             telemetry,
             listener_addr: RwLock::new(None),
+            mode: AtomicU8::new(encode_routing_mode(RoutingMode::Rule)),
             sniff_enabled: AtomicBool::new(false),
             signed_rule_source: AtomicBool::new(false),
+            supervised_outbounds: AtomicBool::new(false),
         })
+    }
+
+    pub fn routing_mode(&self) -> RoutingMode {
+        decode_routing_mode(self.mode.load(Ordering::Acquire))
+    }
+
+    pub fn set_routing_mode(&self, mode: RoutingMode) {
+        self.mode
+            .store(encode_routing_mode(mode), Ordering::Release);
+    }
+
+    pub fn lock_supervised_outbounds(&self) {
+        self.supervised_outbounds.store(true, Ordering::Release);
     }
 
     pub fn set_network_scope(&self, scope: NetworkScope) {
@@ -299,6 +331,7 @@ impl ProxyRuntime {
         let bootstrap = Arc::new(BootstrapDns::from_dns_config(&profile.dns, &roots));
         let runtime = Self::new_with_roots(rules, outbounds, roots);
         runtime.set_bootstrap_dns(bootstrap);
+        runtime.set_routing_mode(profile.mode);
         Ok(runtime)
     }
 
@@ -342,6 +375,7 @@ impl ProxyRuntime {
         let bootstrap = Arc::new(BootstrapDns::from_dns_config(&profile.dns, &roots));
         let runtime = Self::new_with_roots(Arc::new(rules), outbounds, roots);
         runtime.set_bootstrap_dns(bootstrap);
+        runtime.set_routing_mode(profile.mode);
         Ok(runtime)
     }
 
@@ -366,6 +400,13 @@ impl ProxyRuntime {
     }
 
     fn allow_profile_reload(&self) -> Result<(), RuntimeError> {
+        if self.supervised_outbounds.load(Ordering::Acquire) {
+            return Err(ConfigError::new(
+                "proxies",
+                "profile reload cannot replace supervised external workers",
+            )
+            .into());
+        }
         if self.signed_rule_source.load(Ordering::Acquire) {
             return Err(
                 ConfigError::new("rules", "profile reload would replace signed rules").into(),
@@ -490,15 +531,17 @@ impl ProxyRuntime {
             let mut next = outbounds.default_selections();
             for (group, previous_member) in selections.iter() {
                 if outbounds.validate_selection(group, previous_member).is_ok() {
-                    if let Some(ir_group) = profile.find_group(group) {
-                        if ir_group.selected.is_none() {
-                            next.insert(group.clone(), previous_member.clone());
-                        }
+                    if profile
+                        .find_group(group)
+                        .map_or(true, |ir_group| ir_group.selected.is_none())
+                    {
+                        next.insert(group.clone(), previous_member.clone());
                     }
                 }
             }
             *selections = next;
             *self.bootstrap.write() = next_bootstrap;
+            self.set_routing_mode(profile.mode);
             self.policy
                 .store(Arc::new(CompiledPolicy::new(rules, outbounds)));
         }
@@ -584,33 +627,48 @@ impl ProxyRuntime {
         src_port: u16,
         network: &str,
     ) -> bool {
+        let mode = self.routing_mode();
+        if mode == RoutingMode::Direct {
+            return false;
+        }
         let policy = self.policy.load();
-        if !policy.can_drop {
+        if mode == RoutingMode::Rule && !policy.can_drop {
             return false;
         }
-        let domain = self
-            .dns
-            .read()
-            .as_ref()
-            .and_then(|d| d.lookup_fake_ip_domain(destination.ip()));
-        let address = if domain.is_some() {
-            None
-        } else {
-            Some(destination.ip())
-        };
-        let Decision::Matched { target, .. } = policy.rules.evaluate(&Query {
-            domain: domain.as_deref(),
-            destination: address,
-            dst_port: Some(destination.port()),
-            src_port: Some(src_port),
-            network: Some(network),
-            ..Query::default()
-        }) else {
-            return false;
-        };
-        if !policy.outbounds.can_drop(target) {
+        if mode == RoutingMode::Global && !policy.outbounds.can_drop("GLOBAL") {
             return false;
         }
+        let domain = {
+            let dns_guard = self.dns.read();
+            dns_guard
+                .as_ref()
+                .and_then(|d| d.lookup_fake_ip_domain(destination.ip()))
+        };
+        let target: &str = match mode {
+            RoutingMode::Global => "GLOBAL",
+            RoutingMode::Direct => return false,
+            RoutingMode::Rule => {
+                let address = if domain.is_some() {
+                    None
+                } else {
+                    Some(destination.ip())
+                };
+                let Decision::Matched { target, .. } = policy.rules.evaluate(&Query {
+                    domain: domain.as_deref(),
+                    destination: address,
+                    dst_port: Some(destination.port()),
+                    src_port: Some(src_port),
+                    network: Some(network),
+                    ..Query::default()
+                }) else {
+                    return false;
+                };
+                if !policy.outbounds.can_drop(target) {
+                    return false;
+                }
+                target
+            }
+        };
         let host = domain
             .as_deref()
             .map_or(TargetHost::Ip(destination.ip()), TargetHost::Domain);
@@ -618,12 +676,12 @@ impl ProxyRuntime {
             host,
             port: destination.port(),
         });
-        let candidates = policy.outbounds.resolve_candidates_hashed(
-            target,
-            &self.selections.read(),
-            &self.telemetry,
-            hash,
-        );
+        let candidates = {
+            let selections = self.selections.read();
+            policy
+                .outbounds
+                .resolve_candidates_hashed(target, &selections, &self.telemetry, hash)
+        };
         let drop = candidates
             .into_iter()
             .find(|(_, action)| network != "udp" || action.supports_udp())
@@ -637,10 +695,15 @@ impl ProxyRuntime {
     /// A raw-IP client may wait for CONNECT success before sending SNI. With a pending
     /// domain drop, require those bytes before acknowledging rather than bypassing the rule.
     pub(crate) fn sniff_reply_policy(&self, request: &Request, src_port: u16) -> (bool, bool) {
-        let policy = self.policy.load();
         let Host::Ip(ip) = &request.host else {
             return (false, false);
         };
+        let policy = self.policy.load();
+        match self.routing_mode() {
+            RoutingMode::Direct => return (false, false),
+            RoutingMode::Global => return (policy.outbounds.can_drop("GLOBAL"), false),
+            RoutingMode::Rule => {}
+        }
         if !policy.can_drop {
             return (false, false);
         }
@@ -844,48 +907,59 @@ impl ProxyRuntime {
             }
         }
 
-        let mut decision = policy.rules.evaluate(&Query {
-            domain,
-            destination,
-            dst_port: Some(request.port),
-            src_port: Some(src_port),
-            network: Some("tcp"),
-            ..Query::default()
-        });
+        let (target, rule_label): (&str, String) = match self.routing_mode() {
+            RoutingMode::Direct => ("DIRECT", "DIRECT".to_string()),
+            RoutingMode::Global => ("GLOBAL", "GLOBAL".to_string()),
+            RoutingMode::Rule => {
+                let mut decision = policy.rules.evaluate(&Query {
+                    domain,
+                    destination,
+                    dst_port: Some(request.port),
+                    src_port: Some(src_port),
+                    network: Some("tcp"),
+                    ..Query::default()
+                });
 
-        // Step 2: Route-isolated on-demand DNS resolution when an IP-CIDR rule requires an address.
-        if matches!(decision, Decision::NeedsAddress { .. }) {
-            let (Some(domain_name), Some(dns_handle)) = (domain, dns.as_ref()) else {
-                self.telemetry.record_rejected();
-                return Err(Reply::NotAllowed);
-            };
-            match dns_handle.resolve_ip_for_routing(domain_name).await {
-                Ok(Some(resolved_ip)) => {
-                    destination = Some(resolved_ip);
-                    decision = policy.rules.evaluate(&Query {
-                        domain,
-                        destination,
-                        dst_port: Some(request.port),
-                        src_port: Some(src_port),
-                        network: Some("tcp"),
-                        ..Query::default()
-                    });
+                // Step 2: Route-isolated on-demand DNS resolution when an IP-CIDR rule requires an address.
+                if matches!(decision, Decision::NeedsAddress { .. }) {
+                    let (Some(domain_name), Some(dns_handle)) = (domain, dns.as_ref()) else {
+                        self.telemetry.record_rejected();
+                        return Err(Reply::NotAllowed);
+                    };
+                    match dns_handle.resolve_ip_for_routing(domain_name).await {
+                        Ok(Some(resolved_ip)) => {
+                            destination = Some(resolved_ip);
+                            decision = policy.rules.evaluate(&Query {
+                                domain,
+                                destination,
+                                dst_port: Some(request.port),
+                                src_port: Some(src_port),
+                                network: Some("tcp"),
+                                ..Query::default()
+                            });
+                        }
+                        Ok(None) | Err(_) => {
+                            self.telemetry.record_rejected();
+                            return Err(Reply::HostUnreachable);
+                        }
+                    }
                 }
-                Ok(None) | Err(_) => {
+
+                let Decision::Matched {
+                    index: rule_idx,
+                    kind: rule_kind,
+                    target,
+                } = decision
+                else {
                     self.telemetry.record_rejected();
-                    return Err(Reply::HostUnreachable);
-                }
+                    return Err(Reply::NotAllowed);
+                };
+                let kind_name = serde_json::to_value(rule_kind)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_else(|| format!("{rule_kind:?}"));
+                (target, format!("{kind_name}[{rule_idx}]"))
             }
-        }
-
-        let Decision::Matched {
-            index: rule_idx,
-            kind: rule_kind,
-            target,
-        } = decision
-        else {
-            self.telemetry.record_rejected();
-            return Err(Reply::NotAllowed);
         };
 
         let target_addr = match (domain, destination) {
@@ -921,14 +995,6 @@ impl ProxyRuntime {
             self.telemetry.record_rejected();
             return Err(Reply::NotAllowed);
         }
-
-        let rule_label = {
-            let kind_name = serde_json::to_value(rule_kind)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .unwrap_or_else(|| format!("{rule_kind:?}"));
-            format!("{kind_name}[{rule_idx}]")
-        };
 
         let mut last_failure = Reply::NotAllowed;
         for (node_name, action) in candidates {
@@ -1739,6 +1805,11 @@ impl ProxyRuntime {
                 destination = Some(*tail.addresses(name).first().ok_or(Reply::HostUnreachable)?);
             }
         }
+        match self.routing_mode() {
+            RoutingMode::Direct => return Ok((effective_host, destination, "DIRECT")),
+            RoutingMode::Global => return Ok((effective_host, destination, "GLOBAL")),
+            RoutingMode::Rule => {}
+        }
         let mut decision = policy.rules.evaluate(&Query {
             domain,
             destination,
@@ -2490,5 +2561,283 @@ rules: ['MATCH,mesh']
         })
         .await
         .expect("WireGuard did not send to both configured detours");
+    }
+}
+
+#[cfg(test)]
+mod routing_mode_tests {
+    use super::*;
+    use cn_dns::IpFamily;
+    use cn_ir::clash::import_clash_yaml;
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+    async fn spawn_tagged_socks5(tag: &'static [u8]) -> (SocketAddr, Arc<RwLock<Vec<String>>>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(RwLock::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let seen_inner = Arc::clone(&seen_clone);
+                tokio::spawn(async move {
+                    let mut hdr = [0u8; 2];
+                    if s.read_exact(&mut hdr).await.is_err() {
+                        return;
+                    }
+                    let mut methods = vec![0u8; usize::from(hdr[1])];
+                    if s.read_exact(&mut methods).await.is_err() {
+                        return;
+                    }
+                    if s.write_all(&[5, 0]).await.is_err() {
+                        return;
+                    }
+                    let mut req = [0u8; 4];
+                    if s.read_exact(&mut req).await.is_err() || req[1] != 1 {
+                        return;
+                    }
+                    let host = match req[3] {
+                        1 => {
+                            let mut ip = [0u8; 4];
+                            if s.read_exact(&mut ip).await.is_err() {
+                                return;
+                            }
+                            Ipv4Addr::from(ip).to_string()
+                        }
+                        3 => {
+                            let Ok(len) = s.read_u8().await else { return };
+                            let mut name = vec![0u8; usize::from(len)];
+                            if s.read_exact(&mut name).await.is_err() {
+                                return;
+                            }
+                            String::from_utf8_lossy(&name).into_owned()
+                        }
+                        _ => return,
+                    };
+                    let Ok(port) = s.read_u16().await else {
+                        return;
+                    };
+                    seen_inner.write().push(format!("{host}:{port}"));
+                    if s.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let mut byte = [0u8; 1];
+                    while s.read_exact(&mut byte).await.is_ok() {
+                        let mut out = tag.to_vec();
+                        out.push(byte[0]);
+                        if s.write_all(&out).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, seen)
+    }
+
+    #[tokio::test]
+    async fn dynamic_routing_modes_and_global_selector_switch_live_without_dropping_active_stream()
+    {
+        let wait = Duration::from_secs(5);
+        timeout(wait, async {
+            let (s1_addr, s1_seen) = spawn_tagged_socks5(b"S1:").await;
+            let (s2_addr, s2_seen) = spawn_tagged_socks5(b"S2:").await;
+
+            let direct_tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let direct_tcp_port = direct_tcp.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = direct_tcp.accept().await {
+                    tokio::spawn(async move {
+                        let mut b = [0u8; 1];
+                        while stream.read_exact(&mut b).await.is_ok() {
+                            if stream.write_all(&[b'D', b':', b[0]]).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let direct_udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let direct_udp_port = direct_udp.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                while let Ok((n, peer)) = direct_udp.recv_from(&mut buf).await {
+                    let mut reply = b"UDPD:".to_vec();
+                    reply.extend_from_slice(&buf[..n]);
+                    let _ = direct_udp.send_to(&reply, peer).await;
+                }
+            });
+
+            let yaml = format!(
+                "\
+mode: global
+dns:
+  enable: true
+  listen: '127.0.0.1:0'
+  enhanced-mode: fake-ip
+  nameserver: ['127.0.0.1:5353']
+  direct-nameserver: ['127.0.0.1:5353']
+proxies:
+  - {{name: s1, type: socks5, server: 127.0.0.1, port: {}}}
+  - {{name: s2, type: socks5, server: 127.0.0.1, port: {}}}
+proxy-groups:
+  - {{name: Main, type: select, proxies: [s1, s2]}}
+rules:
+  - IP-CIDR,127.0.0.1/32,REJECT-DROP,no-resolve
+  - MATCH,REJECT
+",
+                s1_addr.port(),
+                s2_addr.port(),
+            );
+            let profile = import_clash_yaml(&yaml).unwrap();
+            let dns = SharedDns::from_config(&profile.dns).unwrap();
+            let fake_ip = dns
+                .allocate_fake_ip("global.fake.test", IpFamily::V4)
+                .unwrap();
+            let runtime = ProxyRuntime::from_profile_with_dns(&profile, dns).unwrap();
+
+            assert_eq!(runtime.routing_mode(), RoutingMode::Global);
+            let proxies = runtime.proxies_json();
+            assert_eq!(proxies["GLOBAL"]["type"], "Selector");
+            assert_eq!(proxies["GLOBAL"]["now"], "Main");
+            assert_eq!(
+                proxies["GLOBAL"]["all"],
+                serde_json::json!(["Main", "s1", "s2", "DIRECT", "REJECT"])
+            );
+            assert!(!runtime.drop_tun_open(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), direct_tcp_port),
+                40000,
+                "tcp"
+            ));
+
+            // 1. Open long-lived TCP session in Global mode (recovering Fake-IP domain for s1).
+            let mut held_guard = runtime.telemetry().enter_session();
+            let (mut held_stream, _) = runtime
+                .connect_request(
+                    Request {
+                        host: Host::Ip(fake_ip),
+                        port: 8443,
+                    },
+                    40001,
+                    &mut held_guard,
+                )
+                .await
+                .unwrap();
+            held_stream.write_all(b"1").await.unwrap();
+            let mut reply3 = [0u8; 3];
+            held_stream.read_exact(&mut reply3).await.unwrap();
+            assert_eq!(&reply3, b"S1:1");
+            assert_eq!(s1_seen.read().as_slice(), &["global.fake.test:8443"]);
+            let conns = runtime.active_connections();
+            assert_eq!(conns[0].rule, "GLOBAL");
+
+            // 2. Select `s2` directly on synthesized `GLOBAL` group -> new session hits `s2`.
+            runtime.select_group("GLOBAL", "s2").unwrap();
+            let mut s2_guard = runtime.telemetry().enter_session();
+            let (mut s2_stream, _) = runtime
+                .connect_request(
+                    Request {
+                        host: Host::Domain("two.example".to_string()),
+                        port: 8080,
+                    },
+                    40002,
+                    &mut s2_guard,
+                )
+                .await
+                .unwrap();
+            s2_stream.write_all(b"2").await.unwrap();
+            s2_stream.read_exact(&mut reply3).await.unwrap();
+            assert_eq!(&reply3, b"S2:2");
+            assert_eq!(s2_seen.read().as_slice(), &["two.example:8080"]);
+            drop(s2_stream);
+            drop(s2_guard);
+
+            // 3. Switch to Direct mode -> bypasses REJECT-DROP / MATCH,REJECT for TCP & UDP,
+            // while `held_stream` on `s1` remains active!
+            runtime.set_routing_mode(RoutingMode::Direct);
+            assert_eq!(runtime.routing_mode(), RoutingMode::Direct);
+            assert!(!runtime.drop_tun_open(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), direct_tcp_port),
+                40003,
+                "tcp"
+            ));
+            let mut d_guard = runtime.telemetry().enter_session();
+            let (mut d_stream, _) = runtime
+                .connect_request(
+                    Request {
+                        host: Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                        port: direct_tcp_port,
+                    },
+                    40003,
+                    &mut d_guard,
+                )
+                .await
+                .unwrap();
+            let mut reply2 = [0u8; 3];
+            d_stream.write_all(b"a").await.unwrap();
+            d_stream.read_exact(&mut reply2).await.unwrap();
+            assert_eq!(&reply2, b"D:a");
+            drop(d_stream);
+            drop(d_guard);
+
+            let udp_out = runtime
+                .exchange_udp_datagram(
+                    Request {
+                        host: Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                        port: direct_udp_port,
+                    },
+                    40004,
+                    b"ping",
+                    wait,
+                )
+                .await
+                .unwrap();
+            assert_eq!(udp_out, b"UDPD:ping");
+
+            held_stream.write_all(b"3").await.unwrap();
+            held_stream.read_exact(&mut reply3).await.unwrap();
+            assert_eq!(&reply3, b"S1:3");
+
+            // 4. Switch to Rule mode -> REJECT-DROP and MATCH,REJECT take effect for new traffic,
+            // while `held_stream` still runs uninterrupted!
+            runtime.set_routing_mode(RoutingMode::Rule);
+            assert!(runtime.drop_tun_open(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), direct_tcp_port),
+                40005,
+                "tcp"
+            ));
+            let mut r_guard = runtime.telemetry().enter_session();
+            let err = runtime
+                .connect_request(
+                    Request {
+                        host: Host::Domain("blocked.example".to_string()),
+                        port: 443,
+                    },
+                    40005,
+                    &mut r_guard,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err, Reply::NotAllowed);
+
+            held_stream.write_all(b"4").await.unwrap();
+            held_stream.read_exact(&mut reply3).await.unwrap();
+            assert_eq!(&reply3, b"S1:4");
+
+            // 5. Supervised outbound lock rejects profile reload while permitting live mode/group changes.
+            runtime.lock_supervised_outbounds();
+            let reload_err = runtime.reload_profile(&profile).unwrap_err();
+            assert!(reload_err
+                .to_string()
+                .contains("profile reload cannot replace supervised external workers"));
+            runtime.set_routing_mode(RoutingMode::Global);
+            runtime.select_group("GLOBAL", "DIRECT").unwrap();
+            assert_eq!(runtime.proxies_json()["GLOBAL"]["now"], "DIRECT");
+        })
+        .await
+        .unwrap();
     }
 }

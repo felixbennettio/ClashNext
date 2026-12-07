@@ -30,7 +30,8 @@ def client(directory, binary, upstream, routed_port, user):
         "rules": [f"DST-PORT,{routed_port},edge", f"IP-CIDR,{LOOPBACK}/32,DIRECT,no-resolve", "MATCH,REJECT"],
     }), encoding="utf-8")
     command = [os.environ["CLASHNEXT_TEST_CN"], "proxy", "serve", "--sandbox-loopback", "--profile", str(profile),
-               "--listen", f"{LOOPBACK}:0", "--bridge-xray", str(binary)]
+               "--listen", f"{LOOPBACK}:0", "--http-controller", f"{LOOPBACK}:0",
+               "--control", f"{LOOPBACK}:0", "--bridge-xray", str(binary)]
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
     with subprocess.Popen(command, stdout=subprocess.PIPE, text=True,
                           stdin=subprocess.DEVNULL, creationflags=flags) as process:
@@ -38,12 +39,36 @@ def client(directory, binary, upstream, routed_port, user):
         threading.Thread(target=lambda: output.put(process.stdout.readline()), daemon=True).start()
         completed = False
         try:
-            port = xray["cn_port"](output.get(timeout=TIMEOUT))
+            line = output.get(timeout=TIMEOUT)
+            port = xray["cn_port"](line)
+            ready = json.loads(line)
+            http_host, http_port = ready["http_controller"].rsplit(":", 1)
+            ctrl_host, ctrl_port = ready["control"].rsplit(":", 1)
+            assert http_host == LOOPBACK and ctrl_host == LOOPBACK
             assert port and len(bridge["mihomo_pids"](binary, parent=process.pid)) == 1
-            yield port, process.pid
+            yield port, int(http_port), int(ctrl_port), process.pid
             completed = True
         finally:
             bridge["stop_cn"](process, binary, completed)
+
+
+def http_ctrl(ctrl_port, method, path, body=b""):
+    with socket.create_connection((LOOPBACK, ctrl_port), timeout=TIMEOUT) as sock:
+        req = (
+            f"{method} {path} HTTP/1.1\r\n"
+            f"Host: {LOOPBACK}:{ctrl_port}\r\n"
+            f"Content-Length: {len(body)}\r\n\r\n"
+        ).encode("ascii") + body
+        sock.sendall(req)
+        chunks = []
+        while True:
+            data = sock.recv(4096)
+            if not data:
+                break
+            chunks.append(data)
+    head, payload = b"".join(chunks).split(b"\r\n\r\n", 1)
+    code = int(head.splitlines()[0].split()[1])
+    return code, (json.loads(payload) if payload else None)
 
 
 def assert_refused(port, echo):
@@ -69,7 +94,7 @@ def main():
         routed_port = bridge["listen_tcp"](routed)
         bridge["listen_tcp"](direct)
         with xray["run_xray"](peer, directory, {"network": "raw"}, {"id": xray["USER"]}, (routed_port,)) as upstream:
-            with client(directory, binary, upstream, routed_port, xray["USER"]) as (port, pid):
+            with client(directory, binary, upstream, routed_port, xray["USER"]) as (port, http_port, ctrl_port, pid):
                 report = json.loads(subprocess.check_output([
                     os.environ["CLASHNEXT_TEST_CN"], "doctor", "--profile", str(directory / "bridge.json"),
                     "--bridge-xray", str(binary),
@@ -78,13 +103,24 @@ def main():
                     {"engine": "Xray", "status": "observed", "version": "25.10.15"}
                 ]
                 print("Doctor observed pinned Xray 25.10.15", flush=True)
+                assert http_ctrl(http_port, "GET", "/configs") == (200, {"mode": "rule", "allow-lan": False})
+                assert http_ctrl(http_port, "PUT", "/configs", b'{"payload":"rules: [MATCH,DIRECT]"}')[0] == 400
+                with socket.create_connection((LOOPBACK, ctrl_port), timeout=TIMEOUT) as ctrl_sock:
+                    ctrl_sock.sendall(b'{"op":"stats"}\n')
+                    with ctrl_sock.makefile("r", encoding="utf-8") as reader:
+                        stats_line = json.loads(reader.readline())
+                    assert stats_line["ok"] is True and stats_line["mode"] == "rule"
                 xray["exercise_tcp"](port, routed)
                 xray["exercise_tcp"](port, direct)
                 bridge["kill_bridge"](binary, pid)
                 assert_refused(port, routed)
                 xray["exercise_tcp"](port, direct)
-            print("Explicit Xray runtime: VLESS TCP, worker exit and independent DIRECT passed", flush=True)
-            with client(directory, binary, upstream, routed_port, "4d6264a0-9e00-49ee-af62-5e33dcc31df3") as (port, _):
+            print("Explicit Xray runtime: VLESS TCP, live controllers, worker exit and independent DIRECT passed", flush=True)
+            with client(directory, binary, upstream, routed_port, "4d6264a0-9e00-49ee-af62-5e33dcc31df3") as (port, http_port, _, _):
+                assert_refused(port, routed)
+                assert http_ctrl(http_port, "PATCH", "/configs", b'{"mode":"direct"}') == (204, None)
+                xray["exercise_tcp"](port, routed)
+                assert http_ctrl(http_port, "PATCH", "/configs", b'{"mode":"rule"}') == (204, None)
                 assert_refused(port, routed)
                 xray["exercise_tcp"](port, direct)
             assert not bridge["mihomo_pids"](binary)

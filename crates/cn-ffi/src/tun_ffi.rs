@@ -1,4 +1,4 @@
-use crate::{parse_profile_by_format, MAX_BYTES};
+use crate::{json_result, parse_profile_by_format, MAX_BYTES};
 use cn_dataplane::{
     runtime::ProxyRuntime,
     tun::{QueueError, UserspaceTunEngine},
@@ -6,9 +6,10 @@ use cn_dataplane::{
 use cn_dns::configured::SharedDns;
 use std::{
     collections::HashMap,
+    ffi::c_char,
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
-    slice, str,
+    ptr, slice, str,
     sync::{Arc, Mutex, OnceLock, TryLockError},
 };
 use tokio::runtime::{Builder, Runtime};
@@ -19,8 +20,11 @@ const INVALID: i32 = -1;
 const FAILED: i32 = -2;
 const MAX_SESSIONS: usize = 8;
 
+pub type CNTunHandle = u64;
+
 struct TunSession {
     engine: UserspaceTunEngine,
+    runtime: Arc<ProxyRuntime>,
     executor: Option<Runtime>,
 }
 
@@ -112,7 +116,7 @@ pub unsafe extern "C" fn cn_tun_open(
             .enable_all()
             .build()
             .ok()?;
-        let engine = match UserspaceTunEngine::start(runtime, mtu, executor.handle()) {
+        let engine = match UserspaceTunEngine::start(Arc::clone(&runtime), mtu, executor.handle()) {
             Ok(engine) => engine,
             Err(_) => {
                 executor.shutdown_background();
@@ -123,6 +127,7 @@ pub unsafe extern "C" fn cn_tun_open(
             handle,
             Arc::new(TunSession {
                 engine,
+                runtime,
                 executor: Some(executor),
             }),
         );
@@ -177,6 +182,20 @@ pub extern "C" fn cn_tun_memory_warning(handle: u64) -> i32 {
 }
 
 /// # Safety
+/// Returns an owned NUL-terminated Contract v2 snapshot JSON (`tun_active: true`)
+/// for a live TUN handle, or NULL when `handle` is 0 or closed. Release with `cn_json_free`.
+#[no_mangle]
+pub unsafe extern "C" fn cn_tun_snapshot_json(handle: CNTunHandle) -> *mut c_char {
+    if handle == 0 {
+        return ptr::null_mut();
+    }
+    json_result(AssertUnwindSafe(|| {
+        let session = sessions().lock().ok()?.by_handle.get(&handle).cloned()?;
+        Some(session.runtime.snapshot_v2(true))
+    }))
+}
+
+/// # Safety
 /// `handle` must reference a writable, exclusively held handle slot.
 #[no_mangle]
 pub unsafe extern "C" fn cn_tun_close(handle: *mut u64) -> i32 {
@@ -223,11 +242,21 @@ mod tests {
             assert_eq!(len, 99);
             assert_eq!(data, [7; 1500]);
             assert_eq!(cn_tun_memory_warning(handle), OK);
+            assert!(cn_tun_snapshot_json(0).is_null());
+            let snap_ptr = cn_tun_snapshot_json(handle);
+            assert!(!snap_ptr.is_null());
+            let snap_str = std::ffi::CStr::from_ptr(snap_ptr).to_str().unwrap();
+            let snap_json: serde_json::Value = serde_json::from_str(snap_str).unwrap();
+            crate::cn_json_free(snap_ptr);
+            assert_eq!(snap_json["schema_version"], 2);
+            assert_eq!(snap_json["origin"], "live_runtime");
+            assert_eq!(snap_json["takeover"]["tun_active"], true);
             let stale = handle;
             assert_eq!(cn_tun_close(&mut handle), OK);
             assert_eq!(handle, 0);
             assert_eq!(cn_tun_close(&mut handle), OK);
             assert_eq!(cn_tun_memory_warning(stale), INVALID);
+            assert!(cn_tun_snapshot_json(stale).is_null());
         }
     }
 }

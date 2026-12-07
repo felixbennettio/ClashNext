@@ -22,8 +22,8 @@ use crate::{
     snell::SnellUdp,
     ss2022::Shadowsocks2022Udp,
     telemetry::{
-        ConnectionSnapshot, FailureKind, NodeLease, SessionGuard, Telemetry, TelemetrySnapshot,
-        TrafficWindowSnapshot,
+        now_unix_ms, ConnectionSnapshot, FailureKind, NodeLease, RuntimeEventKind, SessionGuard,
+        Telemetry, TelemetrySnapshot, TrafficWindowSnapshot,
     },
     tuic::TuicUdp,
     vless_udp::VlessUdp,
@@ -317,8 +317,19 @@ impl ProxyRuntime {
     }
 
     pub fn set_routing_mode(&self, mode: RoutingMode) {
-        self.mode
-            .store(encode_routing_mode(mode), Ordering::Release);
+        let prev = self.mode.swap(encode_routing_mode(mode), Ordering::AcqRel);
+        let prev_mode = decode_routing_mode(prev);
+        if prev_mode != mode {
+            self.telemetry.record_event(
+                RuntimeEventKind::ModeChanged,
+                "routing_mode",
+                &format!(
+                    "{} -> {}",
+                    cn_client::routing_mode_slug(prev_mode),
+                    cn_client::routing_mode_slug(mode)
+                ),
+            );
+        }
     }
 
     pub fn engine_backend(&self) -> EngineBackend {
@@ -486,8 +497,17 @@ impl ProxyRuntime {
         let _guard = self.selections.write();
         let outbounds = Arc::clone(&self.policy.load().outbounds);
         Self::validate_rule_targets(&rules, &outbounds)?;
+        let hdr = rules.header();
+        let rule_count = hdr.rule_count;
+        let sha = hdr.sha256_hex();
+        let short_sha = &sha[..12.min(sha.len())];
         self.policy
             .store(Arc::new(CompiledPolicy::new(Arc::new(rules), outbounds)));
+        self.telemetry.record_event(
+            RuntimeEventKind::RulesUpdated,
+            "rules",
+            &format!("rules={rule_count} sha256={short_sha}"),
+        );
         Ok(())
     }
 
@@ -622,8 +642,20 @@ impl ProxyRuntime {
             *selections = next;
             *self.bootstrap.write() = next_bootstrap;
             self.set_routing_mode(profile.mode);
+            let rule_count = rules.header().rule_count;
+            let node_count = outbounds.proxy_node_names().count();
             self.policy
                 .store(Arc::new(CompiledPolicy::new(rules, outbounds)));
+            self.telemetry.record_event(
+                RuntimeEventKind::ProfileReloaded,
+                "profile",
+                &format!(
+                    "nodes={} groups={} rules={}",
+                    node_count,
+                    profile.groups.len(),
+                    rule_count
+                ),
+            );
         }
         Ok(())
     }
@@ -641,9 +673,15 @@ impl ProxyRuntime {
             .as_ref()
             .map_or(0, SharedDns::on_memory_warning);
         let bootstrap_evicted = self.bootstrap.read().shrink_on_memory_warning();
-        dns_evicted
+        let total = dns_evicted
             .saturating_add(bootstrap_evicted)
-            .saturating_add(self.telemetry.shrink_on_memory_warning())
+            .saturating_add(self.telemetry.shrink_on_memory_warning());
+        self.telemetry.record_event(
+            RuntimeEventKind::MemoryWarning,
+            "memory_pressure",
+            &format!("evicted={total}"),
+        );
+        total
     }
 
     pub fn set_sniff_enabled(&self, enabled: bool) {
@@ -668,6 +706,10 @@ impl ProxyRuntime {
 
     pub fn sample_traffic(&self) -> TrafficWindowSnapshot {
         self.telemetry.sample_traffic_window()
+    }
+
+    pub fn refresh_traffic_rates(&self) -> TrafficWindowSnapshot {
+        self.telemetry.refresh_traffic_rates()
     }
 
     pub(crate) fn policy_arc(&self) -> Arc<CompiledPolicy> {
@@ -916,6 +958,8 @@ impl ProxyRuntime {
                 first_domain_drop: policy.first_domain_drop,
             }));
         }
+        self.telemetry
+            .record_event(RuntimeEventKind::GroupSelected, group, member);
         Ok(())
     }
 
@@ -934,6 +978,470 @@ impl ProxyRuntime {
         policy
             .outbounds
             .describe_proxies(&snap.selections, &self.telemetry, &snap)
+    }
+
+    pub fn snapshot_v2_typed(&self, tun_active: bool) -> cn_client::RuntimeSnapshotV2 {
+        let sampled_unix_ms = now_unix_ms();
+        let traffic_win = self.telemetry.refresh_traffic_rates();
+        let snap = self.snapshot();
+        let policy = self.policy.load();
+        let listen_addr = (*self.listener_addr.read()).map(|a| a.to_string());
+        let dns_opt = self.dns.read().clone();
+        let fake_ip_pool = dns_opt.as_ref().map(|d| {
+            let usage = d.fake_pool_usage();
+            cn_client::FakeIpPoolSnapshotV2 {
+                ipv4_used: usage[0],
+                ipv4_capacity: usage[1],
+                ipv6_used: usage[2],
+                ipv6_capacity: usage[3],
+            }
+        });
+        let network_scope = match self.network_scope() {
+            NetworkScope::Standard => "standard",
+            NetworkScope::LoopbackSandbox => "loopback_sandbox",
+        };
+        let engine = match self.engine_backend() {
+            EngineBackend::RustNative => "rust-native",
+            EngineBackend::Mihomo => "mihomo",
+            EngineBackend::SingBox => "sing-box",
+            EngineBackend::Xray => "xray",
+        };
+        let (group_order, groups) = policy
+            .outbounds
+            .snapshot_groups_v2(&snap.selections, &self.telemetry);
+        let nodes = policy.outbounds.snapshot_nodes_v2(&snap);
+        let connections = self
+            .telemetry
+            .active_connections_list()
+            .into_iter()
+            .map(|c| cn_client::ConnectionSnapshotV2 {
+                id: c.id,
+                started_unix_ms: c.started_unix_ms,
+                network: c.network,
+                source_port: c.source_port,
+                destination_ip: c.destination_ip,
+                destination_port: c.destination_port,
+                host: c.host,
+                rule: c.rule,
+                rule_index: c.rule_index,
+                rule_kind: c.rule_kind,
+                dns_status: c.dns_status,
+                chains: c.chains,
+                upload: c.upload,
+                download: c.download,
+                upload_bps: c.upload_bps,
+                download_bps: c.download_bps,
+            })
+            .collect();
+        let history = traffic_win
+            .history
+            .into_iter()
+            .map(|s| cn_client::TrafficSampleV2 {
+                unix_sec: s.unix_sec,
+                up_bps: s.up_bps,
+                down_bps: s.down_bps,
+            })
+            .collect();
+
+        cn_client::RuntimeSnapshotV2 {
+            schema_version: cn_client::RUNTIME_CONTRACT_SCHEMA_VERSION,
+            origin: "live_runtime".to_string(),
+            status: "ok".to_string(),
+            sampled_unix_ms,
+            mode: cn_client::routing_mode_slug(self.routing_mode()).to_string(),
+            engine: engine.to_string(),
+            rule_count: policy.rules.header().rule_count,
+            takeover: cn_client::TakeoverSnapshotV2 {
+                proxy_listening: listen_addr.is_some(),
+                listen_addr,
+                tun_active,
+                network_scope: network_scope.to_string(),
+                dns_enabled: dns_opt.is_some(),
+                sniff_enabled: self.sniff_enabled(),
+                fake_ip_pool,
+            },
+            traffic: cn_client::TrafficSnapshotV2 {
+                up_bps: traffic_win.up_bps,
+                down_bps: traffic_win.down_bps,
+                bytes_uploaded: snap.bytes_uploaded,
+                bytes_downloaded: snap.bytes_downloaded,
+                history,
+            },
+            counts: cn_client::CountsSnapshotV2 {
+                active_connections: snap.active_connections,
+                total_connections: snap.total_connections,
+                direct_connections: snap.direct_connections,
+                proxied_connections: snap.proxied_connections,
+                rejected_connections: snap.rejected_connections,
+            },
+            groups,
+            group_order,
+            nodes,
+            connections,
+            events: self.telemetry.events_snapshot(),
+        }
+    }
+
+    pub fn snapshot_v2(&self, tun_active: bool) -> serde_json::Value {
+        serde_json::to_value(self.snapshot_v2_typed(tun_active)).unwrap_or_else(|_| {
+            serde_json::json!({
+                "schema_version": cn_client::RUNTIME_CONTRACT_SCHEMA_VERSION,
+                "origin": "live_runtime",
+                "status": "error"
+            })
+        })
+    }
+
+    pub fn trace_live_typed(
+        &self,
+        target: &str,
+        ip: Option<IpAddr>,
+        port: Option<u16>,
+        network: Option<&str>,
+        process: Option<&str>,
+        conn_id: Option<u64>,
+    ) -> cn_client::RouteTraceV2 {
+        let make_err = |category: &str| cn_client::RouteTraceV2 {
+            schema_version: cn_client::RUNTIME_CONTRACT_SCHEMA_VERSION,
+            origin: "live_runtime".to_string(),
+            status: "error".to_string(),
+            profile_id: None,
+            input: None,
+            mode: None,
+            dns_step: None,
+            rule_step: None,
+            group_hops: Vec::new(),
+            outbound_chain: Vec::new(),
+            final_action: None,
+            error: Some(cn_client::ContractErrorV2 {
+                category: category.to_string(),
+            }),
+        };
+
+        let policy = self.policy.load();
+        let selections = self.selections.read().clone();
+        let dns = self.dns.read().clone();
+        let mode = self.routing_mode();
+        let mode_str = cn_client::routing_mode_slug(mode).to_string();
+
+        if let Some(id) = conn_id {
+            let Some(conn) = self.telemetry.find_connection(id) else {
+                return make_err("connection_not_found");
+            };
+            let target_str = if !conn.host.is_empty() {
+                conn.host.clone()
+            } else {
+                conn.destination_ip.clone().unwrap_or_default()
+            };
+            let dns_status_str = conn.dns_status.clone().unwrap_or_else(|| {
+                if conn.host.is_empty() {
+                    "numeric_ip".to_string()
+                } else {
+                    "domain_passthrough".to_string()
+                }
+            });
+            let mapped_fake_ip = if !conn.host.is_empty() {
+                dns.as_ref()
+                    .and_then(|d| d.peek_domain_fake_ip(&conn.host))
+                    .map(|f| f.to_string())
+            } else {
+                None
+            };
+            let dns_step = cn_client::TraceDnsStepV2 {
+                status: dns_status_str.clone(),
+                recovered_domain: (dns_status_str == "fake_ip_recovered")
+                    .then(|| conn.host.clone()),
+                mapped_fake_ip,
+                resolved_ip: conn.destination_ip.clone(),
+            };
+            let rule_step =
+                if conn.rule_index.is_none() && matches!(conn.rule.as_str(), "GLOBAL" | "DIRECT") {
+                    cn_client::TraceRuleStepV2 {
+                        status: "bypassed_by_mode".to_string(),
+                        rule_index: None,
+                        kind: None,
+                        target: Some(conn.rule.clone()),
+                    }
+                } else {
+                    cn_client::TraceRuleStepV2 {
+                        status: "matched".to_string(),
+                        rule_index: conn.rule_index,
+                        kind: conn.rule_kind.clone(),
+                        target: conn.chains.last().cloned(),
+                    }
+                };
+            let leaf = conn.chains.first().map(String::as_str).unwrap_or("DIRECT");
+            let (outbound_chain, final_action) =
+                policy
+                    .outbounds
+                    .build_outbound_chain_v2(leaf, &selections, &self.telemetry, 0);
+            return cn_client::RouteTraceV2 {
+                schema_version: cn_client::RUNTIME_CONTRACT_SCHEMA_VERSION,
+                origin: "live_runtime".to_string(),
+                status: "ok".to_string(),
+                profile_id: None,
+                input: Some(cn_client::TraceInputV2 {
+                    target: target_str,
+                    domain: (!conn.host.is_empty()).then(|| conn.host.clone()),
+                    ip: conn.destination_ip,
+                    port: Some(conn.destination_port),
+                    network: conn.network,
+                    process: None,
+                    connection_id: Some(conn.id),
+                }),
+                mode: Some(mode_str),
+                dns_step: Some(dns_step),
+                rule_step: Some(rule_step),
+                group_hops: conn.group_hops,
+                outbound_chain,
+                final_action,
+                error: None,
+            };
+        }
+
+        if target.is_empty()
+            || target.len() > 255
+            || target.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return make_err("invalid_query");
+        }
+        let net_str = match network {
+            None => "tcp",
+            Some(n) if matches!(n, "tcp" | "udp") => n,
+            Some(_) => return make_err("invalid_query"),
+        };
+        let parsed_target_ip = target.parse::<IpAddr>().ok();
+        if parsed_target_ip.is_some() && ip.is_some() && parsed_target_ip != ip {
+            return make_err("invalid_query");
+        }
+
+        let (domain_owned, effective_ip, dns_step) = match parsed_target_ip {
+            Some(raw_ip) => match dns.as_ref().and_then(|d| d.peek_fake_ip_domain(raw_ip)) {
+                Some(recovered) => (
+                    Some(recovered.clone()),
+                    None,
+                    cn_client::TraceDnsStepV2 {
+                        status: "fake_ip_recovered".to_string(),
+                        recovered_domain: Some(recovered),
+                        mapped_fake_ip: Some(raw_ip.to_string()),
+                        resolved_ip: None,
+                    },
+                ),
+                None => (
+                    None,
+                    Some(raw_ip),
+                    cn_client::TraceDnsStepV2 {
+                        status: "numeric_ip".to_string(),
+                        recovered_domain: None,
+                        mapped_fake_ip: None,
+                        resolved_ip: Some(raw_ip.to_string()),
+                    },
+                ),
+            },
+            None => {
+                let cached_fake = dns.as_ref().and_then(|d| d.peek_domain_fake_ip(target));
+                let synth_ip = ip.or_else(|| {
+                    target
+                        .strip_suffix('.')
+                        .unwrap_or(target)
+                        .eq_ignore_ascii_case("localhost")
+                        .then_some(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                });
+                let status = if synth_ip.is_some() {
+                    "dns_resolved"
+                } else if cached_fake.is_some() {
+                    "fake_ip_cached"
+                } else {
+                    "domain_passthrough"
+                };
+                (
+                    Some(target.to_owned()),
+                    synth_ip,
+                    cn_client::TraceDnsStepV2 {
+                        status: status.to_string(),
+                        recovered_domain: None,
+                        mapped_fake_ip: cached_fake.map(|f| f.to_string()),
+                        resolved_ip: synth_ip.map(|i| i.to_string()),
+                    },
+                )
+            }
+        };
+
+        #[cfg(feature = "direct_edition")]
+        let effective_ip = match (
+            effective_ip,
+            domain_owned.as_deref(),
+            policy.outbounds.tail(),
+        ) {
+            (None, Some(name), Some(tail)) if tail.owns_name(name) => {
+                tail.addresses(name).first().copied()
+            }
+            _ => effective_ip,
+        };
+
+        let hash_port = port.unwrap_or(443);
+        let hash_key = match (domain_owned.as_deref(), effective_ip) {
+            (Some(name), _) => hash_target_addr(TargetAddr {
+                host: TargetHost::Domain(name),
+                port: hash_port,
+            }),
+            (None, Some(addr)) => hash_target_addr(TargetAddr {
+                host: TargetHost::Ip(addr),
+                port: hash_port,
+            }),
+            (None, None) => 0,
+        };
+
+        let (rule_step, group_hops, outbound_chain, final_action) = match mode {
+            RoutingMode::Direct => (
+                cn_client::TraceRuleStepV2 {
+                    status: "bypassed_by_mode".to_string(),
+                    rule_index: None,
+                    kind: None,
+                    target: Some("DIRECT".to_string()),
+                },
+                Vec::new(),
+                Vec::new(),
+                Some("direct".to_string()),
+            ),
+            RoutingMode::Global => {
+                let (ghops, leaf_opt) = policy.outbounds.resolve_live_group_hops(
+                    "GLOBAL",
+                    &selections,
+                    &self.telemetry,
+                    hash_key,
+                );
+                let (ochain, action) = match leaf_opt {
+                    Some((leaf, _)) => policy.outbounds.build_outbound_chain_v2(
+                        leaf,
+                        &selections,
+                        &self.telemetry,
+                        hash_key,
+                    ),
+                    None => (Vec::new(), None),
+                };
+                (
+                    cn_client::TraceRuleStepV2 {
+                        status: "bypassed_by_mode".to_string(),
+                        rule_index: None,
+                        kind: None,
+                        target: Some("GLOBAL".to_string()),
+                    },
+                    ghops,
+                    ochain,
+                    action,
+                )
+            }
+            RoutingMode::Rule => {
+                let q = Query {
+                    domain: domain_owned.as_deref(),
+                    destination: effective_ip,
+                    dst_port: port,
+                    process_name: process,
+                    network: Some(net_str),
+                    ..Query::default()
+                };
+                match policy.rules.evaluate(&q) {
+                    Decision::Matched {
+                        index,
+                        kind,
+                        target: rule_target,
+                    } => {
+                        let (ghops, leaf_opt) = policy.outbounds.resolve_live_group_hops(
+                            rule_target,
+                            &selections,
+                            &self.telemetry,
+                            hash_key,
+                        );
+                        let (ochain, action) = match leaf_opt {
+                            Some((leaf, _)) => policy.outbounds.build_outbound_chain_v2(
+                                leaf,
+                                &selections,
+                                &self.telemetry,
+                                hash_key,
+                            ),
+                            None => (Vec::new(), None),
+                        };
+                        (
+                            cn_client::TraceRuleStepV2 {
+                                status: "matched".to_string(),
+                                rule_index: Some(index),
+                                kind: Some(cn_client::rule_type_slug(kind)),
+                                target: Some(rule_target.to_string()),
+                            },
+                            ghops,
+                            ochain,
+                            action,
+                        )
+                    }
+                    Decision::NeedsAddress { index } => (
+                        cn_client::TraceRuleStepV2 {
+                            status: "needs_address".to_string(),
+                            rule_index: Some(index),
+                            kind: None,
+                            target: None,
+                        },
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                    ),
+                    Decision::NoMatch => (
+                        cn_client::TraceRuleStepV2 {
+                            status: "no_match".to_string(),
+                            rule_index: None,
+                            kind: None,
+                            target: None,
+                        },
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                    ),
+                }
+            }
+        };
+
+        cn_client::RouteTraceV2 {
+            schema_version: cn_client::RUNTIME_CONTRACT_SCHEMA_VERSION,
+            origin: "live_runtime".to_string(),
+            status: "ok".to_string(),
+            profile_id: None,
+            input: Some(cn_client::TraceInputV2 {
+                target: target.to_string(),
+                domain: domain_owned,
+                ip: effective_ip.map(|i| i.to_string()),
+                port,
+                network: net_str.to_string(),
+                process: process.map(str::to_owned),
+                connection_id: None,
+            }),
+            mode: Some(mode_str),
+            dns_step: Some(dns_step),
+            rule_step: Some(rule_step),
+            group_hops,
+            outbound_chain,
+            final_action,
+            error: None,
+        }
+    }
+
+    pub fn trace_live(
+        &self,
+        target: &str,
+        ip: Option<IpAddr>,
+        port: Option<u16>,
+        network: Option<&str>,
+        process: Option<&str>,
+        conn_id: Option<u64>,
+    ) -> serde_json::Value {
+        serde_json::to_value(self.trace_live_typed(target, ip, port, network, process, conn_id))
+            .unwrap_or_else(|_| {
+                serde_json::json!({
+                    "schema_version": cn_client::RUNTIME_CONTRACT_SCHEMA_VERSION,
+                    "origin": "live_runtime",
+                    "status": "error",
+                    "error": { "category": "serialization_failed" }
+                })
+            })
     }
 
     pub(crate) fn telemetry(&self) -> &Arc<Telemetry> {
@@ -962,12 +1470,16 @@ impl ProxyRuntime {
 
         // Step 1: Recover Fake-IP domain first; otherwise enrich raw-IP connections with
         // sniffed TLS SNI / HTTP Host while preserving the original IP for CIDR/Direct.
-        let (domain_owned, mut destination): (Option<String>, Option<IpAddr>) = match request.host {
+        let (domain_owned, mut destination, mut dns_status): (
+            Option<String>,
+            Option<IpAddr>,
+            &'static str,
+        ) = match request.host {
             Host::Ip(ip) => match dns.as_ref().and_then(|d| d.lookup_fake_ip_domain(ip)) {
-                Some(recovered) => (Some(recovered), None),
+                Some(recovered) => (Some(recovered), None, "fake_ip_recovered"),
                 None => match sniffed_domain {
-                    Some(sniffed) => (Some(sniffed.to_owned()), Some(ip)),
-                    None => (None, Some(ip)),
+                    Some(sniffed) => (Some(sniffed.to_owned()), Some(ip), "numeric_ip"),
+                    None => (None, Some(ip), "numeric_ip"),
                 },
             },
             Host::Domain(name) => {
@@ -976,7 +1488,12 @@ impl ProxyRuntime {
                     .unwrap_or(&name)
                     .eq_ignore_ascii_case("localhost")
                     .then_some(IpAddr::V4(Ipv4Addr::LOCALHOST));
-                (Some(name), ip)
+                let status = if ip.is_some() {
+                    "dns_resolved"
+                } else {
+                    "domain_passthrough"
+                };
+                (Some(name), ip, status)
             }
         };
         let domain = domain_owned.as_deref();
@@ -987,9 +1504,14 @@ impl ProxyRuntime {
             }
         }
 
-        let (target, rule_label): (&str, String) = match self.routing_mode() {
-            RoutingMode::Direct => ("DIRECT", "DIRECT".to_string()),
-            RoutingMode::Global => ("GLOBAL", "GLOBAL".to_string()),
+        let (target, rule_label, rule_index_opt, rule_kind_opt): (
+            &str,
+            String,
+            Option<usize>,
+            Option<String>,
+        ) = match self.routing_mode() {
+            RoutingMode::Direct => ("DIRECT", "DIRECT".to_string(), None, None),
+            RoutingMode::Global => ("GLOBAL", "GLOBAL".to_string(), None, None),
             RoutingMode::Rule => {
                 let mut decision = policy.rules.evaluate(&Query {
                     domain,
@@ -1009,6 +1531,9 @@ impl ProxyRuntime {
                     match dns_handle.resolve_ip_for_routing(domain_name).await {
                         Ok(Some(resolved_ip)) => {
                             destination = Some(resolved_ip);
+                            if dns_status == "domain_passthrough" {
+                                dns_status = "dns_resolved";
+                            }
                             decision = policy.rules.evaluate(&Query {
                                 domain,
                                 destination,
@@ -1019,6 +1544,11 @@ impl ProxyRuntime {
                             });
                         }
                         Ok(None) | Err(_) => {
+                            self.telemetry.record_event(
+                                RuntimeEventKind::DnsError,
+                                domain_name,
+                                "resolution_failed",
+                            );
                             self.telemetry.record_rejected();
                             return Err(Reply::HostUnreachable);
                         }
@@ -1034,11 +1564,9 @@ impl ProxyRuntime {
                     self.telemetry.record_rejected();
                     return Err(Reply::NotAllowed);
                 };
-                let kind_name = serde_json::to_value(rule_kind)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_owned))
-                    .unwrap_or_else(|| format!("{rule_kind:?}"));
-                (target, format!("{kind_name}[{rule_idx}]"))
+                let kind_name = cn_client::rule_type_slug(rule_kind);
+                let label = format!("{kind_name}[{rule_idx}]");
+                (target, label, Some(rule_idx), Some(kind_name))
             }
         };
 
@@ -1058,14 +1586,21 @@ impl ProxyRuntime {
         };
         let hash_key = hash_target_addr(target_addr);
 
-        let candidates = {
+        let (group_hops, candidates) = {
             let selections = self.selections.read();
-            policy.outbounds.resolve_candidates_hashed(
+            let (hops, _) = policy.outbounds.resolve_live_group_hops(
                 target,
                 &selections,
                 &self.telemetry,
                 hash_key,
-            )
+            );
+            let cands = policy.outbounds.resolve_candidates_hashed(
+                target,
+                &selections,
+                &self.telemetry,
+                hash_key,
+            );
+            (hops, cands)
         };
         #[cfg(feature = "direct_edition")]
         let candidates = policy
@@ -1096,8 +1631,18 @@ impl ProxyRuntime {
                         (Some(ip), _, _) => vec![ip],
                         (None, Some(name), Some(dns_handle)) => {
                             match dns_handle.resolve_ip_for_routing(name).await {
-                                Ok(Some(ip)) => vec![ip],
+                                Ok(Some(ip)) => {
+                                    if dns_status == "domain_passthrough" {
+                                        dns_status = "dns_resolved";
+                                    }
+                                    vec![ip]
+                                }
                                 Ok(None) | Err(_) => {
+                                    self.telemetry.record_event(
+                                        RuntimeEventKind::DnsError,
+                                        name,
+                                        "resolution_failed",
+                                    );
                                     self.telemetry.record_rejected();
                                     return Err(Reply::HostUnreachable);
                                 }
@@ -1105,8 +1650,18 @@ impl ProxyRuntime {
                         }
                         (None, Some(name), None) => {
                             match self.bootstrap_dns().resolve(name, scope).await {
-                                Ok(ips) if !ips.is_empty() => ips,
+                                Ok(ips) if !ips.is_empty() => {
+                                    if dns_status == "domain_passthrough" {
+                                        dns_status = "dns_resolved";
+                                    }
+                                    ips
+                                }
                                 _ => {
+                                    self.telemetry.record_event(
+                                        RuntimeEventKind::DnsError,
+                                        name,
+                                        "resolution_failed",
+                                    );
                                     self.telemetry.record_rejected();
                                     return Err(Reply::HostUnreachable);
                                 }
@@ -1140,13 +1695,18 @@ impl ProxyRuntime {
                             } else {
                                 vec!["DIRECT".to_string(), target.to_owned()]
                             };
-                            guard.set_route_metadata(
+                            self.telemetry.record_direct();
+                            guard.set_route_metadata_v2(
                                 "tcp",
                                 src_port,
                                 peer_ip,
                                 request.port,
                                 domain.unwrap_or(""),
                                 rule_label,
+                                rule_index_opt,
+                                rule_kind_opt,
+                                Some(dns_status),
+                                group_hops,
                                 chains,
                             );
                             return Ok((Box::new(stream), local));
@@ -1162,19 +1722,24 @@ impl ProxyRuntime {
                     .await
                 {
                     Ok((stream, local, leases)) => {
+                        self.telemetry.record_proxied();
                         guard.attach_leases(leases);
                         let chains = if target == node_name {
                             vec![node_name.to_owned()]
                         } else {
                             vec![node_name.to_owned(), target.to_owned()]
                         };
-                        guard.set_route_metadata(
+                        guard.set_route_metadata_v2(
                             "tcp",
                             src_port,
                             destination,
                             request.port,
                             domain.unwrap_or(""),
                             rule_label,
+                            rule_index_opt,
+                            rule_kind_opt,
+                            Some(dns_status),
+                            group_hops,
                             chains,
                         );
                         return Ok((stream, local));
@@ -1509,10 +2074,15 @@ impl ProxyRuntime {
                 let ips = match self.bootstrap_dns().resolve(domain, scope).await {
                     Ok(ips) if !ips.is_empty() => ips,
                     _ => {
+                        self.telemetry.record_event(
+                            RuntimeEventKind::DnsError,
+                            domain,
+                            "resolution_failed",
+                        );
                         return Err(DialFailure {
                             reply: Reply::HostUnreachable,
                             kind: FailureKind::HostUnreachable,
-                        })
+                        });
                     }
                 };
                 let allowed: Vec<SocketAddr> = ips
@@ -1944,6 +2514,11 @@ impl ProxyRuntime {
                     });
                 }
                 Ok(None) | Err(_) => {
+                    self.telemetry.record_event(
+                        RuntimeEventKind::DnsError,
+                        domain_name,
+                        "resolution_failed",
+                    );
                     self.telemetry.record_rejected();
                     return Err(Reply::HostUnreachable);
                 }
@@ -2045,6 +2620,7 @@ impl ProxyRuntime {
                             .await
                         {
                             Ok(Ok(socket)) => {
+                                self.telemetry.record_direct();
                                 return Ok(UdpFlow {
                                     transport: UdpFlowTransport::Direct(socket),
                                     node: None,
@@ -2064,6 +2640,7 @@ impl ProxyRuntime {
                     .await
                     {
                         Ok(Ok(server_addr)) => {
+                            self.telemetry.record_proxied();
                             return Ok(UdpFlow {
                                 transport: UdpFlowTransport::Shadowsocks {
                                     upstream: upstream.clone(),
@@ -2096,6 +2673,7 @@ impl ProxyRuntime {
                 self.open_udp_proxy_transport(&policy, action, target_addr, destination, 1);
             match timeout(attempt_timeout, opened).await {
                 Ok(Ok((transport, mut leases))) => {
+                    self.telemetry.record_proxied();
                     leases.push(self.telemetry.record_node_success(node, started.elapsed()));
                     return Ok(UdpFlow {
                         transport,
@@ -2220,6 +2798,7 @@ impl ProxyRuntime {
                     .await;
                     match direct_res {
                         Ok(Ok(reply_bytes)) => {
+                            self.telemetry.record_direct();
                             self.telemetry
                                 .add_traffic(payload.len() as u64, reply_bytes.len() as u64);
                             return Ok(UdpDispatch::Reply(reply_bytes));
@@ -2269,6 +2848,7 @@ impl ProxyRuntime {
                     };
                     match timeout(deadline, exchange).await {
                         Ok(Ok(reply_bytes)) => {
+                            self.telemetry.record_proxied();
                             let _lease = self
                                 .telemetry
                                 .record_node_success(node_name, started.elapsed());
@@ -2298,6 +2878,7 @@ impl ProxyRuntime {
                     };
                     match timeout(deadline, fut).await {
                         Ok(Ok(reply_bytes)) => {
+                            self.telemetry.record_proxied();
                             let _lease = self
                                 .telemetry
                                 .record_node_success(node_name, started.elapsed());
@@ -2327,6 +2908,7 @@ impl ProxyRuntime {
                     };
                     match timeout(deadline, fut).await {
                         Ok(Ok(reply_bytes)) => {
+                            self.telemetry.record_proxied();
                             let _lease = self
                                 .telemetry
                                 .record_node_success(node_name, started.elapsed());
@@ -2393,6 +2975,7 @@ impl ProxyRuntime {
                     };
                     match timeout(deadline, exchange).await {
                         Ok(Ok(reply_bytes)) => {
+                            self.telemetry.record_proxied();
                             self.record_udp_exchange_success(Some(node_name), started.elapsed());
                             self.record_udp_flow_traffic(payload.len(), reply_bytes.len());
                             return Ok(UdpDispatch::Reply(reply_bytes));
@@ -2963,5 +3546,143 @@ rules:
         })
         .await
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod contract_v2_tests {
+    use super::*;
+    use cn_dns::IpFamily;
+    use cn_ir::clash::import_clash_yaml;
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+    #[tokio::test]
+    async fn snapshot_v2_and_trace_live_inspect_fake_ip_and_active_session_without_side_effects() {
+        let s1 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let s1_port = s1.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = s1.accept().await {
+                tokio::spawn(async move {
+                    let mut greet = [0u8; 3];
+                    if conn.read_exact(&mut greet).await.is_err() {
+                        return;
+                    }
+                    let _ = conn.write_all(&[5, 0]).await;
+                    let mut hdr = [0u8; 5];
+                    if conn.read_exact(&mut hdr).await.is_err() {
+                        return;
+                    }
+                    let mut rest = vec![0u8; usize::from(hdr[4]) + 2];
+                    let _ = conn.read_exact(&mut rest).await;
+                    let _ = conn.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await;
+                    let mut sink = [0u8; 32];
+                    while let Ok(n) = conn.read(&mut sink).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let _ = conn.write_all(&sink[..n]).await;
+                    }
+                });
+            }
+        });
+
+        let yaml = format!(
+            "\
+dns:
+  enable: true
+  listen: '127.0.0.1:0'
+  enhanced-mode: fake-ip
+  nameserver: ['127.0.0.1:5353']
+  direct-nameserver: ['127.0.0.1:5353']
+proxies:
+  - {{ name: hop-entry, type: socks5, server: 127.0.0.1, port: {s1_port} }}
+proxy-groups:
+  - {{ name: Main, type: select, proxies: [hop-entry, DIRECT] }}
+rules:
+  - DOMAIN-SUFFIX,observed.test,Main
+  - MATCH,REJECT
+"
+        );
+        let profile = import_clash_yaml(&yaml).unwrap();
+        let dns = SharedDns::from_config(&profile.dns).unwrap();
+        let fake_ip = dns
+            .allocate_fake_ip("app.observed.test", IpFamily::V4)
+            .unwrap();
+        let runtime = ProxyRuntime::from_profile_with_dns(&profile, dns.clone()).unwrap();
+
+        // 1. Live trace on an unallocated hostname must NOT allocate a Fake-IP mapping!
+        assert_eq!(dns.fake_ip_count(), 1);
+        let uncached_trace = runtime.trace_live(
+            "fresh.observed.test",
+            None,
+            Some(443),
+            Some("tcp"),
+            None,
+            None,
+        );
+        assert_eq!(dns.fake_ip_count(), 1);
+        assert_eq!(uncached_trace["schema_version"], 2);
+        assert_eq!(uncached_trace["origin"], "live_runtime");
+        assert_eq!(uncached_trace["dns_step"]["status"], "domain_passthrough");
+        assert_eq!(uncached_trace["rule_step"]["rule_index"], 0);
+        assert_eq!(uncached_trace["outbound_chain"][0]["node"], "hop-entry");
+        assert_eq!(uncached_trace["final_action"], "proxy");
+
+        // 2. Live trace on the synthetic Fake-IP recovers the domain without mutating pool count.
+        let fake_trace = runtime.trace_live(
+            &fake_ip.to_string(),
+            None,
+            Some(443),
+            Some("tcp"),
+            None,
+            None,
+        );
+        assert_eq!(fake_trace["dns_step"]["status"], "fake_ip_recovered");
+        assert_eq!(
+            fake_trace["dns_step"]["recovered_domain"],
+            "app.observed.test"
+        );
+        assert_eq!(fake_trace["final_action"], "proxy");
+
+        // 3. Open an active connection using the Fake-IP, then trace by connection ID (`conn_id`).
+        let mut guard = runtime.telemetry().enter_session();
+        let conn_id = guard.id();
+        let (mut stream, _) = runtime
+            .connect_request(
+                Request {
+                    host: Host::Ip(fake_ip),
+                    port: 8443,
+                },
+                41111,
+                &mut guard,
+            )
+            .await
+            .unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        let mut pong = [0u8; 4];
+        stream.read_exact(&mut pong).await.unwrap();
+        assert_eq!(&pong, b"ping");
+
+        let by_id = runtime.trace_live("", None, None, None, None, Some(conn_id));
+        assert_eq!(by_id["status"], "ok");
+        assert_eq!(by_id["input"]["connection_id"], conn_id);
+        assert_eq!(by_id["input"]["domain"], "app.observed.test");
+        assert_eq!(by_id["dns_step"]["status"], "fake_ip_recovered");
+        assert_eq!(by_id["group_hops"][0]["group"], "Main");
+        assert_eq!(by_id["group_hops"][0]["selected"], "hop-entry");
+        assert_eq!(by_id["outbound_chain"][0]["node"], "hop-entry");
+
+        // 4. Verify `snapshot_v2` captures counts, takeover, groups, nodes, connections, and events.
+        runtime.select_group("Main", "DIRECT").unwrap();
+        let snap_v2 = runtime.snapshot_v2(false);
+        assert_eq!(snap_v2["schema_version"], 2);
+        assert_eq!(snap_v2["origin"], "live_runtime");
+        assert_eq!(snap_v2["takeover"]["dns_enabled"], true);
+        assert_eq!(snap_v2["takeover"]["fake_ip_pool"]["ipv4_used"], 1);
+        assert_eq!(snap_v2["counts"]["active_connections"], 1);
+        assert_eq!(snap_v2["counts"]["proxied_connections"], 1);
+        assert_eq!(snap_v2["groups"]["Main"]["now"], "DIRECT");
+        assert!(snap_v2["nodes"]["hop-entry"]["handshake_rtt_ms"].is_number());
+        assert!(!snap_v2["events"].as_array().unwrap().is_empty());
     }
 }

@@ -166,12 +166,17 @@ impl MixedServer {
             limits,
         } = self;
         let mut sessions = JoinSet::new();
+        let mut traffic_ticker = tokio::time::interval(Duration::from_secs(1));
+        traffic_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tokio::pin!(shutdown);
         let result = loop {
             tokio::select! {
                 biased;
                 () = &mut shutdown => break Ok(()),
                 _ = sessions.join_next(), if !sessions.is_empty() => {},
+                _ = traffic_ticker.tick() => {
+                    let _ = runtime.telemetry().tick_traffic_sample();
+                },
                 accepted = listener.accept(), if sessions.len() < limits.max_connections.get() => {
                     match accepted {
                         Ok((client, peer)) if peer.ip().is_loopback() => {

@@ -1,8 +1,11 @@
-use crate::{parse_profile_by_format, CN_MODE_DIRECT, CN_MODE_GLOBAL, CN_MODE_RULE, MAX_BYTES};
+use crate::{
+    json_result, parse_profile_by_format, CN_MODE_DIRECT, CN_MODE_GLOBAL, CN_MODE_RULE, MAX_BYTES,
+};
 use cn_dataplane::{runtime::ProxyRuntime, udp::exchange_runtime, Limits, MixedServer};
 use cn_dns::configured::SharedDns;
 use cn_ir::model::RoutingMode;
 use std::{
+    ffi::c_char,
     net::{Ipv4Addr, SocketAddr},
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
@@ -277,6 +280,48 @@ pub unsafe extern "C" fn cn_runtime_memory_warning(
         0
     }))
     .unwrap_or(2)
+}
+
+/// # Safety
+/// `handle` must be null or a valid live pointer returned by `cn_runtime_open`.
+/// Release non-null returned strings with `cn_json_free`.
+#[no_mangle]
+pub unsafe extern "C" fn cn_runtime_snapshot_json(handle: *const CNRuntimeHandle) -> *mut c_char {
+    if handle.is_null() {
+        return ptr::null_mut();
+    }
+    json_result(AssertUnwindSafe(|| {
+        let h = unsafe { &*handle };
+        Some(h.proxy_runtime.snapshot_v2(false))
+    }))
+}
+
+/// # Safety
+/// `handle` must be null or a valid live `CNRuntimeHandle`, and `target_ptr` must be
+/// readable for `target_len` bytes when non-null. Release non-null results with `cn_json_free`.
+#[no_mangle]
+pub unsafe extern "C" fn cn_runtime_trace_json(
+    handle: *const CNRuntimeHandle,
+    target_ptr: *const u8,
+    target_len: usize,
+    port: u16,
+) -> *mut c_char {
+    if handle.is_null() || target_ptr.is_null() || !(1..=255).contains(&target_len) {
+        return ptr::null_mut();
+    }
+    json_result(AssertUnwindSafe(|| {
+        let h = unsafe { &*handle };
+        let target =
+            str::from_utf8(unsafe { slice::from_raw_parts(target_ptr, target_len) }).ok()?;
+        if target.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return None;
+        }
+        let dst_port = (port != 0).then_some(port);
+        Some(
+            h.proxy_runtime
+                .trace_live(target, None, dst_port, Some("tcp"), None, None),
+        )
+    }))
 }
 
 #[no_mangle]

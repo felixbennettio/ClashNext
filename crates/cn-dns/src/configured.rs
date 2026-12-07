@@ -280,8 +280,26 @@ impl SharedDns {
         self.0.pool.lock().lookup_domain(ip).map(str::to_owned)
     }
 
+    /// Inspects the canonical hostname assigned to `ip` without mutating LRU recency.
+    pub fn peek_fake_ip_domain(&self, ip: IpAddr) -> Option<String> {
+        self.0.pool.lock().peek_domain(ip).map(str::to_owned)
+    }
+
+    /// Inspects any cached Fake-IP mapping for `domain` (preferring IPv4) without allocating.
+    pub fn peek_domain_fake_ip(&self, domain: &str) -> Option<IpAddr> {
+        let pool = self.0.pool.lock();
+        pool.peek_ip(domain, IpFamily::V4)
+            .ok()
+            .flatten()
+            .or_else(|| pool.peek_ip(domain, IpFamily::V6).ok().flatten())
+    }
+
     /// Allocates or refreshes a Fake-IP mapping in the shared pool.
-    pub fn allocate_fake_ip(&self, domain: &str, family: IpFamily) -> Result<IpAddr, InvalidDomain> {
+    pub fn allocate_fake_ip(
+        &self,
+        domain: &str,
+        family: IpFamily,
+    ) -> Result<IpAddr, InvalidDomain> {
         self.0.pool.lock().allocate(domain, family)
     }
 
@@ -432,7 +450,11 @@ impl SharedDns {
 
     /// Resolves a DNS message for an in-process transport such as TUN. A UDP
     /// caller supplies its packet payload limit so oversized answers get TC set.
-    pub async fn resolve_packet(&self, query: &[u8], udp_limit: Option<usize>) -> io::Result<Vec<u8>> {
+    pub async fn resolve_packet(
+        &self,
+        query: &[u8],
+        udp_limit: Option<usize>,
+    ) -> io::Result<Vec<u8>> {
         let (prepared, request) = self.prepare(query)?;
         let reply = prepared.finish(query, &request).await?;
         match udp_limit {
@@ -565,11 +587,12 @@ impl Prepared {
     async fn finish(self, query: &[u8], request: &Message) -> io::Result<Vec<u8>> {
         match self {
             Self::Reply(r) => Ok(r),
-            Self::Forward(endpoint) => {
-                timeout(Duration::from_secs(2), exchange_endpoint(&endpoint, query, request))
-                    .await
-                    .map_err(|_| io::ErrorKind::TimedOut)?
-            }
+            Self::Forward(endpoint) => timeout(
+                Duration::from_secs(2),
+                exchange_endpoint(&endpoint, query, request),
+            )
+            .await
+            .map_err(|_| io::ErrorKind::TimedOut)?,
         }
     }
 }
@@ -585,7 +608,11 @@ fn udp_reply(request: &Message, reply: Vec<u8>) -> io::Result<Vec<u8>> {
     udp_reply_with_limit(request, reply, 65507)
 }
 
-fn udp_reply_with_limit(request: &Message, reply: Vec<u8>, transport_limit: usize) -> io::Result<Vec<u8>> {
+fn udp_reply_with_limit(
+    request: &Message,
+    reply: Vec<u8>,
+    transport_limit: usize,
+) -> io::Result<Vec<u8>> {
     let limit = request
         .extensions()
         .as_ref()
@@ -601,7 +628,9 @@ fn udp_reply_with_limit(request: &Message, reply: Vec<u8>, transport_limit: usiz
         .set_recursion_desired(request.recursion_desired())
         .set_recursion_available(true)
         .add_query(request.queries()[0].clone());
-    let truncated = tc.to_vec().map_err(|_| invalid("cannot encode truncated answer"))?;
+    let truncated = tc
+        .to_vec()
+        .map_err(|_| invalid("cannot encode truncated answer"))?;
     if truncated.len() > limit {
         return Err(invalid("truncated answer exceeds transport limit"));
     }

@@ -12,7 +12,7 @@ use std::{
     fs::File,
     future::Future,
     io::{self, Read as _},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -434,6 +434,7 @@ async fn dispatch_request(
             )
         }
         ("GET", "/connections") => {
+            let _ = runtime.telemetry().refresh_traffic_rates();
             let snap = runtime.snapshot();
             let conns: Vec<Value> = runtime
                 .active_connections()
@@ -443,6 +444,8 @@ async fn dispatch_request(
                         "id": c.id.to_string(),
                         "upload": c.upload,
                         "download": c.download,
+                        "uploadBps": c.upload_bps,
+                        "downloadBps": c.download_bps,
                         "start": c.started_unix_ms,
                         "chains": c.chains,
                         "rule": c.rule,
@@ -503,8 +506,132 @@ async fn dispatch_request(
             let evicted = runtime.on_memory_warning();
             ("200 OK", Some(json!({ "evicted": evicted })))
         }
+        ("GET", "/v2/snapshot") => ("200 OK", Some(runtime.snapshot_v2(false))),
+        ("GET", "/v2/trace") => handle_v2_trace(req.query.as_deref(), runtime),
+        ("POST", "/v2/probe") => handle_v2_probe(&req.body, runtime).await,
         _ => ("404 Not Found", Some(json!({"message": "Not Found"}))),
     }
+}
+
+fn handle_v2_trace(
+    raw_query: Option<&str>,
+    runtime: &ProxyRuntime,
+) -> (&'static str, Option<Value>) {
+    let mut target: Option<String> = None;
+    let mut ip: Option<IpAddr> = None;
+    let mut port: Option<u16> = None;
+    let mut network: Option<String> = None;
+    let mut process: Option<String> = None;
+    let mut conn_id: Option<u64> = None;
+
+    if let Some(qs) = raw_query {
+        for pair in qs.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            let Ok(decoded) = percent_decode_str(v).decode_utf8() else {
+                return (
+                    "400 Bad Request",
+                    Some(json!({"message": "Invalid UTF-8 query parameter"})),
+                );
+            };
+            let val = decoded.as_ref();
+            if val.is_empty() {
+                continue;
+            }
+            match k {
+                "target" => target = Some(val.to_owned()),
+                "ip" => match val.parse::<IpAddr>() {
+                    Ok(parsed) => ip = Some(parsed),
+                    Err(_) => {
+                        return (
+                            "400 Bad Request",
+                            Some(json!({"message": "Invalid IP parameter"})),
+                        )
+                    }
+                },
+                "port" => match val.parse::<u16>() {
+                    Ok(parsed) if parsed > 0 => port = Some(parsed),
+                    _ => {
+                        return (
+                            "400 Bad Request",
+                            Some(json!({"message": "Invalid port parameter"})),
+                        )
+                    }
+                },
+                "network" => network = Some(val.to_owned()),
+                "process" => process = Some(val.to_owned()),
+                "id" => match val.parse::<u64>() {
+                    Ok(parsed) => conn_id = Some(parsed),
+                    Err(_) => {
+                        return (
+                            "400 Bad Request",
+                            Some(json!({"message": "Invalid connection id parameter"})),
+                        )
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+
+    if target.is_none() && conn_id.is_none() {
+        return (
+            "400 Bad Request",
+            Some(json!({"message": "Provide `target` or `id` query parameter"})),
+        );
+    }
+
+    let trace = runtime.trace_live(
+        target.as_deref().unwrap_or(""),
+        ip,
+        port,
+        network.as_deref(),
+        process.as_deref(),
+        conn_id,
+    );
+    ("200 OK", Some(trace))
+}
+
+async fn handle_v2_probe(raw_body: &[u8], runtime: &ProxyRuntime) -> (&'static str, Option<Value>) {
+    let body: Value = if raw_body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice::<Value>(raw_body) {
+            Ok(v) if v.is_object() => v,
+            _ => {
+                return (
+                    "400 Bad Request",
+                    Some(json!({"message": "Invalid JSON object body"})),
+                )
+            }
+        }
+    };
+
+    let target = body
+        .get("target")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let url_str = body
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://www.gstatic.com/generate_204");
+    let exit_url = body
+        .get("exit_url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let timeout_ms = body
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(5_000)
+        .clamp(50, 30_000);
+
+    let report = runtime
+        .probe_targets_v2(target, url_str, exit_url, Duration::from_millis(timeout_ms))
+        .await;
+    ("200 OK", Some(report))
 }
 
 fn read_bounded_utf8(path: &Path) -> Result<String, &'static str> {
@@ -794,6 +921,36 @@ rules:
         assert_eq!(code, 200);
         assert_eq!(mem["evicted"], 1);
 
+        // Verify Contract v2 endpoints (`/v2/snapshot`, `/v2/trace`, `/v2/probe`)
+        let (v2_snap_code, v2_snap) =
+            http_call(addr, "GET", "/v2/snapshot", Some("s3cr3t-token"), None).await;
+        assert_eq!(v2_snap_code, 200);
+        assert_eq!(v2_snap["schema_version"], 2);
+        assert_eq!(v2_snap["origin"], "live_runtime");
+
+        let (v2_trace_code, v2_trace) = http_call(
+            addr,
+            "GET",
+            "/v2/trace?target=example.org&port=443&network=tcp",
+            Some("s3cr3t-token"),
+            None,
+        )
+        .await;
+        assert_eq!(v2_trace_code, 200);
+        assert_eq!(v2_trace["schema_version"], 2);
+        assert_eq!(v2_trace["final_action"], "direct");
+
+        let (v2_probe_code, v2_probe) = http_call(
+            addr,
+            "POST",
+            "/v2/probe",
+            Some("s3cr3t-token"),
+            Some(&json!({"target": "DIRECT", "url": "http://127.0.0.1:1/", "timeout_ms": 200})),
+        )
+        .await;
+        assert_eq!(v2_probe_code, 200);
+        assert_eq!(v2_probe["schema_version"], 2);
+        assert!(v2_probe["results"]["DIRECT"].is_object());
         let _ = stop_tx.send(());
         task.await.unwrap().unwrap();
     }

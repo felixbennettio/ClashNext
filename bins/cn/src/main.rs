@@ -1,4 +1,5 @@
 mod doctor;
+mod live_cli;
 mod update_rules;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -54,8 +55,22 @@ enum Command {
     /// Inspect or convert a static profile.
     #[command(subcommand)]
     Profile(ProfileAction),
-    /// Measure HTTP/HTTPS latency through one or all proxy outbounds in a profile.
-    Latency(Delay),
+    /// Measure HTTP/HTTPS latency and optional exit IP metadata through proxy outbounds.
+    Latency(live_cli::LatencyArgs),
+    /// Trace routing decisions hop-by-hop against an offline profile or live runtime.
+    Trace(live_cli::TraceArgs),
+    /// Inspect live runtime status, takeover state, traffic rates, session counts, and events.
+    Status(live_cli::StatusArgs),
+    /// Get or switch the live routing mode (`rule`, `global`, `direct`).
+    Mode(live_cli::ModeArgs),
+    /// List policy groups or switch a group's selected member on a live runtime.
+    Groups(live_cli::GroupsArgs),
+    /// List outbound nodes with 4-metric health, RTTs, failure counts, and exit observations.
+    Nodes(live_cli::NodesArgs),
+    /// Inspect, filter, sort, or close active connections on a live runtime.
+    Connections(live_cli::ConnectionsArgs),
+    /// Display live upload/download rates, totals, and 60-second traffic history.
+    Traffic(live_cli::TrafficArgs),
     /// Serve profile DNS or query a resolver.
     #[command(subcommand)]
     Dns(DnsAction),
@@ -88,6 +103,8 @@ enum ProfileAction {
     },
     /// Convert a static Clash, Surge, or Sing-box profile into Clash YAML or Sing-box JSON.
     Convert(Convert),
+    /// Compare two static profiles (nodes, groups, rules, and sample target route changes).
+    Diff(live_cli::ProfileDiffArgs),
 }
 
 #[derive(Subcommand)]
@@ -216,23 +233,6 @@ struct Convert {
     /// Optional destination file; prints the converted profile to stdout when omitted.
     #[arg(long)]
     output: Option<PathBuf>,
-}
-
-#[derive(clap::Args)]
-struct Delay {
-    #[arg(long)]
-    profile: PathBuf,
-    #[arg(long, value_enum, default_value = "clash")]
-    format: Format,
-    /// Specific proxy node or group name; probes all proxy nodes when omitted.
-    #[arg(long)]
-    proxy: Option<String>,
-    #[arg(long, default_value = "https://www.gstatic.com/generate_204")]
-    url: String,
-    #[arg(long, default_value_t = 5000)]
-    timeout_ms: u64,
-    #[arg(long)]
-    tls_ca_cert: Option<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -435,7 +435,7 @@ async fn handle_control_client(
     profile_path: PathBuf,
     format: Format,
 ) {
-    let _ = timeout(Duration::from_secs(5), async move {
+    let _ = timeout(Duration::from_secs(35), async move {
         let (reader, mut writer) = stream.into_split();
         let mut bounded = BufReader::new(reader.take(64 * 1024));
         let mut line = String::new();
@@ -484,6 +484,102 @@ async fn handle_control_client(
                     match outcome {
                         Ok(()) => json!({"ok": true}),
                         Err(e) => json!({"ok": false, "error": e}),
+                    }
+                }
+                Some("snapshot") => runtime.snapshot_v2(false),
+                Some("trace") => {
+                    let target = cmd.get("target").and_then(Value::as_str).unwrap_or("");
+                    let ip_res = match cmd.get("ip") {
+                        None | Some(Value::Null) => Ok(None),
+                        Some(Value::String(s)) if s.is_empty() => Ok(None),
+                        Some(Value::String(s)) => s.parse::<IpAddr>().map(Some).map_err(|_| ()),
+                        _ => Err(()),
+                    };
+                    let port_res = match cmd.get("port") {
+                        None | Some(Value::Null) => Ok(None),
+                        Some(v) => v
+                            .as_u64()
+                            .and_then(|n| u16::try_from(n).ok())
+                            .filter(|&p| p > 0)
+                            .map(Some)
+                            .ok_or(()),
+                    };
+                    let id_res = match cmd.get("id") {
+                        None | Some(Value::Null) => Ok(None),
+                        Some(v) => v.as_u64().map(Some).ok_or(()),
+                    };
+                    match (ip_res, port_res, id_res) {
+                        (Ok(ip), Ok(port), Ok(conn_id)) => runtime.trace_live(
+                            target,
+                            ip,
+                            port,
+                            cmd.get("network").and_then(Value::as_str),
+                            cmd.get("process").and_then(Value::as_str),
+                            conn_id,
+                        ),
+                        _ => json!({
+                            "schema_version": cn_client::RUNTIME_CONTRACT_SCHEMA_VERSION,
+                            "origin": "live_runtime",
+                            "status": "error",
+                            "error": { "category": "invalid_query" }
+                        }),
+                    }
+                }
+                Some("probe") => {
+                    let target = cmd
+                        .get("target")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    let url = cmd
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("https://www.gstatic.com/generate_204");
+                    let exit_url = cmd
+                        .get("exit_url")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    let timeout_ms = cmd
+                        .get("timeout_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(5_000)
+                        .clamp(50, 30_000);
+                    runtime
+                        .probe_targets_v2(target, url, exit_url, Duration::from_millis(timeout_ms))
+                        .await
+                }
+                Some("connections") => {
+                    let win = runtime.refresh_traffic_rates();
+                    let snap = runtime.snapshot();
+                    json!({
+                        "ok": true,
+                        "schema_version": cn_client::RUNTIME_CONTRACT_SCHEMA_VERSION,
+                        "origin": "live_runtime",
+                        "up_bps": win.up_bps,
+                        "down_bps": win.down_bps,
+                        "bytes_uploaded": snap.bytes_uploaded,
+                        "bytes_downloaded": snap.bytes_downloaded,
+                        "active_connections": snap.active_connections,
+                        "connections": runtime.active_connections(),
+                    })
+                }
+                Some("close_connection") => {
+                    if cmd.get("all").and_then(Value::as_bool) == Some(true) {
+                        let closed = runtime.close_all_connections();
+                        json!({ "ok": true, "closed": closed })
+                    } else {
+                        let id_opt = cmd.get("id").and_then(Value::as_u64).or_else(|| {
+                            cmd.get("id")
+                                .and_then(Value::as_str)
+                                .and_then(|s| s.parse::<u64>().ok())
+                        });
+                        match id_opt {
+                            Some(id) => json!({ "ok": runtime.close_connection(id), "id": id }),
+                            None => json!({
+                                "ok": false,
+                                "error": "close_connection requires numeric id or all: true"
+                            }),
+                        }
                     }
                 }
                 _ => json!({"ok": false, "error": "unsupported control op"}),
@@ -592,36 +688,15 @@ fn run() -> Result<Option<Value>, String> {
                 Ok(None)
             }
         }
-        Command::Latency(args) => {
-            let ir = load_ir(args.format, &read_profile(&args.profile)?)?;
-            let roots = load_root_store(args.tls_ca_cert.as_deref())?;
-            let runtime =
-                ProxyRuntime::from_profile_with_roots(&ir, roots).map_err(|e| e.to_string())?;
-            let timeout_dur = Duration::from_millis(args.timeout_ms.clamp(50, 30_000));
-            let targets: Vec<String> = match &args.proxy {
-                Some(name) => vec![name.clone()],
-                None => ir.nodes.iter().map(|n| n.name.clone()).collect(),
-            };
-            let results = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())?
-                .block_on(async {
-                    let mut map = serde_json::Map::new();
-                    for name in targets {
-                        match runtime.probe_delay(&name, &args.url, timeout_dur).await {
-                            Ok(ms) => {
-                                map.insert(name, json!({ "ok": true, "delay_ms": ms }));
-                            }
-                            Err(err) => {
-                                map.insert(name, json!({ "ok": false, "error": err.to_string() }));
-                            }
-                        }
-                    }
-                    map
-                });
-            Ok(Some(json!({ "results": results })))
-        }
+        Command::Profile(ProfileAction::Diff(args)) => live_cli::run_profile_diff(args),
+        Command::Latency(args) => live_cli::run_latency(args),
+        Command::Trace(args) => live_cli::run_trace(args),
+        Command::Status(args) => live_cli::run_status(args),
+        Command::Mode(args) => live_cli::run_mode(args),
+        Command::Groups(args) => live_cli::run_groups(args),
+        Command::Nodes(args) => live_cli::run_nodes(args),
+        Command::Connections(args) => live_cli::run_connections(args),
+        Command::Traffic(args) => live_cli::run_traffic(args),
         Command::Dns(DnsAction::Query { name, resolver }) => {
             // All routes point at the selected resolver, including domestic and MagicDNS names.
             let endpoint = resolver.to_string();
@@ -1219,6 +1294,105 @@ mod tests {
                 "/bin/false",
             ])
             .is_err());
+        }
+    }
+
+    #[test]
+    fn s31_cli_commands_parse_and_validate_cleanly() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+
+        for argv in [
+            &[
+                "cn",
+                "trace",
+                "example.org",
+                "--profile",
+                "p.yaml",
+                "--json",
+            ][..],
+            &[
+                "cn",
+                "trace",
+                "--id",
+                "7",
+                "--control",
+                "127.0.0.1:9001",
+                "--json",
+            ][..],
+            &[
+                "cn",
+                "status",
+                "--http-controller",
+                "http://127.0.0.1:9090",
+                "--secret",
+                "tok",
+            ][..],
+            &[
+                "cn",
+                "mode",
+                "global",
+                "--control",
+                "127.0.0.1:9001",
+                "--json",
+            ][..],
+            &[
+                "cn",
+                "groups",
+                "--select",
+                "Main",
+                "s2",
+                "--control",
+                "127.0.0.1:9001",
+            ][..],
+            &[
+                "cn",
+                "groups",
+                "--group",
+                "Main",
+                "--select",
+                "s2",
+                "--control",
+                "127.0.0.1:9001",
+            ][..],
+            &["cn", "nodes", "--control", "127.0.0.1:9001", "--json"][..],
+            &[
+                "cn",
+                "connections",
+                "--filter",
+                "corp",
+                "--sort",
+                "rate",
+                "--control",
+                "127.0.0.1:9001",
+            ][..],
+            &[
+                "cn",
+                "connections",
+                "--close",
+                "42",
+                "--control",
+                "127.0.0.1:9001",
+            ][..],
+            &["cn", "traffic", "--control", "127.0.0.1:9001", "--json"][..],
+            &[
+                "cn",
+                "latency",
+                "--control",
+                "127.0.0.1:9001",
+                "--exit-url",
+                "http://127.0.0.1:8080/ip",
+                "--human",
+            ][..],
+            &[
+                "cn", "profile", "diff", "--old", "a.yaml", "--new", "b.yaml", "--target",
+                "app.test", "--json",
+            ][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(argv).is_ok(),
+                "failed to parse {argv:?}"
+            );
         }
     }
 }

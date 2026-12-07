@@ -1,4 +1,7 @@
 //! Shared offline profile contract for the CLI and native clients.
+pub mod v2;
+pub use v2::*;
+
 use cn_ir::{
     clash::import_clash_yaml, model::RoutingMode, singbox::import_singbox_json,
     surge::import_surge_conf,

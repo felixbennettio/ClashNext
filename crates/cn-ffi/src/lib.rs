@@ -2,8 +2,6 @@ mod inspect_ffi;
 pub use inspect_ffi::*;
 pub mod runtime_ffi;
 pub use runtime_ffi::*;
-#[cfg(target_vendor = "apple")]
-mod session;
 mod tun_ffi;
 pub use tun_ffi::*;
 
@@ -81,64 +79,114 @@ pub unsafe extern "C" fn cn_compile_cnrb_file(
     }
 }
 
-#[repr(C)]
-pub struct CNSplitRoute {
-    endpoint: [u8; 4],
-    interface_addr: [u8; 4],
-    routed_host: [u8; 4],
-    port: u16,
-    mtu: u16,
-}
-
-impl From<&cn_ir::wireguard::SplitPeerConfig> for CNSplitRoute {
-    fn from(cfg: &cn_ir::wireguard::SplitPeerConfig) -> Self {
-        Self {
-            endpoint: cfg.endpoint.ip().octets(),
-            interface_addr: cfg.interface.octets(),
-            routed_host: cfg.route.addr().octets(),
-            port: cfg.endpoint.port(),
-            mtu: cfg.mtu,
-        }
-    }
-}
-
-/// # Safety
-/// Inputs must be readable for their lengths and `out` valid for a disjoint aligned write.
-#[no_mangle]
-pub unsafe extern "C" fn cn_split_route(
-    bytes: *const u8,
-    len: usize,
-    name: *const u8,
-    name_len: usize,
-    out: *mut CNSplitRoute,
-) -> u32 {
-    if bytes.is_null()
-        || !(1..=MAX_BYTES).contains(&len)
-        || name.is_null()
-        || !(1..=MAX_BYTES).contains(&name_len)
-        || out.is_null()
-    {
-        return 1;
-    }
-    let route = std::panic::catch_unwind(|| {
-        let yaml = std::str::from_utf8(unsafe { std::slice::from_raw_parts(bytes, len) }).ok()?;
-        let name =
-            std::str::from_utf8(unsafe { std::slice::from_raw_parts(name, name_len) }).ok()?;
-        let profile = import_clash_yaml(yaml).ok()?;
-        let cfg = cn_ir::wireguard::SplitPeerConfig::try_from(profile.find_node(name)?).ok()?;
-        Some(CNSplitRoute::from(&cfg))
-    });
-    if let Ok(Some(value)) = route {
-        unsafe { out.write(value) };
-        0
-    } else {
-        2
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ffi_offline_trace_and_profile_diff_emit_redacted_contract_v2_json() {
+        let old_yaml = b"\
+proxies:
+  - { name: s-old, type: socks5, server: 127.0.0.1, port: 1080, username: u, password: hidden-old-password }
+proxy-groups:
+  - { name: Main, type: select, proxies: [s-old, DIRECT] }
+rules:
+  - DOMAIN-SUFFIX,anthropic.com,Main
+  - MATCH,DIRECT
+";
+        let new_yaml = b"\
+proxies:
+  - { name: s-new, type: socks5, server: 127.0.0.1, port: 2080, username: u, password: hidden-new-password }
+proxy-groups:
+  - { name: Main, type: select, proxies: [DIRECT, s-new] }
+rules:
+  - DOMAIN-SUFFIX,anthropic.com,Main
+  - DOMAIN-SUFFIX,github.com,REJECT
+  - MATCH,DIRECT
+";
+        let host = b"api.anthropic.com";
+        unsafe {
+            assert!(cn_profile_trace_json(
+                CN_FORMAT_CLASH,
+                std::ptr::null(),
+                1,
+                host.as_ptr(),
+                4,
+                0,
+                0
+            )
+            .is_null());
+            assert!(cn_profile_trace_json(
+                CN_FORMAT_CLASH,
+                old_yaml.as_ptr(),
+                old_yaml.len(),
+                std::ptr::null(),
+                0,
+                443,
+                0
+            )
+            .is_null());
+
+            let trace_raw = cn_profile_trace_json(
+                CN_FORMAT_CLASH,
+                old_yaml.as_ptr(),
+                old_yaml.len(),
+                host.as_ptr(),
+                host.len(),
+                443,
+                0,
+            );
+            assert!(!trace_raw.is_null());
+            let trace_text = std::ffi::CStr::from_ptr(trace_raw)
+                .to_str()
+                .unwrap()
+                .to_owned();
+            cn_json_free(trace_raw);
+            assert!(!trace_text.contains("hidden-old-password"));
+            let trace_val: serde_json::Value = serde_json::from_str(&trace_text).unwrap();
+            assert_eq!(trace_val["schema_version"], 2);
+            assert_eq!(trace_val["origin"], "offline_profile");
+            assert_eq!(trace_val["status"], "ok");
+            assert_eq!(trace_val["rule_step"]["target"], "Main");
+            assert_eq!(trace_val["outbound_chain"][0]["node"], "s-old");
+            assert_eq!(trace_val["final_action"], "proxy");
+
+            assert!(cn_profile_diff_json(
+                CN_FORMAT_CLASH,
+                std::ptr::null(),
+                1,
+                CN_FORMAT_CLASH,
+                new_yaml.as_ptr(),
+                new_yaml.len(),
+            )
+            .is_null());
+
+            let diff_raw = cn_profile_diff_json(
+                CN_FORMAT_CLASH,
+                old_yaml.as_ptr(),
+                old_yaml.len(),
+                CN_FORMAT_CLASH,
+                new_yaml.as_ptr(),
+                new_yaml.len(),
+            );
+            assert!(!diff_raw.is_null());
+            let diff_text = std::ffi::CStr::from_ptr(diff_raw)
+                .to_str()
+                .unwrap()
+                .to_owned();
+            cn_json_free(diff_raw);
+            assert!(!diff_text.contains("hidden-old-password"));
+            assert!(!diff_text.contains("hidden-new-password"));
+            let diff_val: serde_json::Value = serde_json::from_str(&diff_text).unwrap();
+            assert_eq!(diff_val["schema_version"], 2);
+            assert_eq!(diff_val["origin"], "offline_profile");
+            assert_eq!(diff_val["status"], "ok");
+            assert_eq!(diff_val["nodes"]["added"][0]["name"], "s-new");
+            assert_eq!(diff_val["nodes"]["removed"][0]["name"], "s-old");
+            assert_eq!(diff_val["evaluated_targets"], 5);
+            assert!(!diff_val["target_changes"].as_array().unwrap().is_empty());
+        }
+    }
 
     #[cfg(not(target_os = "android"))]
     #[test]

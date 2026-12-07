@@ -2,16 +2,106 @@ import XCTest
 
 final class InspectorTests: XCTestCase {
     @MainActor
-    func testOpensDocumentPicker() {
+    private func capture(_ name: String, app: XCUIApplication) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    @MainActor
+    private func tapMakingVisible(_ element: XCUIElement, in app: XCUIApplication) {
+        if !element.isHittable {
+            app.swipeUp()
+        }
+        if !element.isHittable {
+            app.swipeDown()
+        }
+        XCTAssertTrue(element.waitForExistence(timeout: 10))
+        element.tap()
+    }
+
+    @MainActor
+    func testInstrumentWorkbenchDocumentPickerSampleRuntimeAndLiveTrace() {
         let app = XCUIApplication()
         app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launch()
-        XCTAssertTrue(app.staticTexts["Profile inspector"].waitForExistence(timeout: 15))
-        let open = app.buttons["Open YAML…"]
-        XCTAssertTrue(open.isHittable)
-        open.tap()
-        XCTAssertTrue(app.buttons["Cancel"].waitForExistence(timeout: 15))
-        app.buttons["Cancel"].tap()
-        XCTAssertTrue(open.waitForExistence(timeout: 10))
+
+        // 1. Verify initial Signal Instrument dashboard renders and document picker opens/cancels cleanly.
+        let openProfile = app.buttons["open-profile-button"].firstMatch
+        XCTAssertTrue(openProfile.waitForExistence(timeout: 15))
+        tapMakingVisible(openProfile, in: app)
+
+        let cancelButton = app.buttons["Cancel"].firstMatch
+        XCTAssertTrue(cancelButton.waitForExistence(timeout: 15))
+        cancelButton.tap()
+        XCTAssertTrue(openProfile.waitForExistence(timeout: 10))
+
+        // 2. Load sanitized sample subscription and verify profile counts render.
+        let loadSample = app.buttons["load-sample-profile"].firstMatch
+        tapMakingVisible(loadSample, in: app)
+
+        let countsSummary = app.staticTexts["profile-counts-summary"].firstMatch
+        XCTAssertTrue(countsSummary.waitForExistence(timeout: 10))
+        XCTAssertEqual(countsSummary.label, "4 Nodes · 3 Groups · 6 Rules")
+
+        // 3. Start in-process Rust local Mixed runtime (`CNRuntimeHandle`) without VPN entitlements.
+        let toggleRuntime = app.buttons["toggle-local-runtime"].firstMatch
+        tapMakingVisible(toggleRuntime, in: app)
+
+        let runtimeBadge = app.staticTexts["local-runtime-active-badge"].firstMatch
+        XCTAssertTrue(runtimeBadge.waitForExistence(timeout: 10))
+        XCTAssertTrue(runtimeBadge.label.hasPrefix("LISTENING 127.0.0.1:"))
+
+        capture("Loopback-listener", app: app)
+
+        // 4. Switch routing mode (`Rule` -> `Global` -> `Rule`) and verify live mode state.
+        let globalMode = app.buttons["mode-global"].firstMatch
+        tapMakingVisible(globalMode, in: app)
+        let modeReadout = app.staticTexts["active-mode-readout"].firstMatch
+        XCTAssertTrue(modeReadout.waitForExistence(timeout: 5))
+        XCTAssertEqual(modeReadout.label, "MODE: GLOBAL")
+
+        let ruleMode = app.buttons["mode-rule"].firstMatch
+        tapMakingVisible(ruleMode, in: app)
+        XCTAssertEqual(modeReadout.label, "MODE: RULE")
+
+        // 5. Navigate to Route Trace and evaluate `api.anthropic.com` against the live runtime.
+        let traceTab = app.tabBars.buttons["Trace"]
+        if traceTab.exists {
+            traceTab.tap()
+        } else {
+            let sidebarTrace = app.buttons["Route Trace"].firstMatch
+            if sidebarTrace.exists {
+                sidebarTrace.tap()
+            }
+        }
+
+        let runTrace = app.buttons["run-trace-button"].firstMatch
+        XCTAssertTrue(runTrace.waitForExistence(timeout: 10))
+        runTrace.tap()
+
+        let originBadge = app.staticTexts["trace-origin-badge"].firstMatch
+        XCTAssertTrue(originBadge.waitForExistence(timeout: 10))
+        XCTAssertTrue(originBadge.label.contains("OBSERVED"))
+
+        let ruleSummary = app.staticTexts["trace-rule-summary"].firstMatch
+        XCTAssertTrue(ruleSummary.waitForExistence(timeout: 10))
+        XCTAssertTrue(ruleSummary.label.contains("DOMAIN-SUFFIX"))
+        XCTAssertTrue(ruleSummary.label.contains("AI-Research"))
+
+        capture("Live-route-trace", app: app)
+
+        // 6. Verify Policy Groups plane renders live groups from Contract v2 snapshot.
+        let groupsTab = app.tabBars.buttons["Groups"]
+        if groupsTab.exists {
+            groupsTab.tap()
+        } else {
+            let sidebarOverview = app.buttons["Overview & Groups"].firstMatch
+            if sidebarOverview.exists {
+                sidebarOverview.tap()
+            }
+        }
+        XCTAssertTrue(app.staticTexts["Primary"].firstMatch.waitForExistence(timeout: 10))
     }
 }

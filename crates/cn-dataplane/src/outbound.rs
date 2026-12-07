@@ -669,6 +669,55 @@ impl RouteAction {
             Self::Socks5(_) | Self::Trojan(_) | Self::Shadowsocks(_) | Self::WireGuard(..)
         ) && self.supports_udp()
     }
+
+    pub(crate) fn protocol_slug(&self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Reject => "reject",
+            Self::RejectDrop => "reject-drop",
+            Self::Socks4(u) => {
+                if u.name().eq_ignore_ascii_case("Socks4a") {
+                    "socks4a"
+                } else {
+                    "socks4"
+                }
+            }
+            Self::Ssh(_) => "ssh",
+            Self::Socks5(_) => "socks5",
+            Self::Http(_) => "http",
+            Self::Naive(_) => "naive",
+            Self::Trojan(_) => "trojan",
+            Self::Shadowsocks(_) | Self::Shadowsocks2022(_) => "ss",
+            Self::Vless(_) => "vless",
+            Self::Vmess(_) => "vmess",
+            Self::Hysteria1(_) => "hysteria",
+            Self::Hysteria2(_) => "hysteria2",
+            Self::Masque(_) => "masque",
+            Self::Tuic(_) => "tuic",
+            Self::Juicity(_) => "juicity",
+            Self::AnyTls(_) => "anytls",
+            Self::ShadowTls(_) => "shadowtls",
+            Self::Snell(_) => "snell",
+            #[cfg(feature = "direct_edition")]
+            Self::Tail(_) => "tailscale",
+            Self::WireGuard(..) => "wireguard",
+        }
+    }
+
+    pub(crate) fn dialer_proxy_name(&self) -> Option<&str> {
+        self.upstream_endpoint()
+            .and_then(UpstreamEndpoint::detour_target)
+            .map(|(via, _)| via)
+    }
+
+    pub(crate) fn final_action_slug(&self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Reject => "reject",
+            Self::RejectDrop => "reject_drop",
+            _ => "proxy",
+        }
+    }
 }
 
 impl fmt::Debug for RouteAction {
@@ -832,6 +881,7 @@ pub struct OutboundTable {
     nodes: HashMap<String, RouteAction>,
     groups: HashMap<String, CompiledGroup>,
     drop_targets: HashSet<String>,
+    group_order: Vec<String>,
 }
 
 impl OutboundTable {
@@ -844,6 +894,7 @@ impl OutboundTable {
             nodes,
             groups: HashMap::new(),
             drop_targets: HashSet::from(["REJECT-DROP".to_owned()]),
+            group_order: Vec::new(),
         }
     }
 
@@ -860,6 +911,7 @@ impl OutboundTable {
                 test_url: "https://www.gstatic.com/generate_204".to_string(),
             },
         );
+        table.group_order.push("GLOBAL".to_string());
         table
     }
 
@@ -953,6 +1005,7 @@ impl OutboundTable {
             )?;
         }
         table.synthesize_global_group(profile);
+        table.build_group_order(profile);
         table.verify_chain_bounds()?;
         Ok(table)
     }
@@ -995,6 +1048,27 @@ impl OutboundTable {
                 test_url: "https://www.gstatic.com/generate_204".to_owned(),
             },
         );
+    }
+
+    fn build_group_order(&mut self, profile: &IrProfile) {
+        let mut order = Vec::with_capacity(self.groups.len());
+        let mut seen = HashSet::new();
+        if self.groups.contains_key("GLOBAL") && seen.insert("GLOBAL".to_owned()) {
+            order.push("GLOBAL".to_owned());
+        }
+        for g in &profile.groups {
+            if self.groups.contains_key(&g.name) && seen.insert(g.name.clone()) {
+                order.push(g.name.clone());
+            }
+        }
+        let mut rest: Vec<&String> = self.groups.keys().collect();
+        rest.sort();
+        for name in rest {
+            if seen.insert(name.clone()) {
+                order.push(name.clone());
+            }
+        }
+        self.group_order = order;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1415,6 +1489,260 @@ impl OutboundTable {
             );
         }
         map
+    }
+
+    pub(crate) fn snapshot_groups_v2(
+        &self,
+        selections: &BTreeMap<String, String>,
+        telemetry: &Telemetry,
+    ) -> (Vec<String>, BTreeMap<String, cn_client::GroupSnapshotV2>) {
+        let mut map = BTreeMap::new();
+        for (name, group) in &self.groups {
+            let kind = match group.strategy {
+                GroupStrategy::Select { .. } => "select",
+                GroupStrategy::Fallback => "fallback",
+                GroupStrategy::UrlTest { .. } => "url-test",
+                GroupStrategy::LoadBalance => "load-balance",
+                GroupStrategy::SmartEwma { .. } => "smart-ewma",
+            };
+            let now = self
+                .select_direct_group_member(name, group, selections, telemetry, 0, 0)
+                .unwrap_or_else(|| group.members[0].clone());
+            let url = (!matches!(group.strategy, GroupStrategy::Select { .. }))
+                .then(|| group.test_url.clone());
+            map.insert(
+                name.clone(),
+                cn_client::GroupSnapshotV2 {
+                    name: name.clone(),
+                    kind: kind.to_string(),
+                    now,
+                    all: group.members.clone(),
+                    url,
+                },
+            );
+        }
+        let mut order = self.group_order.clone();
+        if order.len() != map.len() {
+            order = map.keys().cloned().collect();
+        }
+        (order, map)
+    }
+
+    pub(crate) fn snapshot_nodes_v2(
+        &self,
+        snap: &crate::telemetry::TelemetrySnapshot,
+    ) -> BTreeMap<String, cn_client::RuntimeNodeSnapshotV2> {
+        let mut out = BTreeMap::new();
+        for (name, action) in &self.nodes {
+            if matches!(name.as_str(), "DIRECT" | "REJECT" | "REJECT-DROP") {
+                continue;
+            }
+            let ns = snap.nodes.get(name);
+            out.insert(
+                name.clone(),
+                cn_client::RuntimeNodeSnapshotV2 {
+                    name: name.clone(),
+                    protocol: action.protocol_slug().to_string(),
+                    udp: action.supports_udp(),
+                    dialer_proxy: action.dialer_proxy_name().map(str::to_owned),
+                    active_connections: ns.map_or(0, |s| s.active_connections),
+                    success_count: ns.map_or(0, |s| s.success_count),
+                    failure_count: ns.map_or(0, |s| s.failure_count),
+                    healthy: ns.map_or(true, |s| s.healthy),
+                    handshake_rtt_ms: ns.and_then(|s| s.handshake_rtt_ms),
+                    probe_rtt_ms: ns.and_then(|s| s.probe_rtt_ms),
+                    last_rtt_ms: ns.and_then(|s| s.last_rtt_ms),
+                    ewma_rtt_ms: ns.and_then(|s| s.ewma_rtt_ms),
+                    last_error: ns
+                        .and_then(|s| s.last_error)
+                        .map(|e| e.as_str().to_string()),
+                    last_sample_unix_ms: ns.and_then(|s| s.last_sample_unix_ms),
+                    exit_observation: ns.and_then(|s| s.exit_observation.clone()),
+                },
+            );
+        }
+        out
+    }
+
+    fn select_direct_group_member(
+        &self,
+        group_name: &str,
+        group: &CompiledGroup,
+        selections: &BTreeMap<String, String>,
+        telemetry: &Telemetry,
+        hash_key: u64,
+        depth: usize,
+    ) -> Option<String> {
+        if group.members.is_empty() || depth > MAX_GROUP_DEPTH {
+            return None;
+        }
+        match &group.strategy {
+            GroupStrategy::Select { default } => Some(
+                selections
+                    .get(group_name)
+                    .filter(|m| group.members.contains(m))
+                    .unwrap_or(default)
+                    .clone(),
+            ),
+            GroupStrategy::Fallback => group
+                .members
+                .iter()
+                .find(|m| self.member_looks_healthy(m, selections, telemetry, depth + 1))
+                .or_else(|| group.members.first())
+                .cloned(),
+            GroupStrategy::LoadBalance => {
+                let mut healthy: Vec<&String> = group
+                    .members
+                    .iter()
+                    .filter(|m| self.member_looks_healthy(m, selections, telemetry, depth + 1))
+                    .collect();
+                if !healthy.is_empty() {
+                    let shift = (hash_key as usize) % healthy.len();
+                    healthy.rotate_left(shift);
+                    Some(healthy[0].clone())
+                } else {
+                    group.members.first().cloned()
+                }
+            }
+            GroupStrategy::UrlTest { tolerance_ms } | GroupStrategy::SmartEwma { tolerance_ms } => {
+                let use_ewma = matches!(group.strategy, GroupStrategy::SmartEwma { .. });
+                let mut annotated: Vec<(usize, &str, bool, Option<u64>)> = group
+                    .members
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, m)| {
+                        let (healthy, metric) = if use_ewma {
+                            self.member_smart_score(m, selections, telemetry, depth + 1)
+                        } else {
+                            self.member_health_and_rtt(m, selections, telemetry, depth + 1)
+                        };
+                        (idx, m.as_str(), healthy, metric)
+                    })
+                    .collect();
+                let min_metric = annotated
+                    .iter()
+                    .filter(|(_, _, healthy, _)| *healthy)
+                    .filter_map(|(_, _, _, m)| *m)
+                    .min();
+                let threshold =
+                    min_metric.map(|best| best.saturating_add(u64::from(*tolerance_ms)));
+                annotated.sort_by_key(|&(idx, _, healthy, metric)| {
+                    let health_rank = u8::from(!healthy);
+                    let tier_and_rtt = match (threshold, metric) {
+                        (Some(limit), Some(ms)) if ms <= limit => (0u8, 0u64),
+                        (Some(_), Some(ms)) => (1u8, ms),
+                        (_, None) => (2u8, u64::MAX),
+                        (None, Some(ms)) => (0u8, ms),
+                    };
+                    (health_rank, tier_and_rtt.0, tier_and_rtt.1, idx)
+                });
+                annotated.first().map(|(_, m, _, _)| (*m).to_owned())
+            }
+        }
+    }
+
+    pub(crate) fn resolve_live_group_hops<'a>(
+        &'a self,
+        start_target: &'a str,
+        selections: &BTreeMap<String, String>,
+        telemetry: &Telemetry,
+        hash_key: u64,
+    ) -> (
+        Vec<cn_client::TraceGroupHopV2>,
+        Option<(&'a str, &'a RouteAction)>,
+    ) {
+        let mut hops = Vec::new();
+        let mut cur = start_target;
+        let mut visited = HashSet::new();
+        for depth in 0..=MAX_GROUP_DEPTH {
+            if let Some((k, action)) = self.nodes.get_key_value(cur) {
+                return (hops, Some((k.as_str(), action)));
+            }
+            let Some((gname, group)) = self.groups.get_key_value(cur) else {
+                return (hops, None);
+            };
+            if !visited.insert(gname.as_str()) {
+                return (hops, None);
+            }
+            let kind = match group.strategy {
+                GroupStrategy::Select { .. } => "select",
+                GroupStrategy::Fallback => "fallback",
+                GroupStrategy::UrlTest { .. } => "url-test",
+                GroupStrategy::LoadBalance => "load-balance",
+                GroupStrategy::SmartEwma { .. } => "smart-ewma",
+            };
+            let Some(chosen) = self
+                .select_direct_group_member(gname, group, selections, telemetry, hash_key, depth)
+            else {
+                return (hops, None);
+            };
+            let Some(member_ref) = group.members.iter().find(|m| *m == &chosen) else {
+                return (hops, None);
+            };
+            hops.push(cn_client::TraceGroupHopV2 {
+                group: gname.clone(),
+                kind: kind.to_string(),
+                selected: member_ref.clone(),
+            });
+            cur = member_ref.as_str();
+        }
+        (hops, None)
+    }
+
+    pub(crate) fn build_outbound_chain_v2(
+        &self,
+        leaf_name: &str,
+        selections: &BTreeMap<String, String>,
+        telemetry: &Telemetry,
+        hash_key: u64,
+    ) -> (Vec<cn_client::TraceOutboundHopV2>, Option<String>) {
+        let Some(action) = self.nodes.get(leaf_name) else {
+            return (Vec::new(), None);
+        };
+        let final_action = action.final_action_slug().to_string();
+        if matches!(
+            action,
+            RouteAction::Direct | RouteAction::Reject | RouteAction::RejectDrop
+        ) {
+            return (Vec::new(), Some(final_action));
+        }
+
+        let mut rev_chain = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cur_name = leaf_name;
+        let mut cur_action = action;
+
+        while seen.len() < MAX_CHAIN_HOPS && seen.insert(cur_name.to_owned()) {
+            let ns = telemetry.node_snapshot(cur_name);
+            rev_chain.push(cn_client::TraceOutboundHopV2 {
+                node: cur_name.to_owned(),
+                protocol: cur_action.protocol_slug().to_string(),
+                healthy: Some(ns.as_ref().map_or(true, |s| s.healthy)),
+                rtt_ms: ns
+                    .as_ref()
+                    .and_then(|s| s.probe_rtt_ms.or(s.last_rtt_ms).or(s.handshake_rtt_ms)),
+                ewma_rtt_ms: ns.as_ref().and_then(|s| s.ewma_rtt_ms),
+            });
+
+            let Some(via) = cur_action.dialer_proxy_name() else {
+                break;
+            };
+            let (_, resolved) = self.resolve_live_group_hops(via, selections, telemetry, hash_key);
+            let Some((next_leaf, next_action)) = resolved else {
+                break;
+            };
+            if matches!(
+                next_action,
+                RouteAction::Direct | RouteAction::Reject | RouteAction::RejectDrop
+            ) {
+                break;
+            }
+            cur_name = next_leaf;
+            cur_action = next_action;
+        }
+
+        rev_chain.reverse();
+        (rev_chain, Some(final_action))
     }
 
     #[cfg(feature = "direct_edition")]

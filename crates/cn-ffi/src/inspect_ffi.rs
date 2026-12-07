@@ -7,7 +7,9 @@ use std::{
     ptr, slice, str,
 };
 
-fn json_result(f: impl FnOnce() -> Option<Value> + std::panic::UnwindSafe) -> *mut c_char {
+pub(crate) fn json_result(
+    f: impl FnOnce() -> Option<Value> + std::panic::UnwindSafe,
+) -> *mut c_char {
     std::panic::catch_unwind(|| CString::new(f()?.to_string()).ok().map(CString::into_raw))
         .ok()
         .flatten()

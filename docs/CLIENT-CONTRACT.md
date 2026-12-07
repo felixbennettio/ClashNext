@@ -1,6 +1,6 @@
-# Client Contract Specification (`v1`)
+# Client Contract Specification (`v1` & `v2`)
 
-`crates/cn-client` defines the shared JSON contract consumed by `bins/cn` (`cn profile inspect` and `cn rules explain`) and native host clients (`crates/cn-ffi`, `apps/apple`, and `apps/android`).
+`crates/cn-client` defines the shared JSON contract consumed by `bins/cn` (`cn profile inspect`, `cn profile diff`, `cn rules explain`, `cn trace`, `cn status`, `cn mode`, `cn groups`, `cn nodes`, `cn connections`, `cn traffic`, and `cn latency`), terminal/desktop controllers, and native host clients (`crates/cn-ffi`, `apps/apple`, and `apps/android`).
 
 ## 1. Design Principles
 
@@ -72,6 +72,61 @@ When querying a precompiled `CNRB` v1 binary rule blob without raw source profil
 - Desktop CLI process tests on Linux and Windows (`bins/cn/tests/client_contract.rs`),
 - macOS Swift-to-Rust C ABI verification (`crates/cn-ffi/ProfileSummarySmoke.swift`).
 
-## 5. Planned `v2` Runtime Extension (Stage S3)
+## 5. Runtime, Route Trace & Profile Diff Contract (`schema_version = 2`)
 
-Stage S3 extends `cn-client` with live runtime snapshots (`origin: "live_runtime"`), covering active routing mode (`rule` / `global` / `direct`), engine identity (`rust-native` vs. explicit `direct_edition` compatibility workers), group selections, node RTT/EWMA health metrics, live connection tables, traffic windows, and hop-by-hop `RouteTrace` records.
+`cn_client::RUNTIME_CONTRACT_SCHEMA_VERSION = 2` defines three shared, secret-redacted schemas serialized identically across Rust (`crates/cn-client::v2`), CLI (`bins/cn`), loopback controllers (`HttpControllerServer` and `--control`), and C ABI (`crates/cn-ffi`).
+
+### 5.1 Live Runtime Snapshot (`RuntimeSnapshotV2`, `origin = "live_runtime"`)
+
+Returned by `ProxyRuntime::snapshot_v2(tun_active)`, `GET /v2/snapshot`, `--control` `{"op":"snapshot"}`, `cn status --json`, `cn_runtime_snapshot_json(handle)`, and `cn_tun_snapshot_json(handle)`:
+
+- `schema_version`: `2`
+- `origin`: `"live_runtime"`
+- `status`: `"ok"`
+- `sampled_unix_ms`: UTC epoch milliseconds when the snapshot was captured.
+- `mode`: `"rule" | "global" | "direct"`
+- `engine`: `"rust-native" | "mihomo" | "sing-box" | "xray"`
+- `rule_count`: active compiled rule count.
+- `takeover`: `{ "proxy_listening", "listen_addr", "tun_active", "network_scope", "dns_enabled", "sniff_enabled", "fake_ip_pool" }` where `fake_ip_pool` reports `{ "ipv4_used", "ipv4_capacity", "ipv6_used", "ipv6_capacity" }` when `SharedDns` is attached.
+- `traffic`: `{ "up_bps", "down_bps", "bytes_uploaded", "bytes_downloaded", "history": [{ "unix_sec", "up_bps", "down_bps" }] }` (bounded 60-sample ring).
+- `counts`: `{ "active_connections", "total_connections", "direct_connections", "proxied_connections", "rejected_connections" }`.
+- `group_order` & `groups`: ordered group names (including `GLOBAL`) mapped to `{ "name", "kind", "now", "all", "url" }`.
+- `nodes`: map of outbound proxy nodes with `"protocol"`, `"udp"`, `"dialer_proxy"`, `"active_connections"`, `"success_count"`, `"failure_count"`, `"healthy"`, `"last_error"`, `"last_sample_unix_ms"`, and the **4 locally measurable node metrics**:
+  1. `handshake_rtt_ms`: outbound transport/TLS handshake RTT (`Option<u64>`).
+  2. `probe_rtt_ms`: active end-to-end HTTP(S) probe RTT (`Option<u64>`).
+  3. `ewma_rtt_ms` (plus `last_rtt_ms`): passive/active EWMA latency (`Option<u64>`).
+  4. `exit_observation`: `{ "exit_ip", "country_code", "asn", "observed_unix_ms" }` (`Option<ExitObservation>`, IP-validated so arbitrary upstream bodies are never echoed).
+- `connections`: active sessions with real-time per-session `upload_bps` and `download_bps`, cumulative `upload`/`download`, `rule`, `rule_index`, `rule_kind`, `dns_status` (`"fake_ip_recovered" | "dns_resolved" | "numeric_ip" | "domain_passthrough"`), and `chains`.
+- `events`: bounded ring (max 128) of `{ "seq", "unix_ms", "kind", "subject", "detail" }` (`mode_changed`, `group_selected`, `profile_reloaded`, `rules_updated`, `node_failure`, `probe_completed`, `dns_error`, `memory_warning`) with credentials, UUIDs, PSKs, and bearer tokens stripped.
+
+### 5.2 Hop-by-Hop Route Trace (`RouteTraceV2`)
+
+Shared by `cn_client::trace_offline_with_assets` (`origin = "offline_profile"`, CLI badge `[ESTIMATED / 预计]`) and `ProxyRuntime::trace_live` / `GET /v2/trace` / `--control` `{"op":"trace"}` / `cn_runtime_trace_json` (`origin = "live_runtime"`, CLI badge `[OBSERVED / 已观测]`):
+
+- `input`: `{ "target", "domain", "ip", "port", "network", "process", "connection_id" }`.
+- `mode`: `"rule" | "global" | "direct"`.
+- `dns_step`: `{ "status", "recovered_domain", "mapped_fake_ip", "resolved_ip" }`. Live target traces inspect the Fake-IP pool via side-effect-free peek helpers without allocating new Fake-IP entries; tracing by `--id <CONN_ID>` reconstructs the exact observed session route.
+- `rule_step`: `{ "status": "matched" | "needs_address" | "no_match" | "bypassed_by_mode", "rule_index", "kind", "target" }`.
+- `group_hops`: ordered `[{ "group", "kind", "selected" }]` hops from initial group target to leaf outbound.
+- `outbound_chain`: ordered `dialer_proxy` hops from entry proxy to exit proxy (`[{ "node", "protocol", "healthy", "rtt_ms", "ewma_rtt_ms" }]`, zero credentials).
+- `final_action`: `"direct" | "reject" | "reject_drop" | "proxy" | null`.
+
+### 5.3 Static Profile Diff (`ProfileDiffV2`, `origin = "offline_profile"`)
+
+Returned by `cn_client::diff_profiles(old_format, old_bytes, new_format, new_bytes, sample_targets)` and `cn profile diff --json`:
+
+- `old_profile_id`, `new_profile_id`, `old_mode`, `new_mode`, `mode_changed`.
+- `nodes`: `{ "added", "removed", "changed", "unchanged_count" }` (secret-redacted).
+- `groups`: `{ "added", "removed", "changed", "unchanged_count" }` (membership, default selection, and order diffs).
+- `rules`: `{ "old_count", "new_count", "equal", "order_changed", "added_lines", "removed_lines" }`.
+- `evaluated_targets` & `target_changes`: sample targets whose matched rule, outbound hop chain, or `final_action` changed between the two profiles.
+
+### 5.4 Controller & C ABI Surface (`v2`)
+
+| Surface | Operation | Description |
+|---|---|---|
+| HTTP REST | `GET /v2/snapshot` | Full `RuntimeSnapshotV2` (`tun_active = false`). |
+| HTTP REST | `GET /v2/trace?target=...&ip=...&port=...&network=...&process=...&id=...` | Live `RouteTraceV2` for a target or active connection ID. |
+| HTTP REST | `POST /v2/probe` | Detailed probe (`handshake_rtt_ms`, `delay_ms`, optional `exit_url` exit-IP observation) for one `target` or all proxy nodes. |
+| `--control` JSON-line | `{"op":"snapshot"}`, `{"op":"trace",...}`, `{"op":"probe",...}`, `{"op":"connections"}`, `{"op":"close_connection",...}` | Loopback control socket equivalents consumed by `cn status`, `cn trace`, `cn latency`, `cn mode`, `cn groups`, `cn nodes`, `cn connections`, and `cn traffic`. |
+| `cn-ffi` C ABI | `cn_runtime_snapshot_json`, `cn_runtime_trace_json`, `cn_tun_snapshot_json` | Owned NUL-terminated UTF-8 JSON pointers released via `cn_json_free` (`cn_tun_snapshot_json` sets `tun_active: true`). |

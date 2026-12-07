@@ -17,6 +17,7 @@ base64.workspace = true
 blake2 = "0.10"
 boringtun.workspace = true
 bytes.workspace = true
+cn-client.workspace = true
 cn-dns.workspace = true
 cn-ir.workspace = true
 cn-mesh.workspace = true

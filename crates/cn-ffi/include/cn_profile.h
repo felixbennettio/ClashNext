@@ -94,6 +94,19 @@ uint32_t cn_runtime_set_mode(const CNRuntimeHandle *handle, uint32_t mode);
 /* Shrinks dynamic caches (such as Fake-IP mappings) under OS memory pressure. */
 uint32_t cn_runtime_memory_warning(const CNRuntimeHandle *handle, size_t *evicted_entries);
 
+/* Returns owned NUL-terminated Contract v2 runtime snapshot JSON, or NULL on invalid handle.
+ * Release with cn_json_free. */
+char *cn_runtime_snapshot_json(const CNRuntimeHandle *handle);
+
+/* Returns owned NUL-terminated Contract v2 live route trace JSON, or NULL on invalid input.
+ * Pass port 0 when unspecified. Release with cn_json_free. */
+char *cn_runtime_trace_json(
+    const CNRuntimeHandle *handle,
+    const uint8_t *target_ptr,
+    size_t target_len,
+    uint16_t port
+);
+
 /* Routes a raw IPv4+UDP L3 packet through the runtime and writes the checksummed L3 reply frame. */
 uint32_t cn_runtime_exchange_ipv4_udp(
     const CNRuntimeHandle *handle,
@@ -109,6 +122,8 @@ uint32_t cn_runtime_exchange_ipv4_udp(
 /* Stops any background listener, releases the runtime, and clears `*handle`. */
 uint32_t cn_runtime_close(CNRuntimeHandle **handle);
 
+
+typedef uint64_t CNTunHandle;
 /* Opens a Clash YAML TUN runtime. If DNS is enabled, configure one nameserver
  * and one direct-nameserver. The optional UTF-8 CNRB path is NULL/0 when unused.
  * MTU must be 1280–9000, sniff must be 0 or 1. Returns 0 on failure. */
@@ -122,6 +137,9 @@ uint64_t cn_tun_open(const uint8_t *profile, size_t profile_len,
 int32_t cn_tun_send_packet(uint64_t handle, const uint8_t *packet, size_t len);
 int32_t cn_tun_recv_packet(uint64_t handle, uint8_t *out, size_t cap, size_t *out_len);
 int32_t cn_tun_memory_warning(uint64_t handle);
+/* Returns owned NUL-terminated Contract v2 snapshot JSON (`tun_active: true`) for a live TUN
+ * handle, or NULL on invalid/closed handle. Release with cn_json_free. */
+char *cn_tun_snapshot_json(CNTunHandle handle);
 /* Removes the handle and clears the caller's slot. A zero slot is already closed. */
 int32_t cn_tun_close(uint64_t *handle);
 

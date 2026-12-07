@@ -1,6 +1,7 @@
 mod inspect_ffi;
 pub use inspect_ffi::*;
 pub mod runtime_ffi;
+pub use runtime_ffi::*;
 #[cfg(target_vendor = "apple")]
 mod session;
 mod tun_ffi;
@@ -286,6 +287,44 @@ rules: []
         assert_eq!(stats.bytes_uploaded, 7);
         assert_eq!(stats.bytes_downloaded, 7);
 
+        // Verify Contract v2 runtime snapshot & trace JSON FFI functions
+        assert!(unsafe { cn_runtime_snapshot_json(std::ptr::null()) }.is_null());
+        assert!(
+            unsafe { cn_runtime_trace_json(std::ptr::null(), b"a.org".as_ptr(), 5, 443) }.is_null()
+        );
+        assert!(unsafe { cn_runtime_trace_json(handle, b"".as_ptr(), 0, 443) }.is_null());
+
+        let snap_raw = unsafe { cn_runtime_snapshot_json(handle) };
+        assert!(!snap_raw.is_null());
+        let snap_val: serde_json::Value = serde_json::from_str(
+            unsafe { std::ffi::CStr::from_ptr(snap_raw) }
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        unsafe { cn_json_free(snap_raw) };
+        assert_eq!(snap_val["schema_version"], 2);
+        assert_eq!(snap_val["origin"], "live_runtime");
+        assert_eq!(snap_val["takeover"]["proxy_listening"], true);
+        assert_eq!(snap_val["takeover"]["tun_active"], false);
+        assert_eq!(snap_val["traffic"]["bytes_uploaded"], 7);
+        assert_eq!(snap_val["groups"]["Main"]["now"], "DIRECT");
+
+        let trace_host = b"sub.example.org";
+        let trace_raw =
+            unsafe { cn_runtime_trace_json(handle, trace_host.as_ptr(), trace_host.len(), 443) };
+        assert!(!trace_raw.is_null());
+        let trace_val: serde_json::Value = serde_json::from_str(
+            unsafe { std::ffi::CStr::from_ptr(trace_raw) }
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        unsafe { cn_json_free(trace_raw) };
+        assert_eq!(trace_val["schema_version"], 2);
+        assert_eq!(trace_val["origin"], "live_runtime");
+        assert_eq!(trace_val["rule_step"]["rule_index"], 0);
+        assert_eq!(trace_val["final_action"], "reject");
         // Close handle before removing mmap file (required on Windows!)
         assert_eq!(unsafe { cn_runtime_close(&mut handle) }, 0);
         assert!(handle.is_null());

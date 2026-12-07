@@ -137,6 +137,29 @@ impl FakeIpAllocator {
         }
     }
 
+    /// Inspects a hostname mapping without allocating or updating LRU recency.
+    pub fn peek_ip(&self, domain: &str, family: IpFamily) -> Result<Option<IpAddr>, InvalidDomain> {
+        let domain = normalize_domain(domain)?;
+        Ok(match family {
+            IpFamily::V4 => self
+                .v4
+                .peek_ip(&domain)
+                .map(|address| Ipv4Addr::from(address as u32).into()),
+            IpFamily::V6 => self
+                .v6
+                .peek_ip(&domain)
+                .map(|address| Ipv6Addr::from(address).into()),
+        })
+    }
+
+    /// Inspects the canonical hostname assigned to `address` without updating LRU recency.
+    pub fn peek_domain(&self, address: IpAddr) -> Option<&str> {
+        match address {
+            IpAddr::V4(address) => self.v4.peek_domain(u128::from(u32::from(address))),
+            IpAddr::V6(address) => self.v6.peek_domain(u128::from(address)),
+        }
+    }
+
     /// Returns the number of active Fake-IP mappings in `family`.
     pub fn len(&self, family: IpFamily) -> usize {
         match family {
@@ -240,6 +263,16 @@ impl FamilyPool {
         self.slots.get(index)?;
         self.promote(index);
         Some(self.slots[index].domain.as_ref())
+    }
+
+    fn peek_ip(&self, domain: &str) -> Option<u128> {
+        let index = *self.by_domain.get(domain)?;
+        Some(self.first + index as u128)
+    }
+
+    fn peek_domain(&self, address: u128) -> Option<&str> {
+        let index = usize::try_from(address.checked_sub(self.first)?).ok()?;
+        self.slots.get(index).map(|slot| slot.domain.as_ref())
     }
 
     fn promote(&mut self, index: usize) {

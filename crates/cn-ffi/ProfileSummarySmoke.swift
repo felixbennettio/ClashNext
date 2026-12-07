@@ -191,6 +191,18 @@ precondition(cn_runtime_stats(runtimeHandle, &rtStats) == 0)
 precondition(rtStats.rule_count == 2 && rtStats.active_connections == 0)
 var evicted: Int = 99
 precondition(cn_runtime_memory_warning(runtimeHandle, &evicted) == 0 && evicted == 0)
+precondition(cn_runtime_snapshot_json(nil) == nil)
+let rtSnapshot = readJSON(cn_runtime_snapshot_json(runtimeHandle))
+precondition(rtSnapshot["schema_version"] as? Int == 2 && rtSnapshot["origin"] as? String == "live_runtime")
+precondition((rtSnapshot["takeover"] as? [String: Any])?["proxy_listening"] as? Bool == true)
+precondition((rtSnapshot["takeover"] as? [String: Any])?["tun_active"] as? Bool == false)
+let traceHost = Array("api.corp.example".utf8)
+let rtTrace = traceHost.withUnsafeBufferPointer { h in
+    readJSON(cn_runtime_trace_json(runtimeHandle, h.baseAddress, h.count, 443))
+}
+precondition(rtTrace["schema_version"] as? Int == 2 && rtTrace["origin"] as? String == "live_runtime")
+precondition(rtTrace["final_action"] as? String == "direct")
+precondition(traceHost.withUnsafeBufferPointer { h in cn_runtime_trace_json(nil, h.baseAddress, h.count, 443) } == nil)
 precondition(cn_runtime_close(&runtimeHandle) == 0 && runtimeHandle == nil)
 try? FileManager.default.removeItem(atPath: cnrbPath)
 
@@ -211,4 +223,10 @@ let tunReceiveStatus = tunPacket.withUnsafeMutableBufferPointer {
 }
 precondition(tunReceiveStatus == 1 && tunPacketLength == 19)
 precondition(cn_tun_memory_warning(tunHandle) == 0)
+precondition(cn_tun_snapshot_json(0) == nil)
+let tunSnapshot = readJSON(cn_tun_snapshot_json(tunHandle))
+precondition(tunSnapshot["schema_version"] as? Int == 2 && tunSnapshot["origin"] as? String == "live_runtime")
+precondition((tunSnapshot["takeover"] as? [String: Any])?["tun_active"] as? Bool == true)
+let closedTunHandle = tunHandle
 precondition(cn_tun_close(&tunHandle) == 0 && tunHandle == 0)
+precondition(cn_tun_snapshot_json(closedTunHandle) == nil)

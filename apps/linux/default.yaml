@@ -1,0 +1,8 @@
+mode: rule
+allow-lan: false
+proxy-groups:
+  - name: Local policy
+    type: select
+    proxies: [REJECT, DIRECT]
+rules:
+  - MATCH,Local policy

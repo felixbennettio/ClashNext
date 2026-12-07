@@ -1,0 +1,28 @@
+[package]
+name = "clashnext-linux"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Desktop-only workspace. Keep winit, window-system and font libraries out of
+# the root workspace's Apple, Android, Windows and headless builds.
+[workspace]
+resolver = "2"
+
+[dependencies]
+cn-client = { path = "../../crates/cn-client" }
+cn-dataplane = { path = "../../crates/cn-dataplane" }
+cn-ir = { path = "../../crates/cn-ir" }
+cn-rules = { path = "../../crates/cn-rules" }
+iced = { version = "=0.13.1", default-features = false, features = ["tiny-skia", "tokio"] }
+serde_json = "1"
+tokio = { version = "1.40", features = ["rt-multi-thread", "process", "time", "signal"] }
+
+# Cargo only honors patches in the active workspace root. Match ../../Cargo.toml.
+[patch.crates-io]
+h3 = { git = "https://github.com/hyperium/h3", rev = "0e54a16df76102809ad99b03663b559dfc203917" }
+
+[profile.release]
+strip = "symbols"

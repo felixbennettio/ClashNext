@@ -9,7 +9,10 @@
 //! - `12..16`: `payload_len: u32`
 //! - `16..48`: `SHA-256` digest of `bytes[48..48 + payload_len]`
 
-use crate::{CompileError, Decision, Query};
+use crate::{
+    catalog::{GeositeRule, RuleCatalog, RuleSetEntry},
+    CompileError, Decision, Query,
+};
 use cn_ir::model::{RuleSpec, RuleType};
 use ipnet::IpNet;
 use memmap2::{Mmap, MmapOptions};
@@ -105,6 +108,9 @@ fn kind_to_code(kind: RuleType) -> Option<u8> {
         RuleType::DstPort => 9,
         RuleType::SrcPort => 10,
         RuleType::Match => 11,
+        RuleType::Geoip => 12,
+        RuleType::Geosite => 13,
+        RuleType::RuleSet => 14,
         _ => return None,
     })
 }
@@ -123,6 +129,9 @@ fn code_to_kind(code: u8) -> Option<RuleType> {
         9 => RuleType::DstPort,
         10 => RuleType::SrcPort,
         11 => RuleType::Match,
+        12 => RuleType::Geoip,
+        13 => RuleType::Geosite,
+        14 => RuleType::RuleSet,
         _ => return None,
     })
 }
@@ -151,10 +160,12 @@ impl StringInterner {
             let off = u32::try_from(arena.len()).map_err(|_| CompileError {
                 index: 0,
                 reason: "string arena exceeds u32 capacity",
+                detail: None,
             })?;
             let len = u32::try_from(key.len()).map_err(|_| CompileError {
                 index: 0,
                 reason: "string exceeds u32 length",
+                detail: None,
             })?;
             arena.extend_from_slice(key.as_bytes());
             *slot = (off, len);
@@ -167,32 +178,67 @@ impl StringInterner {
     }
 }
 
-enum ParsedRule {
+enum AtomicPredicate {
     ExactDomain(String),
     DomainSuffix(String),
-    Ipv4Cidr { net: u32, prefix: u8, no_resolve: bool },
-    Ipv6Cidr { net: [u8; 16], prefix: u8, no_resolve: bool },
-    Text { kind: RuleType, value: String },
+    Ipv4Cidr {
+        net: u32,
+        prefix: u8,
+        no_resolve: bool,
+    },
+    Ipv6Cidr {
+        net: [u8; 16],
+        prefix: u8,
+        no_resolve: bool,
+    },
+    Text {
+        kind: RuleType,
+        value: String,
+    },
     Regex(String),
-    Port { kind: RuleType, lo: u16, hi: u16 },
+    Port {
+        kind: RuleType,
+        lo: u16,
+        hi: u16,
+    },
     Match,
 }
 
-/// Compiles `rules` into a deterministic `CNRB` v1 binary image.
+/// Compiles `rules` into a deterministic `CNRB` v1 binary image with the default catalog
+/// (supporting built-in `GEOIP,LAN` and `GEOIP,PRIVATE`).
 pub fn compile_cnrb_bytes(rules: &[RuleSpec]) -> Result<Vec<u8>, CompileError> {
+    compile_cnrb_bytes_with_catalog(rules, &RuleCatalog::default())
+}
+
+/// Compiles `rules` into a deterministic `CNRB` v1 binary image expanding `RULE-SET`,
+/// `GEOIP`, and `GEOSITE` predicates against `catalog`.
+pub fn compile_cnrb_bytes_with_catalog(
+    rules: &[RuleSpec],
+    catalog: &RuleCatalog,
+) -> Result<Vec<u8>, CompileError> {
     let rule_count = u32::try_from(rules.len()).map_err(|_| CompileError {
         index: usize::MAX,
         reason: "rule count exceeds CNRB u32 limit",
+        detail: None,
     })?;
 
     let mut interner = StringInterner::default();
-    let mut parsed = Vec::with_capacity(rules.len());
+    let mut parsed: Vec<(&RuleSpec, Vec<AtomicPredicate>)> = Vec::with_capacity(rules.len());
     let mut exact_domains: BTreeMap<String, u32> = BTreeMap::new();
     let mut suffix_domains: BTreeMap<String, u32> = BTreeMap::new();
     let mut first_resolvable_cidr: Option<u32> = None;
 
     for (index, r) in rules.iter().enumerate() {
-        let bad = |reason| CompileError { index, reason };
+        let bad = |reason| CompileError {
+            index,
+            reason,
+            detail: None,
+        };
+        let missing = |reason, name: String| CompileError {
+            index,
+            reason,
+            detail: Some(name),
+        };
         let idx_u32 = index as u32;
         let v = r.payload.as_str();
         if r.target.trim().is_empty() || (r.rule_type != RuleType::Match && v.is_empty()) {
@@ -200,89 +246,203 @@ pub fn compile_cnrb_bytes(rules: &[RuleSpec]) -> Result<Vec<u8>, CompileError> {
         }
         interner.reserve(&r.target);
 
-        let item = match r.rule_type {
+        let preds = match r.rule_type {
             RuleType::Domain => {
                 let key = v.trim_end_matches('.').to_ascii_lowercase();
                 if key.is_empty() {
                     return Err(bad("empty domain predicate"));
                 }
-                interner.reserve(&key);
-                exact_domains.entry(key.clone()).or_insert(idx_u32);
-                ParsedRule::ExactDomain(key)
+                vec![AtomicPredicate::ExactDomain(key)]
             }
             RuleType::DomainSuffix => {
                 let key = v.trim_end_matches('.').to_ascii_lowercase();
                 if key.is_empty() {
                     return Err(bad("empty domain predicate"));
                 }
-                interner.reserve(&key);
-                suffix_domains.entry(key.clone()).or_insert(idx_u32);
-                ParsedRule::DomainSuffix(key)
+                vec![AtomicPredicate::DomainSuffix(key)]
             }
             RuleType::DomainKeyword => {
                 let key = v.trim_end_matches('.').to_ascii_lowercase();
                 if key.is_empty() {
                     return Err(bad("empty domain predicate"));
                 }
-                interner.reserve(&key);
-                ParsedRule::Text {
+                vec![AtomicPredicate::Text {
                     kind: RuleType::DomainKeyword,
                     value: key,
-                }
+                }]
             }
             RuleType::DomainRegex => {
                 Regex::new(v).map_err(|_| bad("invalid domain regex"))?;
-                interner.reserve(v);
-                ParsedRule::Regex(v.to_owned())
+                vec![AtomicPredicate::Regex(v.to_owned())]
             }
-            RuleType::ProcessName | RuleType::ProcessPath => {
-                interner.reserve(v);
-                ParsedRule::Text {
-                    kind: r.rule_type,
-                    value: v.to_owned(),
-                }
-            }
+            RuleType::ProcessName | RuleType::ProcessPath => vec![AtomicPredicate::Text {
+                kind: r.rule_type,
+                value: v.to_owned(),
+            }],
             RuleType::Network if v.eq_ignore_ascii_case("tcp") || v.eq_ignore_ascii_case("udp") => {
-                let lower = v.to_ascii_lowercase();
-                interner.reserve(&lower);
-                ParsedRule::Text {
+                vec![AtomicPredicate::Text {
                     kind: RuleType::Network,
-                    value: lower,
-                }
+                    value: v.to_ascii_lowercase(),
+                }]
             }
             RuleType::IpCidr | RuleType::IpCidr6 => {
                 let net: IpNet = v.parse().map_err(|_| bad("invalid CIDR"))?;
                 if net.addr().is_ipv6() != (r.rule_type == RuleType::IpCidr6) {
                     return Err(bad("CIDR family mismatch"));
                 }
-                if !r.no_resolve && first_resolvable_cidr.is_none() {
-                    first_resolvable_cidr = Some(idx_u32);
-                }
                 match net {
-                    IpNet::V4(v4) => ParsedRule::Ipv4Cidr {
+                    IpNet::V4(v4) => vec![AtomicPredicate::Ipv4Cidr {
                         net: u32::from(v4.network()),
                         prefix: v4.prefix_len(),
                         no_resolve: r.no_resolve,
-                    },
-                    IpNet::V6(v6) => ParsedRule::Ipv6Cidr {
+                    }],
+                    IpNet::V6(v6) => vec![AtomicPredicate::Ipv6Cidr {
                         net: v6.network().octets(),
                         prefix: v6.prefix_len(),
                         no_resolve: r.no_resolve,
-                    },
+                    }],
                 }
             }
             RuleType::DstPort | RuleType::SrcPort => {
                 let (lo, hi) = port_range(v).ok_or_else(|| bad("invalid port range"))?;
-                ParsedRule::Port {
+                vec![AtomicPredicate::Port {
                     kind: r.rule_type,
                     lo,
                     hi,
-                }
+                }]
             }
-            RuleType::Match if v.is_empty() => ParsedRule::Match,
+            RuleType::Geoip => {
+                let nets = catalog.resolve_geoip(v).ok_or_else(|| {
+                    missing("missing geoip dataset", v.trim().to_ascii_lowercase())
+                })?;
+                let mut out = Vec::with_capacity(nets.len());
+                for net in nets.iter() {
+                    match net {
+                        IpNet::V4(v4) => out.push(AtomicPredicate::Ipv4Cidr {
+                            net: u32::from(v4.network()),
+                            prefix: v4.prefix_len(),
+                            no_resolve: r.no_resolve,
+                        }),
+                        IpNet::V6(v6) => out.push(AtomicPredicate::Ipv6Cidr {
+                            net: v6.network().octets(),
+                            prefix: v6.prefix_len(),
+                            no_resolve: r.no_resolve,
+                        }),
+                    }
+                }
+                out
+            }
+            RuleType::Geosite => {
+                let entries = catalog.resolve_geosite(v).ok_or_else(|| {
+                    missing("missing geosite dataset", v.trim().to_ascii_lowercase())
+                })?;
+                let mut out = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    match entry {
+                        GeositeRule::Exact(d) => out.push(AtomicPredicate::ExactDomain(d.clone())),
+                        GeositeRule::Suffix(d) => {
+                            out.push(AtomicPredicate::DomainSuffix(d.clone()))
+                        }
+                        GeositeRule::Keyword(kw) => out.push(AtomicPredicate::Text {
+                            kind: RuleType::DomainKeyword,
+                            value: kw.clone(),
+                        }),
+                        GeositeRule::Regex(pat) => {
+                            Regex::new(pat).map_err(|_| bad("invalid domain regex"))?;
+                            out.push(AtomicPredicate::Regex(pat.clone()));
+                        }
+                    }
+                }
+                out
+            }
+            RuleType::RuleSet => {
+                let entries = catalog
+                    .resolve_rule_set(v)
+                    .ok_or_else(|| missing("missing rule-set", v.trim().to_owned()))?;
+                let mut out = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    match entry {
+                        RuleSetEntry::ExactDomain(d) => {
+                            out.push(AtomicPredicate::ExactDomain(d.clone()))
+                        }
+                        RuleSetEntry::DomainSuffix(d) => {
+                            out.push(AtomicPredicate::DomainSuffix(d.clone()))
+                        }
+                        RuleSetEntry::DomainKeyword(kw) => out.push(AtomicPredicate::Text {
+                            kind: RuleType::DomainKeyword,
+                            value: kw.clone(),
+                        }),
+                        RuleSetEntry::DomainRegex(pat) => {
+                            Regex::new(pat).map_err(|_| bad("invalid domain regex"))?;
+                            out.push(AtomicPredicate::Regex(pat.clone()));
+                        }
+                        RuleSetEntry::Ipv4Cidr { net, no_resolve } => {
+                            out.push(AtomicPredicate::Ipv4Cidr {
+                                net: u32::from(net.network()),
+                                prefix: net.prefix_len(),
+                                no_resolve: r.no_resolve || *no_resolve,
+                            })
+                        }
+                        RuleSetEntry::Ipv6Cidr { net, no_resolve } => {
+                            out.push(AtomicPredicate::Ipv6Cidr {
+                                net: net.network().octets(),
+                                prefix: net.prefix_len(),
+                                no_resolve: r.no_resolve || *no_resolve,
+                            })
+                        }
+                        RuleSetEntry::DstPort { lo, hi } => out.push(AtomicPredicate::Port {
+                            kind: RuleType::DstPort,
+                            lo: *lo,
+                            hi: *hi,
+                        }),
+                        RuleSetEntry::SrcPort { lo, hi } => out.push(AtomicPredicate::Port {
+                            kind: RuleType::SrcPort,
+                            lo: *lo,
+                            hi: *hi,
+                        }),
+                        RuleSetEntry::ProcessName(p) => out.push(AtomicPredicate::Text {
+                            kind: RuleType::ProcessName,
+                            value: p.clone(),
+                        }),
+                        RuleSetEntry::ProcessPath(p) => out.push(AtomicPredicate::Text {
+                            kind: RuleType::ProcessPath,
+                            value: p.clone(),
+                        }),
+                        RuleSetEntry::Network(n) => out.push(AtomicPredicate::Text {
+                            kind: RuleType::Network,
+                            value: n.clone(),
+                        }),
+                    }
+                }
+                out
+            }
+            RuleType::Match if v.is_empty() => vec![AtomicPredicate::Match],
             _ => return Err(bad("unsupported rule predicate")),
         };
-        parsed.push((r, item));
+
+        for pred in &preds {
+            match pred {
+                AtomicPredicate::ExactDomain(key) => {
+                    interner.reserve(key);
+                    exact_domains.entry(key.clone()).or_insert(idx_u32);
+                }
+                AtomicPredicate::DomainSuffix(key) => {
+                    interner.reserve(key);
+                    suffix_domains.entry(key.clone()).or_insert(idx_u32);
+                }
+                AtomicPredicate::Ipv4Cidr { no_resolve, .. }
+                | AtomicPredicate::Ipv6Cidr { no_resolve, .. } => {
+                    if !*no_resolve && first_resolvable_cidr.is_none() {
+                        first_resolvable_cidr = Some(idx_u32);
+                    }
+                }
+                AtomicPredicate::Text { value, .. } | AtomicPredicate::Regex(value) => {
+                    interner.reserve(value);
+                }
+                AtomicPredicate::Port { .. } | AtomicPredicate::Match => {}
+            }
+        }
+        parsed.push((r, preds));
     }
 
     let (interner, arena) = interner.build()?;
@@ -295,7 +455,7 @@ pub fn compile_cnrb_bytes(rules: &[RuleSpec]) -> Result<Vec<u8>, CompileError> {
     let mut gen_bytes = Vec::new();
     let mut gen_count = 0u32;
 
-    for (index, (spec, item)) in parsed.iter().enumerate() {
+    for (index, (spec, preds)) in parsed.iter().enumerate() {
         let idx_u32 = index as u32;
         let code = kind_to_code(spec.rule_type).expect("validated rule kind");
         let (target_off, target_len) = interner.get(&spec.target);
@@ -305,70 +465,82 @@ pub fn compile_cnrb_bytes(rules: &[RuleSpec]) -> Result<Vec<u8>, CompileError> {
         dir_bytes.extend_from_slice(&target_off.to_le_bytes());
         dir_bytes.extend_from_slice(&target_len.to_le_bytes());
 
-        match item {
-            ParsedRule::ExactDomain(_) | ParsedRule::DomainSuffix(_) => {}
-            ParsedRule::Ipv4Cidr {
-                net,
-                prefix,
-                no_resolve,
-            } => {
-                v4_count += 1;
-                v4_bytes.extend_from_slice(&net.to_le_bytes());
-                v4_bytes.push(*prefix);
-                v4_bytes.push(u8::from(*no_resolve));
-                v4_bytes.extend_from_slice(&0u16.to_le_bytes());
-                v4_bytes.extend_from_slice(&idx_u32.to_le_bytes());
-            }
-            ParsedRule::Ipv6Cidr {
-                net,
-                prefix,
-                no_resolve,
-            } => {
-                v6_count += 1;
-                v6_bytes.extend_from_slice(net);
-                v6_bytes.push(*prefix);
-                v6_bytes.push(u8::from(*no_resolve));
-                v6_bytes.extend_from_slice(&0u16.to_le_bytes());
-                v6_bytes.extend_from_slice(&idx_u32.to_le_bytes());
-            }
-            ParsedRule::Text { kind, value } => {
-                gen_count += 1;
-                let (off, len) = interner.get(value);
-                gen_bytes.push(kind_to_code(*kind).unwrap());
-                gen_bytes.extend_from_slice(&[0u8; 3]);
-                gen_bytes.extend_from_slice(&off.to_le_bytes());
-                gen_bytes.extend_from_slice(&len.to_le_bytes());
-                gen_bytes.extend_from_slice(&idx_u32.to_le_bytes());
-            }
-            ParsedRule::Regex(pattern) => {
-                gen_count += 1;
-                let (off, len) = interner.get(pattern);
-                gen_bytes.push(kind_to_code(RuleType::DomainRegex).unwrap());
-                gen_bytes.extend_from_slice(&[0u8; 3]);
-                gen_bytes.extend_from_slice(&off.to_le_bytes());
-                gen_bytes.extend_from_slice(&len.to_le_bytes());
-                gen_bytes.extend_from_slice(&idx_u32.to_le_bytes());
-            }
-            ParsedRule::Port { kind, lo, hi } => {
-                gen_count += 1;
-                gen_bytes.push(kind_to_code(*kind).unwrap());
-                gen_bytes.extend_from_slice(&[0u8; 3]);
-                gen_bytes.extend_from_slice(&u32::from(*lo).to_le_bytes());
-                gen_bytes.extend_from_slice(&u32::from(*hi).to_le_bytes());
-                gen_bytes.extend_from_slice(&idx_u32.to_le_bytes());
-            }
-            ParsedRule::Match => {
-                gen_count += 1;
-                gen_bytes.push(kind_to_code(RuleType::Match).unwrap());
-                gen_bytes.extend_from_slice(&[0u8; 3]);
-                gen_bytes.extend_from_slice(&0u32.to_le_bytes());
-                gen_bytes.extend_from_slice(&0u32.to_le_bytes());
-                gen_bytes.extend_from_slice(&idx_u32.to_le_bytes());
+        let overflow = || CompileError {
+            index,
+            reason: "expanded CNRB predicate table exceeds u32 limit",
+            detail: None,
+        };
+
+        for pred in preds {
+            match pred {
+                AtomicPredicate::ExactDomain(_) | AtomicPredicate::DomainSuffix(_) => {}
+                AtomicPredicate::Ipv4Cidr {
+                    net,
+                    prefix,
+                    no_resolve,
+                } => {
+                    v4_count = v4_count.checked_add(1).ok_or_else(overflow)?;
+                    v4_bytes.extend_from_slice(&net.to_le_bytes());
+                    v4_bytes.push(*prefix);
+                    v4_bytes.push(u8::from(*no_resolve));
+                    v4_bytes.extend_from_slice(&0u16.to_le_bytes());
+                    v4_bytes.extend_from_slice(&idx_u32.to_le_bytes());
+                }
+                AtomicPredicate::Ipv6Cidr {
+                    net,
+                    prefix,
+                    no_resolve,
+                } => {
+                    v6_count = v6_count.checked_add(1).ok_or_else(overflow)?;
+                    v6_bytes.extend_from_slice(net);
+                    v6_bytes.push(*prefix);
+                    v6_bytes.push(u8::from(*no_resolve));
+                    v6_bytes.extend_from_slice(&0u16.to_le_bytes());
+                    v6_bytes.extend_from_slice(&idx_u32.to_le_bytes());
+                }
+                AtomicPredicate::Text { kind, value } => {
+                    gen_count = gen_count.checked_add(1).ok_or_else(overflow)?;
+                    let (off, len) = interner.get(value);
+                    gen_bytes.push(kind_to_code(*kind).unwrap());
+                    gen_bytes.extend_from_slice(&[0u8; 3]);
+                    gen_bytes.extend_from_slice(&off.to_le_bytes());
+                    gen_bytes.extend_from_slice(&len.to_le_bytes());
+                    gen_bytes.extend_from_slice(&idx_u32.to_le_bytes());
+                }
+                AtomicPredicate::Regex(pattern) => {
+                    gen_count = gen_count.checked_add(1).ok_or_else(overflow)?;
+                    let (off, len) = interner.get(pattern);
+                    gen_bytes.push(kind_to_code(RuleType::DomainRegex).unwrap());
+                    gen_bytes.extend_from_slice(&[0u8; 3]);
+                    gen_bytes.extend_from_slice(&off.to_le_bytes());
+                    gen_bytes.extend_from_slice(&len.to_le_bytes());
+                    gen_bytes.extend_from_slice(&idx_u32.to_le_bytes());
+                }
+                AtomicPredicate::Port { kind, lo, hi } => {
+                    gen_count = gen_count.checked_add(1).ok_or_else(overflow)?;
+                    gen_bytes.push(kind_to_code(*kind).unwrap());
+                    gen_bytes.extend_from_slice(&[0u8; 3]);
+                    gen_bytes.extend_from_slice(&u32::from(*lo).to_le_bytes());
+                    gen_bytes.extend_from_slice(&u32::from(*hi).to_le_bytes());
+                    gen_bytes.extend_from_slice(&idx_u32.to_le_bytes());
+                }
+                AtomicPredicate::Match => {
+                    gen_count = gen_count.checked_add(1).ok_or_else(overflow)?;
+                    gen_bytes.push(kind_to_code(RuleType::Match).unwrap());
+                    gen_bytes.extend_from_slice(&[0u8; 3]);
+                    gen_bytes.extend_from_slice(&0u32.to_le_bytes());
+                    gen_bytes.extend_from_slice(&0u32.to_le_bytes());
+                    gen_bytes.extend_from_slice(&idx_u32.to_le_bytes());
+                }
             }
         }
     }
 
-    let exact_count = exact_domains.len() as u32;
+    let exact_count = u32::try_from(exact_domains.len()).map_err(|_| CompileError {
+        index: 0,
+        reason: "exact domain table exceeds u32 limit",
+        detail: None,
+    })?;
     let mut exact_bytes = Vec::with_capacity(exact_domains.len() * 12);
     for (domain, first_idx) in exact_domains {
         let (off, len) = interner.get(&domain);
@@ -377,7 +549,11 @@ pub fn compile_cnrb_bytes(rules: &[RuleSpec]) -> Result<Vec<u8>, CompileError> {
         exact_bytes.extend_from_slice(&first_idx.to_le_bytes());
     }
 
-    let suffix_count = suffix_domains.len() as u32;
+    let suffix_count = u32::try_from(suffix_domains.len()).map_err(|_| CompileError {
+        index: 0,
+        reason: "domain suffix table exceeds u32 limit",
+        detail: None,
+    })?;
     let mut suffix_bytes = Vec::with_capacity(suffix_domains.len() * 12);
     for (suffix, first_idx) in suffix_domains {
         let (off, len) = interner.get(&suffix);
@@ -389,6 +565,7 @@ pub fn compile_cnrb_bytes(rules: &[RuleSpec]) -> Result<Vec<u8>, CompileError> {
     let arena_len = u32::try_from(arena.len()).map_err(|_| CompileError {
         index: 0,
         reason: "string arena exceeds u32 capacity",
+        detail: None,
     })?;
 
     let payload_len_usize = SUBHEADER_LEN
@@ -402,6 +579,7 @@ pub fn compile_cnrb_bytes(rules: &[RuleSpec]) -> Result<Vec<u8>, CompileError> {
     let payload_len = u32::try_from(payload_len_usize).map_err(|_| CompileError {
         index: 0,
         reason: "CNRB payload exceeds u32 limit",
+        detail: None,
     })?;
 
     let mut payload = Vec::with_capacity(payload_len_usize);
@@ -471,7 +649,7 @@ pub(crate) struct CnrbView {
     backing: Backing,
     header: CnrbHeader,
     offsets: Offsets,
-    regexes: Vec<(u32, Regex)>,
+    regexes: Vec<(usize, Regex)>,
 }
 
 impl CnrbView {
@@ -516,7 +694,9 @@ impl CnrbView {
         let gen_count = read_u32(payload, 20) as usize;
         let arena_len = read_u32(payload, 24) as usize;
         if read_u32(payload, 28) != 0 {
-            return Err(LoadError::CorruptPayload("nonzero reserved subheader field"));
+            return Err(LoadError::CorruptPayload(
+                "nonzero reserved subheader field",
+            ));
         }
 
         let rule_count_usize = header.rule_count as usize;
@@ -563,7 +743,9 @@ impl CnrbView {
             .ok_or(LoadError::CorruptPayload("offset overflow"))?;
 
         if end_off != bytes.len() {
-            return Err(LoadError::CorruptPayload("section lengths do not match payload"));
+            return Err(LoadError::CorruptPayload(
+                "section lengths do not match payload",
+            ));
         }
 
         let arena = &bytes[arena_off..end_off];
@@ -576,9 +758,9 @@ impl CnrbView {
             let end = start
                 .checked_add(len as usize)
                 .ok_or(LoadError::CorruptPayload("string slice overflow"))?;
-            let sub = arena
-                .get(start..end)
-                .ok_or(LoadError::CorruptPayload("string slice out of arena bounds"))?;
+            let sub = arena.get(start..end).ok_or(LoadError::CorruptPayload(
+                "string slice out of arena bounds",
+            ))?;
             std::str::from_utf8(sub)
                 .map_err(|_| LoadError::CorruptPayload("unaligned UTF-8 boundary in arena"))
         };
@@ -596,8 +778,7 @@ impl CnrbView {
 
         for i in 0..rule_count_usize {
             let base = dir_off + i * 12;
-            code_to_kind(bytes[base])
-                .ok_or(LoadError::CorruptPayload("unknown rule kind code"))?;
+            code_to_kind(bytes[base]).ok_or(LoadError::CorruptPayload("unknown rule kind code"))?;
             check_str(read_u32(bytes, base + 4), read_u32(bytes, base + 8))?;
         }
 
@@ -652,7 +833,7 @@ impl CnrbView {
                     let pat = check_str(a, b)?;
                     let re = Regex::new(pat)
                         .map_err(|_| LoadError::CorruptPayload("invalid regex in CNRB"))?;
-                    regexes.push((idx, re));
+                    regexes.push((i, re));
                 }
                 RuleType::DstPort | RuleType::SrcPort => {
                     if a > 65535 || b > 65535 || a > b {
@@ -817,7 +998,7 @@ impl CnrbView {
                     norm_domain.as_deref().is_some_and(|d| d.contains(kw))
                 }
                 RuleType::DomainRegex => {
-                    while regex_cursor < self.regexes.len() && self.regexes[regex_cursor].0 < idx {
+                    while regex_cursor < self.regexes.len() && self.regexes[regex_cursor].0 < i {
                         regex_cursor += 1;
                     }
                     let re = &self.regexes[regex_cursor].1;

@@ -3,10 +3,10 @@ use cn_ir::{
     clash::import_clash_yaml, model::RoutingMode, singbox::import_singbox_json,
     surge::import_surge_conf,
 };
-use cn_rules::{Decision, Query, RuleTable};
+use cn_rules::{Decision, Query, RuleCatalog, RuleTable};
 use ring::digest::{digest, SHA256};
 use serde_json::{json, Value};
-
+use std::path::Path;
 pub const MAX_PROFILE_BYTES: usize = 8 * 1024 * 1024;
 
 fn envelope() -> Value {
@@ -20,6 +20,17 @@ fn failed(mut result: Value, category: &str) -> Value {
 }
 
 pub fn inspect(format: &str, bytes: &[u8], query: Option<&Query<'_>>) -> Value {
+    inspect_with_assets(format, bytes, query, None, None, None)
+}
+
+pub fn inspect_with_assets(
+    format: &str,
+    bytes: &[u8],
+    query: Option<&Query<'_>>,
+    rule_set_dir: Option<&Path>,
+    geoip_path: Option<&Path>,
+    geosite_path: Option<&Path>,
+) -> Value {
     let mut result = envelope();
     if bytes.is_empty() {
         return failed(result, "empty_profile");
@@ -63,7 +74,11 @@ pub fn inspect(format: &str, bytes: &[u8], query: Option<&Query<'_>>) -> Value {
     {
         return failed(result, "invalid_query");
     }
-    let Ok(table) = RuleTable::compile(&profile.rules) else {
+    let Ok(catalog) = RuleCatalog::from_profile(&profile, rule_set_dir, geoip_path, geosite_path)
+    else {
+        return failed(result, "invalid_profile");
+    };
+    let Ok(table) = RuleTable::compile_profile(&profile, &catalog) else {
         return failed(result, "invalid_profile");
     };
     result["decision"] = match table.evaluate(query) {
@@ -122,6 +137,41 @@ mod tests {
         assert_eq!(
             inspect("clash", &bytes, None)["error"]["category"],
             "input_too_large"
+        );
+    }
+    #[test]
+    fn inline_rule_providers_and_builtin_geoip_lan_explain_offline() {
+        let yaml = b"\
+rule-providers:
+  ads:
+    type: inline
+    behavior: domain
+    payload:
+      - '+.ad.test'
+rules:
+  - RULE-SET,ads,REJECT
+  - GEOIP,LAN,DIRECT,no-resolve
+  - MATCH,DIRECT
+";
+        let ad_q = Query {
+            domain: Some("track.ad.test"),
+            ..Query::default()
+        };
+        let ad_res = inspect("clash", yaml, Some(&ad_q));
+        assert_eq!(ad_res["status"], "ok");
+        assert_eq!(
+            ad_res["decision"],
+            json!({"status":"matched","rule_index":0,"kind":"RULE-SET","target":"REJECT"})
+        );
+
+        let lan_q = Query {
+            destination: Some("192.168.10.20".parse().unwrap()),
+            ..Query::default()
+        };
+        let lan_res = inspect("clash", yaml, Some(&lan_q));
+        assert_eq!(
+            lan_res["decision"],
+            json!({"status":"matched","rule_index":1,"kind":"GEOIP","target":"DIRECT"})
         );
     }
 }

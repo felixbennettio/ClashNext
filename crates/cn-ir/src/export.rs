@@ -1,7 +1,9 @@
 //! Canonical Clash / Mihomo YAML exporter from [`IrProfile`].
 
 use crate::{
-    clash::{has_mihomo_ws_early_data_query, validate_clash_snell, AMNEZIA_WG_OPTION},
+    clash::{
+        has_mihomo_ws_early_data_query, has_mrs_extension, validate_clash_snell, AMNEZIA_WG_OPTION,
+    },
     model::*,
 };
 use serde_yaml::{Mapping, Value};
@@ -209,6 +211,85 @@ pub fn export_clash_yaml(profile: &IrProfile) -> Result<String, ExportError> {
         root.insert(key("proxy-groups"), Value::Sequence(groups));
     }
 
+    // Rule providers
+    if !profile.rule_providers.is_empty() {
+        let mut providers = Mapping::new();
+        for (name, spec) in &profile.rule_providers {
+            let p_prefix = format!("rule-providers.{name}");
+            if name.trim().is_empty() {
+                return Err(ExportError::new(
+                    &p_prefix,
+                    "provider name must not be blank",
+                ));
+            }
+            let mut pm = Mapping::new();
+            let p_type = if !spec.payload.is_empty() && spec.url.is_none() && spec.path.is_none() {
+                Some("inline")
+            } else if spec.url.is_some() {
+                Some("http")
+            } else if spec.path.is_some() {
+                Some("file")
+            } else {
+                None
+            };
+            if let Some(t) = p_type {
+                put(&mut pm, "type", t);
+            }
+            put(
+                &mut pm,
+                "behavior",
+                match spec.behavior {
+                    RuleSetBehavior::Domain => "domain",
+                    RuleSetBehavior::Ipcidr => "ipcidr",
+                    RuleSetBehavior::Classical => "classical",
+                },
+            );
+            match spec.format.as_str() {
+                "" => {}
+                "yaml" | "text" => put(&mut pm, "format", spec.format.clone()),
+                "mrs" => {
+                    return Err(ExportError::new(
+                        format!("{p_prefix}.format"),
+                        "binary mrs rule-provider format cannot be exported",
+                    ))
+                }
+                _ => {
+                    return Err(ExportError::new(
+                        format!("{p_prefix}.format"),
+                        "unsupported rule-provider format",
+                    ))
+                }
+            }
+            if let Some(path) = &spec.path {
+                if path.trim().is_empty() || has_mrs_extension(path) {
+                    return Err(ExportError::new(
+                        format!("{p_prefix}.path"),
+                        "invalid or unsupported rule-provider path",
+                    ));
+                }
+                put(&mut pm, "path", path.clone());
+            }
+            if let Some(url) = &spec.url {
+                if url.trim().is_empty() || has_mrs_extension(url) {
+                    return Err(ExportError::new(
+                        format!("{p_prefix}.url"),
+                        "invalid or unsupported rule-provider url",
+                    ));
+                }
+                put(&mut pm, "url", url.clone());
+            }
+            if !spec.payload.is_empty() {
+                put(
+                    &mut pm,
+                    "payload",
+                    Value::Sequence(spec.payload.iter().cloned().map(Value::String).collect()),
+                );
+            }
+            providers.insert(key(name), Value::Mapping(pm));
+        }
+        root.insert(key("rule-providers"), Value::Mapping(providers));
+    }
+
     // Rules
     let rule_lines: Vec<Value> = profile
         .rules
@@ -241,9 +322,9 @@ pub(crate) fn export_tuic_credentials<'a>(
         ));
     }
     let required = |value: Option<&'a str>, field: &str| {
-        value.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
-            ExportError::new(format!("{prefix}.{field}"), "required for TUIC v5")
-        })
+        value
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| ExportError::new(format!("{prefix}.{field}"), "required for TUIC v5"))
     };
     Ok((required(uuid, "uuid")?, required(password, "password")?))
 }
@@ -321,7 +402,10 @@ fn export_shadowtls_plugin_opts(
         .and_then(|v| v.parse::<u8>().ok())
         .filter(|v| (1..=3).contains(v))
         .ok_or_else(|| {
-            ExportError::new(format!("{prefix}.version"), "expected ShadowTLS version 1, 2, or 3")
+            ExportError::new(
+                format!("{prefix}.version"),
+                "expected ShadowTLS version 1, 2, or 3",
+            )
         })?;
     let mut out = Mapping::new();
     put(&mut out, "host", host.clone());
@@ -335,21 +419,45 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
     let mut m = Mapping::new();
     put(&mut m, "name", node.name.clone());
 
-    if let OutboundSettings::Tailscale { control_url, auth_key, hostname, exit_node, accept_routes, magic_dns } = &node.settings {
+    if let OutboundSettings::Tailscale {
+        control_url,
+        auth_key,
+        hostname,
+        exit_node,
+        accept_routes,
+        magic_dns,
+    } = &node.settings
+    {
         crate::clash::validate_tail_settings(&node.settings, &prefix)
             .map_err(|e| ExportError::new(e.path, e.reason))?;
-        if node.port != 0 || !node.server.is_empty() || node.tls.is_some() || node.tfo || node.mptcp
-            || node.dialer_proxy.is_some() || node.interface_name.is_some() || node.routing_mark.is_some() {
-            return Err(ExportError::new(&prefix, "unsupported Tailscale endpoint options"));
+        if node.port != 0
+            || !node.server.is_empty()
+            || node.tls.is_some()
+            || node.tfo
+            || node.mptcp
+            || node.dialer_proxy.is_some()
+            || node.interface_name.is_some()
+            || node.routing_mark.is_some()
+        {
+            return Err(ExportError::new(
+                &prefix,
+                "unsupported Tailscale endpoint options",
+            ));
         }
         put(&mut m, "type", "tailscale");
         put(&mut m, "control-url", control_url.clone());
         put(&mut m, "hostname", hostname.clone());
         put(&mut m, "accept-routes", *accept_routes);
         put(&mut m, "udp", node.udp);
-        if !*magic_dns { put(&mut m, "x-clashnext-magic-dns", false); }
-        if let Some(key) = auth_key { put(&mut m, "auth-key", key.clone()); }
-        if let Some(exit) = exit_node { put(&mut m, "exit-node", exit.clone()); }
+        if !*magic_dns {
+            put(&mut m, "x-clashnext-magic-dns", false);
+        }
+        if let Some(key) = auth_key {
+            put(&mut m, "auth-key", key.clone());
+        }
+        if let Some(exit) = exit_node {
+            put(&mut m, "exit-node", exit.clone());
+        }
         return Ok(m);
     }
 
@@ -360,7 +468,8 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
     let mandatory_tls = implicit_tls
         || matches!(
             node.settings,
-            OutboundSettings::Trojan { .. } | OutboundSettings::Hysteria2 { .. }
+            OutboundSettings::Trojan { .. }
+                | OutboundSettings::Hysteria2 { .. }
                 | OutboundSettings::Hysteria { .. }
         );
     let supports_tls = match &node.settings {
@@ -548,10 +657,12 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
             match packet_encoding {
                 VlessPacketEncoding::Xudp => put(&mut m, "packet-encoding", "xudp"),
                 VlessPacketEncoding::PacketAddr => put(&mut m, "packet-encoding", "packetaddr"),
-                VlessPacketEncoding::Fixed if node.udp => return Err(ExportError::new(
-                    format!("{prefix}.packet-encoding"),
-                    "Mihomo VLESS cannot encode fixed-destination UDP without XUDP",
-                )),
+                VlessPacketEncoding::Fixed if node.udp => {
+                    return Err(ExportError::new(
+                        format!("{prefix}.packet-encoding"),
+                        "Mihomo VLESS cannot encode fixed-destination UDP without XUDP",
+                    ))
+                }
                 VlessPacketEncoding::Fixed => (),
             }
             if let Some(fl) = flow {
@@ -599,7 +710,15 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
             }
             true
         }
-        OutboundSettings::Hysteria { auth_str, auth_base64, obfs, up_mbps, down_mbps, port_hopping, hop_interval_secs } => {
+        OutboundSettings::Hysteria {
+            auth_str,
+            auth_base64,
+            obfs,
+            up_mbps,
+            down_mbps,
+            port_hopping,
+            hop_interval_secs,
+        } => {
             put(&mut m, "type", "hysteria");
             if let Some(ports) = port_hopping {
                 put(&mut m, "ports", ports.clone());
@@ -609,7 +728,10 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
             }
             if let Some(encoded) = auth_base64 {
                 if !auth_str.is_empty() {
-                    return Err(ExportError::new(&prefix, "choose one Hysteria 1 authentication field"));
+                    return Err(ExportError::new(
+                        &prefix,
+                        "choose one Hysteria 1 authentication field",
+                    ));
                 }
                 put(&mut m, "auth", encoded.clone());
             } else if !auth_str.is_empty() {
@@ -666,15 +788,25 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
             put(&mut m, "type", "tuic");
             if *version == 4 {
                 if uuid.is_some() || password.is_some() {
-                    return Err(ExportError::new(format!("{prefix}.token"), "TUIC v4 requires token authentication"));
+                    return Err(ExportError::new(
+                        format!("{prefix}.token"),
+                        "TUIC v4 requires token authentication",
+                    ));
                 }
-                let token = token.as_deref()
+                let token = token
+                    .as_deref()
                     .filter(|value| !value.trim().is_empty() && value.len() <= 4096)
-                    .ok_or_else(|| ExportError::new(format!("{prefix}.token"), "invalid TUIC v4 token"))?;
+                    .ok_or_else(|| {
+                        ExportError::new(format!("{prefix}.token"), "invalid TUIC v4 token")
+                    })?;
                 put(&mut m, "token", token);
             } else {
                 let (uuid, password) = export_tuic_credentials(
-                    &prefix, *version, uuid.as_deref(), password.as_deref(), token.as_deref(),
+                    &prefix,
+                    *version,
+                    uuid.as_deref(),
+                    password.as_deref(),
+                    token.as_deref(),
                 )?;
                 put(&mut m, "uuid", uuid);
                 put(&mut m, "password", password);
@@ -689,9 +821,21 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
             }
             true
         }
-        OutboundSettings::Juicity { uuid, password, congestion_control, pinned_certchain_sha256 } => {
-            if node.tls.as_ref().is_some_and(|tls| !tls.enabled || tls.skip_cert_verify) {
-                return Err(ExportError::new(format!("{prefix}.tls"), "Juicity requires TLS certificate verification"));
+        OutboundSettings::Juicity {
+            uuid,
+            password,
+            congestion_control,
+            pinned_certchain_sha256,
+        } => {
+            if node
+                .tls
+                .as_ref()
+                .is_some_and(|tls| !tls.enabled || tls.skip_cert_verify)
+            {
+                return Err(ExportError::new(
+                    format!("{prefix}.tls"),
+                    "Juicity requires TLS certificate verification",
+                ));
             }
             put(&mut m, "type", "juicity");
             put(&mut m, "uuid", uuid.clone());
@@ -703,7 +847,12 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
             true
         }
         OutboundSettings::Mieru {
-            username, password, port_range, transport, multiplexing, handshake_mode,
+            username,
+            password,
+            port_range,
+            transport,
+            multiplexing,
+            handshake_mode,
         } => {
             crate::clash::validate_mieru(node, &prefix)
                 .map_err(|e| ExportError::new(e.path, e.reason))?;
@@ -812,7 +961,12 @@ fn export_clash_node(node: &OutboundNode, index: usize) -> Result<Mapping, Expor
     if node.port != 0 || !matches!(node.settings, OutboundSettings::Mieru { .. }) {
         put(&mut m, "port", u64::from(node.port));
     }
-    if node.udp || matches!(node.settings, OutboundSettings::Masque { .. } | OutboundSettings::Juicity { .. }) {
+    if node.udp
+        || matches!(
+            node.settings,
+            OutboundSettings::Masque { .. } | OutboundSettings::Juicity { .. }
+        )
+    {
         put(&mut m, "udp", node.udp);
     }
     if node.tfo {
@@ -967,7 +1121,10 @@ fn export_clash_transport(
             if let Some(download) = download {
                 let field = format!("{prefix}.xhttp-opts.download-settings");
                 if mode == "stream-one" {
-                    return Err(ExportError::new(field, "stream-one has no download request"));
+                    return Err(ExportError::new(
+                        field,
+                        "stream-one has no download request",
+                    ));
                 }
                 let mut settings = Mapping::new();
                 for (key, value) in [
@@ -990,7 +1147,10 @@ fn export_clash_transport(
                     put(&mut settings, "skip-cert-verify", skip);
                 }
                 if let Some(alpn) = &download.alpn {
-                    settings.insert(key("alpn"), Value::Sequence(alpn.iter().cloned().map(Value::String).collect()));
+                    settings.insert(
+                        key("alpn"),
+                        Value::Sequence(alpn.iter().cloned().map(Value::String).collect()),
+                    );
                 }
                 if let Some(reality) = &download.reality {
                     if reality.spider_x.is_some() {

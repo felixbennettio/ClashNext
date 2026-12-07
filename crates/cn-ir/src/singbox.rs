@@ -182,7 +182,10 @@ pub fn import_singbox_json(input: &str) -> ImportResult<IrProfile> {
                     f.finish()?;
                     let id = names.len();
                     if names.insert(tag, id).is_some() {
-                        return Err(import_err(format!("{path}.tag"), "duplicate or reserved tag"));
+                        return Err(import_err(
+                            format!("{path}.tag"),
+                            "duplicate or reserved tag",
+                        ));
                     }
                     profile.nodes.push(node);
                 }
@@ -193,7 +196,10 @@ pub fn import_singbox_json(input: &str) -> ImportResult<IrProfile> {
     for (path, group) in raw_groups {
         let id = names.len();
         if names.insert(group.name.clone(), id).is_some() {
-            return Err(import_err(format!("{path}.tag"), "duplicate or reserved tag"));
+            return Err(import_err(
+                format!("{path}.tag"),
+                "duplicate or reserved tag",
+            ));
         }
         profile.groups.push(group);
     }
@@ -203,6 +209,18 @@ pub fn import_singbox_json(input: &str) -> ImportResult<IrProfile> {
             path: "route".into(),
             map: route_map,
         };
+        if let Some(rule_sets) = route.optional::<Vec<Map<String, Value>>>("rule_set")? {
+            for (i, rs_map) in rule_sets.into_iter().enumerate() {
+                let rs_path = format!("route.rule_set[{i}]");
+                let (tag, spec) = parse_singbox_rule_set(rs_map, &rs_path)?;
+                if profile.rule_providers.insert(tag, spec).is_some() {
+                    return Err(import_err(
+                        format!("{rs_path}.tag"),
+                        "duplicate rule_set tag",
+                    ));
+                }
+            }
+        }
         let mut compiled_rules = Vec::new();
         if let Some(rules) = route.optional::<Vec<Map<String, Value>>>("rules")? {
             for (i, rmap) in rules.into_iter().enumerate() {
@@ -237,11 +255,7 @@ pub fn import_singbox_json(input: &str) -> ImportResult<IrProfile> {
     Ok(profile)
 }
 
-fn parse_singbox_group(
-    kind: &str,
-    tag: String,
-    f: &mut JsonFields,
-) -> ImportResult<OutboundGroup> {
+fn parse_singbox_group(kind: &str, tag: String, f: &mut JsonFields) -> ImportResult<OutboundGroup> {
     let proxies: Vec<String> = f.required("outbounds")?;
     if proxies.is_empty() {
         return Err(import_err(
@@ -323,7 +337,10 @@ fn parse_singbox_tls(f: &mut JsonFields, mandatory: bool) -> ImportResult<Option
     };
     let enabled = tf.optional::<bool>("enabled")?.unwrap_or(true);
     if mandatory && !enabled {
-        return Err(import_err(&tf.path, "TLS cannot be disabled for this protocol"));
+        return Err(import_err(
+            &tf.path,
+            "TLS cannot be disabled for this protocol",
+        ));
     }
     if !enabled {
         tf.finish()?;
@@ -412,7 +429,10 @@ fn parse_anytls_singbox_tls(f: &mut JsonFields) -> ImportResult<TlsOpts> {
     Ok(opts)
 }
 
-fn parse_shadowtls_singbox_tls(f: &mut JsonFields, server: &str) -> ImportResult<(String, TlsOpts)> {
+fn parse_shadowtls_singbox_tls(
+    f: &mut JsonFields,
+    server: &str,
+) -> ImportResult<(String, TlsOpts)> {
     let mut tls = JsonFields {
         path: format!("{}.tls", f.path),
         map: f.required("tls")?,
@@ -613,11 +633,7 @@ fn parse_singbox_transport(
     Ok(out)
 }
 
-fn parse_singbox_node(
-    kind: &str,
-    tag: String,
-    f: &mut JsonFields,
-) -> ImportResult<OutboundNode> {
+fn parse_singbox_node(kind: &str, tag: String, f: &mut JsonFields) -> ImportResult<OutboundNode> {
     let server = f.text("server")?;
     let port: u16 = f.required("server_port")?;
     if port == 0 {
@@ -704,18 +720,29 @@ fn parse_singbox_node(
             let password = f.optional::<String>("password")?;
             if version == "5" {
                 (
-                    OutboundSettings::Socks { version: 5, username, password },
+                    OutboundSettings::Socks {
+                        version: 5,
+                        username,
+                        password,
+                    },
                     parse_singbox_tls(f, false)?,
                 )
             } else {
                 if password.is_some() || (net_mode.is_some() && udp) {
-                    return Err(import_err(&f.path, "SOCKS4 and SOCKS4a accept a user ID over TCP"));
+                    return Err(import_err(
+                        &f.path,
+                        "SOCKS4 and SOCKS4a accept a user ID over TCP",
+                    ));
                 }
                 udp = false;
                 let settings = if version == "4a" {
                     OutboundSettings::Socks4a { username }
                 } else {
-                    OutboundSettings::Socks { version: 4, username, password: None }
+                    OutboundSettings::Socks {
+                        version: 4,
+                        username,
+                        password: None,
+                    }
                 };
                 (settings, None)
             }
@@ -938,7 +965,12 @@ fn parse_singbox_node(
                 None | Some("xudp") => VlessPacketEncoding::Xudp,
                 Some("") => VlessPacketEncoding::Fixed,
                 Some("packetaddr") => VlessPacketEncoding::PacketAddr,
-                Some(_) => return Err(import_err(format!("{}.packet_encoding", f.path), "unsupported VLESS packet encoding")),
+                Some(_) => {
+                    return Err(import_err(
+                        format!("{}.packet_encoding", f.path),
+                        "unsupported VLESS packet encoding",
+                    ))
+                }
             };
             let tls = parse_singbox_tls(f, false)?;
             let transport = parse_singbox_transport(f, tls.as_ref())?;
@@ -984,7 +1016,9 @@ fn parse_singbox_node(
                 .optional::<Vec<String>>("allowed_ips")?
                 .unwrap_or_default();
             let mtu = f.optional::<u16>("mtu")?.unwrap_or(1420);
-            let keepalive_secs = f.optional::<u16>("persistent_keepalive_interval")?.unwrap_or(0);
+            let keepalive_secs = f
+                .optional::<u16>("persistent_keepalive_interval")?
+                .unwrap_or(0);
             let reserved = f.optional::<[u8; 3]>("reserved")?;
             (
                 OutboundSettings::WireGuard {
@@ -1088,6 +1122,7 @@ fn parse_singbox_rule(
         ("process_name", RuleType::ProcessName),
         ("process_path", RuleType::ProcessPath),
         ("network", RuleType::Network),
+        ("rule_set", RuleType::RuleSet),
     ] {
         if let Some(vals) = f.optional::<OneOrMany<String>>(field)? {
             matched_kinds += 1;
@@ -1155,6 +1190,168 @@ fn parse_singbox_rule(
         });
     }
     Ok(())
+}
+
+fn has_binary_ruleset_ext(raw: &str) -> bool {
+    let lower = raw
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .to_ascii_lowercase();
+    lower.ends_with(".srs") || lower.ends_with(".mrs")
+}
+
+fn parse_singbox_inline_rule_item(
+    map: Map<String, Value>,
+    path: &str,
+    out: &mut Vec<String>,
+) -> ImportResult<()> {
+    let mut f = JsonFields {
+        path: path.into(),
+        map,
+    };
+    let before = out.len();
+    for (field, prefix) in [
+        ("domain", "DOMAIN"),
+        ("domain_suffix", "DOMAIN-SUFFIX"),
+        ("domain_keyword", "DOMAIN-KEYWORD"),
+        ("domain_regex", "DOMAIN-REGEX"),
+    ] {
+        if let Some(vals) = f.optional::<OneOrMany<String>>(field)? {
+            for raw in vals.into_vec() {
+                let cleaned = if field == "domain_suffix" {
+                    raw.trim().strip_prefix('.').unwrap_or(raw.trim())
+                } else {
+                    raw.trim()
+                };
+                if cleaned.is_empty() || (field != "domain_regex" && cleaned.contains(',')) {
+                    return Err(import_err(format!("{path}.{field}"), "invalid rule value"));
+                }
+                if field == "domain_regex" && regex::Regex::new(cleaned).is_err() {
+                    return Err(import_err(
+                        format!("{path}.domain_regex"),
+                        "invalid domain regex",
+                    ));
+                }
+                out.push(format!("{prefix},{cleaned}"));
+            }
+        }
+    }
+    if let Some(cidrs) = f.optional::<OneOrMany<String>>("ip_cidr")? {
+        for c in cidrs.into_vec() {
+            let trimmed = c.trim();
+            let net: IpNet = trimmed
+                .parse()
+                .map_err(|_| import_err(format!("{path}.ip_cidr"), "invalid CIDR"))?;
+            let prefix = if net.addr().is_ipv6() {
+                "IP-CIDR6"
+            } else {
+                "IP-CIDR"
+            };
+            out.push(format!("{prefix},{trimmed}"));
+        }
+    }
+    f.finish()?;
+    if out.len() == before {
+        return Err(import_err(
+            path,
+            "inline rule_set item must specify at least one predicate",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_singbox_rule_set(
+    map: Map<String, Value>,
+    path: &str,
+) -> ImportResult<(String, RuleProviderSpec)> {
+    let mut f = JsonFields {
+        path: path.into(),
+        map,
+    };
+    let tag = f.text("tag")?;
+    let kind = f.text("type")?;
+    let format = match f.optional::<String>("format")? {
+        None => String::new(),
+        Some(fmt) => match fmt.trim().to_ascii_lowercase().as_str() {
+            "source" | "json" => String::new(),
+            "yaml" => "yaml".into(),
+            "text" => "text".into(),
+            "binary" | "srs" | "mrs" => {
+                return Err(import_err(
+                    format!("{path}.format"),
+                    "binary srs rule_set format is unsupported",
+                ))
+            }
+            _ => {
+                return Err(import_err(
+                    format!("{path}.format"),
+                    "unsupported rule_set format",
+                ))
+            }
+        },
+    };
+    let spec = match kind.as_str() {
+        "inline" => {
+            let items: Vec<Map<String, Value>> = f.required("rules")?;
+            let mut payload = Vec::new();
+            for (j, item) in items.into_iter().enumerate() {
+                parse_singbox_inline_rule_item(item, &format!("{path}.rules[{j}]"), &mut payload)?;
+            }
+            f.finish()?;
+            RuleProviderSpec {
+                behavior: RuleSetBehavior::Classical,
+                format,
+                path: None,
+                url: None,
+                payload,
+            }
+        }
+        "local" => {
+            let file_path = f.text("path")?;
+            if has_binary_ruleset_ext(&file_path) {
+                return Err(import_err(
+                    format!("{path}.path"),
+                    "binary srs rule_set format is unsupported",
+                ));
+            }
+            f.finish()?;
+            RuleProviderSpec {
+                behavior: RuleSetBehavior::Classical,
+                format,
+                path: Some(file_path),
+                url: None,
+                payload: Vec::new(),
+            }
+        }
+        "remote" => {
+            let url = f.text("url")?;
+            if has_binary_ruleset_ext(&url) {
+                return Err(import_err(
+                    format!("{path}.url"),
+                    "binary srs rule_set format is unsupported",
+                ));
+            }
+            let _ = f.optional::<String>("download_detour")?;
+            let _ = f.optional::<String>("update_interval")?;
+            f.finish()?;
+            RuleProviderSpec {
+                behavior: RuleSetBehavior::Classical,
+                format,
+                path: None,
+                url: Some(url),
+                payload: Vec::new(),
+            }
+        }
+        _ => {
+            return Err(import_err(
+                format!("{path}.type"),
+                "unsupported Sing-box rule_set type",
+            ))
+        }
+    };
+    Ok((tag, spec))
 }
 
 /// Compiles [`IrProfile`] into a formatted Sing-box JSON configuration document.
@@ -1263,11 +1460,9 @@ fn validate_shadowtls_singbox_export(
             "must not be blank",
         ));
     }
-    let tls = node
-        .tls
-        .as_ref()
-        .filter(|tls| tls.enabled)
-        .ok_or_else(|| ExportError::new(format!("{prefix}.tls"), "ShadowTLS requires enabled TLS"))?;
+    let tls = node.tls.as_ref().filter(|tls| tls.enabled).ok_or_else(|| {
+        ExportError::new(format!("{prefix}.tls"), "ShadowTLS requires enabled TLS")
+    })?;
     if tls.skip_cert_verify {
         return Err(ExportError::new(
             format!("{prefix}.tls.insecure"),
@@ -1392,7 +1587,10 @@ fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, Expor
                 m.insert("private_key".into(), Value::String(private_key.clone()));
             }
             if let Some(passphrase) = private_key_passphrase {
-                m.insert("private_key_passphrase".into(), Value::String(passphrase.clone()));
+                m.insert(
+                    "private_key_passphrase".into(),
+                    Value::String(passphrase.clone()),
+                );
             }
             ("ssh", false)
         }
@@ -1558,7 +1756,10 @@ fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, Expor
                 "congestion_control".into(),
                 Value::String(congestion_control.clone()),
             );
-            m.insert("udp_relay_mode".into(), Value::String(udp_relay_mode.clone()));
+            m.insert(
+                "udp_relay_mode".into(),
+                Value::String(udp_relay_mode.clone()),
+            );
             if *zero_rtt {
                 m.insert("zero_rtt_handshake".into(), Value::Bool(true));
             }
@@ -1576,7 +1777,10 @@ fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, Expor
                 VlessPacketEncoding::Xudp => "xudp",
                 VlessPacketEncoding::PacketAddr => "packetaddr",
             };
-            m.insert("packet_encoding".into(), Value::String(packet_encoding.into()));
+            m.insert(
+                "packet_encoding".into(),
+                Value::String(packet_encoding.into()),
+            );
             if let Some(fl) = flow {
                 m.insert("flow".into(), Value::String(fl.clone()));
             }
@@ -1619,7 +1823,10 @@ fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, Expor
             if let Some(v6) = local_ipv6 {
                 local_addrs.push(v6.clone());
             }
-            m.insert("local_address".into(), serde_json::to_value(local_addrs).unwrap());
+            m.insert(
+                "local_address".into(),
+                serde_json::to_value(local_addrs).unwrap(),
+            );
             if !allowed_ips.is_empty() {
                 m.insert(
                     "allowed_ips".into(),
@@ -1709,10 +1916,7 @@ fn export_singbox_node(node: &OutboundNode, index: usize) -> Result<Value, Expor
                 tm.insert("alpn".into(), serde_json::to_value(&tls.alpn).unwrap());
             }
             if let Some(fp) = &tls.utls_fingerprint {
-                tm.insert(
-                    "utls".into(),
-                    json!({"enabled": true, "fingerprint": fp}),
-                );
+                tm.insert("utls".into(), json!({"enabled": true, "fingerprint": fp}));
             }
             if let Some(reality) = &tls.reality {
                 if reality.spider_x.is_some() {
@@ -1812,7 +2016,11 @@ fn export_singbox_transport(
                 json!({ "type": "grpc", "service_name": service_name }),
             ))
         }
-        TransportOpts::HttpUpgrade { path, host, headers } => {
+        TransportOpts::HttpUpgrade {
+            path,
+            host,
+            headers,
+        } => {
             let mut m = Map::new();
             m.insert("type".into(), Value::String("httpupgrade".into()));
             m.insert("path".into(), Value::String(path.clone()));
@@ -1890,10 +2098,7 @@ fn export_singbox_rule(rule: &RuleSpec, index: usize) -> Result<Value, ExportErr
             if let Ok(single) = rule.payload.parse::<u16>() {
                 m.insert("port".into(), json!([single]));
             } else {
-                m.insert(
-                    "port_range".into(),
-                    json!([rule.payload.replace('-', ":")]),
-                );
+                m.insert("port_range".into(), json!([rule.payload.replace('-', ":")]));
             }
         }
         RuleType::SrcPort => {
@@ -1996,7 +2201,10 @@ mod tests {
         for (utls, expected) in [
             (json!({"enabled": true}), Some("chrome")),
             (json!({"enabled": true, "fingerprint": ""}), Some("chrome")),
-            (json!({"enabled": true, "fingerprint": "firefox"}), Some("firefox")),
+            (
+                json!({"enabled": true, "fingerprint": "firefox"}),
+                Some("firefox"),
+            ),
             (json!({"enabled": false, "fingerprint": "firefox"}), None),
             (json!({"fingerprint": "firefox"}), None),
         ] {
@@ -2056,16 +2264,21 @@ mod tests {
             "type": "shadowsocks", "tag": "ss-edge", "server": "192.0.2.10", "server_port": 443,
             "method": "aes-128-gcm", "password": "ss-fixture-password", "network": "tcp", "detour": "stls-edge"
         });
-        let profile = import_singbox_json(&json!({"outbounds": [ss, shadowtls.clone()]}).to_string()).unwrap();
+        let profile =
+            import_singbox_json(&json!({"outbounds": [ss, shadowtls.clone()]}).to_string())
+                .unwrap();
         let node = profile.find_node("stls-edge").unwrap();
         assert_eq!(node.kind(), ProtocolKind::ShadowTls);
         assert_eq!(node.engine_tier(), EngineTier::RustNative);
         assert!(!node.udp);
-        assert_eq!(node.settings, OutboundSettings::ShadowTls {
-            version: 3,
-            password: "stls-fixture-password".into(),
-            handshake_sni: "handshake.example.org".into(),
-        });
+        assert_eq!(
+            node.settings,
+            OutboundSettings::ShadowTls {
+                version: 3,
+                password: "stls-fixture-password".into(),
+                handshake_sni: "handshake.example.org".into(),
+            }
+        );
         let tls = node.tls.as_ref().unwrap();
         assert!(tls.enabled);
         assert!(!tls.skip_cert_verify);
@@ -2088,11 +2301,14 @@ mod tests {
         outbound["server"] = json!("edge.example.org");
         outbound["version"] = json!(2);
         outbound["tls"] = json!({"enabled": true, "alpn": "h2"});
-        let profile = import_singbox_json(&json!({"outbounds": [outbound.clone()]}).to_string()).unwrap();
+        let profile =
+            import_singbox_json(&json!({"outbounds": [outbound.clone()]}).to_string()).unwrap();
         let node = profile.find_node("stls-edge").unwrap();
         assert_eq!(node.engine_tier(), EngineTier::RustNative);
-        assert!(matches!(&node.settings, OutboundSettings::ShadowTls { version: 2, handshake_sni, .. }
-            if handshake_sni == "edge.example.org"));
+        assert!(
+            matches!(&node.settings, OutboundSettings::ShadowTls { version: 2, handshake_sni, .. }
+            if handshake_sni == "edge.example.org")
+        );
         assert_eq!(node.tls.as_ref().unwrap().alpn, ["h2"]);
         let encoded = export_singbox_json(&profile).unwrap();
         assert_eq!(import_singbox_json(&encoded).unwrap(), profile);
@@ -2103,8 +2319,10 @@ mod tests {
         let profile = import_singbox_json(&json!({"outbounds": [outbound]}).to_string()).unwrap();
         let node = profile.find_node("stls-edge").unwrap();
         assert_eq!(node.engine_tier(), EngineTier::RustNative);
-        assert!(matches!(&node.settings, OutboundSettings::ShadowTls { version: 1, password, .. }
-            if password.is_empty()));
+        assert!(
+            matches!(&node.settings, OutboundSettings::ShadowTls { version: 1, password, .. }
+            if password.is_empty())
+        );
         let encoded = export_singbox_json(&profile).unwrap();
         assert_eq!(import_singbox_json(&encoded).unwrap(), profile);
     }
@@ -2116,26 +2334,41 @@ mod tests {
             (json!({}), "outbounds[0].tls"),
             (json!({"enabled": false}), "outbounds[0].tls"),
             (json!({"enabled": true}), "outbounds[0].tls.server_name"),
-            (json!({"enabled": true, "server_name": "bad name"}), "outbounds[0].tls.server_name"),
-            (json!({"enabled": true, "insecure": true}), "outbounds[0].tls.insecure"),
+            (
+                json!({"enabled": true, "server_name": "bad name"}),
+                "outbounds[0].tls.server_name",
+            ),
+            (
+                json!({"enabled": true, "insecure": true}),
+                "outbounds[0].tls.insecure",
+            ),
         ] {
             let mut outbound = shadowtls_singbox_outbound();
             outbound["tls"] = tls;
-            let err = import_singbox_json(&json!({"outbounds": [outbound]}).to_string()).unwrap_err();
+            let err =
+                import_singbox_json(&json!({"outbounds": [outbound]}).to_string()).unwrap_err();
             assert_eq!(err.path, path);
             assert!(!err.to_string().contains("stls-fixture-password"));
         }
-        for opt in ["utls", "ech", "reality", "disable_sni", "stls-fixture-password"] {
+        for opt in [
+            "utls",
+            "ech",
+            "reality",
+            "disable_sni",
+            "stls-fixture-password",
+        ] {
             let mut outbound = shadowtls_singbox_outbound();
             outbound["tls"][opt] = json!(false);
-            let err = import_singbox_json(&json!({"outbounds": [outbound]}).to_string()).unwrap_err();
+            let err =
+                import_singbox_json(&json!({"outbounds": [outbound]}).to_string()).unwrap_err();
             assert_eq!(err.path, "outbounds[0].tls");
             assert!(!err.to_string().contains("stls-fixture-password"));
         }
         for network in ["udp", "tcp_and_udp", "tcp"] {
             let mut outbound = shadowtls_singbox_outbound();
             outbound["network"] = json!(network);
-            let err = import_singbox_json(&json!({"outbounds": [outbound]}).to_string()).unwrap_err();
+            let err =
+                import_singbox_json(&json!({"outbounds": [outbound]}).to_string()).unwrap_err();
             assert_eq!(err.path, "outbounds[0].network");
         }
         let ss = json!({
@@ -2149,7 +2382,9 @@ mod tests {
 
     #[test]
     fn shadowtls_singbox_export_rejects_udp_insecure_or_conflicting_tls() {
-        let profile = import_singbox_json(&json!({"outbounds": [shadowtls_singbox_outbound()]}).to_string()).unwrap();
+        let profile =
+            import_singbox_json(&json!({"outbounds": [shadowtls_singbox_outbound()]}).to_string())
+                .unwrap();
         let mut edited = profile.clone();
         edited.nodes[3].udp = true;
         assert_eq!(edited.nodes[3].engine_tier(), EngineTier::BridgeProvider);
@@ -2464,7 +2699,10 @@ proxies:
         assert!(node.udp);
         assert_eq!(
             node.tls,
-            Some(TlsOpts { enabled: true, ..Default::default() })
+            Some(TlsOpts {
+                enabled: true,
+                ..Default::default()
+            })
         );
 
         outbound["congestion_control"] = json!("new_reno");
@@ -2474,8 +2712,7 @@ proxies:
         outbound["tls"] = json!({
             "enabled": true, "server_name": "edge.example", "alpn": ["h3"], "insecure": true
         });
-        let original =
-            import_singbox_json(&json!({"outbounds": [&outbound]}).to_string()).unwrap();
+        let original = import_singbox_json(&json!({"outbounds": [&outbound]}).to_string()).unwrap();
         let yaml = export_clash_yaml(&original).unwrap();
         let doc: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
         let proxy = &doc["proxies"][0];
@@ -2515,8 +2752,8 @@ proxies:
         for field in ["uuid", "password", "tls"] {
             let mut candidate = outbound.clone();
             candidate.as_object_mut().unwrap().remove(field);
-            let err = import_singbox_json(&json!({"outbounds": [candidate]}).to_string())
-                .unwrap_err();
+            let err =
+                import_singbox_json(&json!({"outbounds": [candidate]}).to_string()).unwrap_err();
             assert_eq!(err.path, format!("outbounds[0].{field}"));
         }
         for (field, value, path) in [
@@ -2529,8 +2766,8 @@ proxies:
         ] {
             let mut candidate = outbound.clone();
             candidate[field] = value;
-            let err = import_singbox_json(&json!({"outbounds": [candidate]}).to_string())
-                .unwrap_err();
+            let err =
+                import_singbox_json(&json!({"outbounds": [candidate]}).to_string()).unwrap_err();
             assert_eq!(err.path, path, "{field}");
         }
     }
@@ -2541,7 +2778,13 @@ proxies:
         for field in ["version", "uuid", "password", "token", "tls"] {
             let mut profile = original.clone();
             let node = profile.nodes.last_mut().unwrap();
-            let OutboundSettings::Tuic { version, uuid, password, token, .. } = &mut node.settings
+            let OutboundSettings::Tuic {
+                version,
+                uuid,
+                password,
+                token,
+                ..
+            } = &mut node.settings
             else {
                 unreachable!();
             };
@@ -2577,9 +2820,15 @@ proxies:
         ));
         let exported = export_clash_yaml(&profile).unwrap();
         assert_eq!(import_clash_yaml(&exported).unwrap(), profile);
-        assert_eq!(export_singbox_json(&profile).unwrap_err().path, "nodes[3].version");
+        assert_eq!(
+            export_singbox_json(&profile).unwrap_err().path,
+            "nodes[3].version"
+        );
         for mode in ["native", "quic"] {
-            let input = yaml.replace("token: legacy-fixture", &format!("token: legacy-fixture, udp: true, udp-relay-mode: {mode}"));
+            let input = yaml.replace(
+                "token: legacy-fixture",
+                &format!("token: legacy-fixture, udp: true, udp-relay-mode: {mode}"),
+            );
             let profile = import_clash_yaml(&input).unwrap();
             let node = profile.find_node("edge").unwrap();
             assert!(node.udp);
@@ -2741,8 +2990,8 @@ proxies:
         ] {
             let mut candidate = outbound.clone();
             candidate[field] = value;
-            let err = import_singbox_json(&json!({"outbounds": [candidate]}).to_string())
-                .unwrap_err();
+            let err =
+                import_singbox_json(&json!({"outbounds": [candidate]}).to_string()).unwrap_err();
             assert_eq!(err.path, path);
             assert_eq!(err.reason, reason);
         }
@@ -3008,5 +3257,103 @@ FINAL, REJECT
         assert!(!exp_sb_err.to_string().contains(secret));
         let exp_clash_err = export_clash_yaml(&bad_trojan).unwrap_err();
         assert!(!exp_clash_err.to_string().contains(secret));
+    }
+
+    #[test]
+    fn imports_singbox_inline_local_remote_rule_sets_and_rejects_srs() {
+        let doc = json!({
+            "outbounds": [
+                {"type": "socks", "tag": "proxy", "server": "127.0.0.1", "server_port": 1080}
+            ],
+            "route": {
+                "rule_set": [
+                    {
+                        "tag": "ads",
+                        "type": "inline",
+                        "rules": [
+                            {
+                                "domain": "ad.exact.test",
+                                "domain_suffix": [".ads.test", "tracker.test"],
+                                "domain_keyword": "telemetry",
+                                "domain_regex": "^ad-[0-9]{1,2}\\.test$"
+                            },
+                            {
+                                "ip_cidr": ["192.0.2.0/24", "2001:db8::/32"]
+                            }
+                        ]
+                    },
+                    {
+                        "tag": "corp",
+                        "type": "local",
+                        "format": "source",
+                        "path": "rules/corp.json"
+                    },
+                    {
+                        "tag": "cn-remote",
+                        "type": "remote",
+                        "format": "source",
+                        "url": "https://example.org/cn.json",
+                        "download_detour": "DIRECT",
+                        "update_interval": "24h"
+                    }
+                ],
+                "rules": [
+                    {"rule_set": "ads", "action": "reject"},
+                    {"rule_set": ["corp", "cn-remote"], "outbound": "proxy", "no_resolve": true}
+                ],
+                "final": "DIRECT"
+            }
+        });
+        let profile = import_singbox_json(&doc.to_string()).unwrap();
+        let ads = profile.rule_providers.get("ads").unwrap();
+        assert_eq!(ads.behavior, RuleSetBehavior::Classical);
+        assert_eq!(
+            ads.payload,
+            vec![
+                "DOMAIN,ad.exact.test",
+                "DOMAIN-SUFFIX,ads.test",
+                "DOMAIN-SUFFIX,tracker.test",
+                "DOMAIN-KEYWORD,telemetry",
+                "DOMAIN-REGEX,^ad-[0-9]{1,2}\\.test$",
+                "IP-CIDR,192.0.2.0/24",
+                "IP-CIDR6,2001:db8::/32",
+            ]
+        );
+        assert_eq!(
+            profile.rule_providers.get("corp").unwrap().path.as_deref(),
+            Some("rules/corp.json")
+        );
+        assert_eq!(
+            profile
+                .rule_providers
+                .get("cn-remote")
+                .unwrap()
+                .url
+                .as_deref(),
+            Some("https://example.org/cn.json")
+        );
+        assert_eq!(
+            profile
+                .rules
+                .iter()
+                .map(RuleSpec::to_clash_line)
+                .collect::<Vec<_>>(),
+            vec![
+                "RULE-SET,ads,REJECT",
+                "RULE-SET,corp,proxy,no-resolve",
+                "RULE-SET,cn-remote,proxy,no-resolve",
+                "MATCH,DIRECT",
+            ]
+        );
+
+        for bad_rs in [
+            json!({"tag": "b1", "type": "local", "format": "binary", "path": "rules/ads.srs"}),
+            json!({"tag": "b2", "type": "local", "path": "rules/ads.srs"}),
+            json!({"tag": "b3", "type": "remote", "url": "https://example.org/ads.srs"}),
+        ] {
+            let bad_doc = json!({"route": {"rule_set": [bad_rs]}});
+            let err = import_singbox_json(&bad_doc.to_string()).unwrap_err();
+            assert!(err.reason.contains("srs"), "unexpected error: {err}");
+        }
     }
 }

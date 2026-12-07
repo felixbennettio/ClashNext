@@ -29,6 +29,17 @@ android {
         }
     }
 
+    buildTypes.getByName("debug").applicationIdSuffix = ".debug"
+    providers.environmentVariable("CN_ANDROID_CI_KEYSTORE").orNull?.let { keystore ->
+        signingConfigs.getByName("debug") {
+            storeFile = file(keystore)
+            storeType = "PKCS12"
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     buildFeatures {
         compose = true
     }

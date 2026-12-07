@@ -1,0 +1,5 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <instrumentation android:name="zone.routeforge.clashnext.android.TrafficInstrumentation"
+        android:targetPackage="zone.routeforge.clashnext.android.debug.test" />
+</manifest>

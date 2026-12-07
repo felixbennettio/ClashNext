@@ -1,20 +1,25 @@
-"""Drive only the disposable Actions emulator using a synthetic profile."""
+"""Exercise the installed app, DocumentsUI and Android's VPN consent dialog on API 35."""
 import base64
+import io
 import re
+import socket
 import subprocess
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-PACKAGE = 'zone.routeforge.clashnext.android'
+from PIL import Image
+
+NAMESPACE = 'zone.routeforge.clashnext.android'
+PACKAGE = NAMESPACE + '.debug'
 APK = 'apps/android/app/build/outputs/apk/debug/app-debug.apk'
-NAME = 'inspector-smoke.yaml'
+OUTPUT = Path('android-artifacts')
 FIXTURE = """proxies:
-  - {name: edge, type: http, server: example.org, port: 443}
+  - {name: edge, type: http, server: 127.0.0.1, port: 9}
 proxy-groups:
-  - {name: A, type: select, proxies: [edge]}
+  - {name: A, type: select, proxies: [REJECT, DIRECT, edge]}
   - {name: B, type: select, proxies: [A]}
-rules: ['DOMAIN,example.org,A', 'DOMAIN-SUFFIX,example.net,B', 'MATCH,DIRECT']
+rules: ['IP-CIDR,10.0.2.2/32,A,no-resolve', 'DOMAIN,example.org,B', 'MATCH,REJECT']
 """
 
 
@@ -23,23 +28,27 @@ def adb(*args):
 
 
 def tree():
-    adb('shell', 'uiautomator', 'dump', '/data/local/tmp/inspector.xml')
-    return ET.fromstring(adb('exec-out', 'cat', '/data/local/tmp/inspector.xml'))
+    result = adb('shell', 'uiautomator', 'dump', '/data/local/tmp/inspector.xml')
+    if 'dumped' not in result:
+        return []
+    return list(ET.fromstring(adb('exec-out', 'cat', '/data/local/tmp/inspector.xml')).iter('node'))
 
 
-def labels(node):
-    return ' '.join(node.get(key, '') for key in ('text', 'content-desc')).strip()
+def label(node):
+    return node.get('text') or node.get('content-desc', '')
 
 
-def wait_node(predicate, description, timeout=30):
-    deadline = time.monotonic() + timeout
+def wait(predicate, description, scroll=False):
+    deadline = time.monotonic() + 35
     while time.monotonic() < deadline:
-        root = tree()
-        for node in root.iter('node'):
+        nodes = tree()
+        for node in nodes:
             if predicate(node):
                 return node
-        time.sleep(0.4)
-    raise RuntimeError(f'UI did not show {description}')
+        if scroll and nodes:
+            adb('shell', 'input', 'swipe', '510', '1850', '510', '850', '300')
+        time.sleep(.3)
+    raise RuntimeError('Missing ' + description)
 
 
 def tap(node):
@@ -47,33 +56,129 @@ def tap(node):
     adb('shell', 'input', 'tap', str((x0+x1)//2), str((y0+y1)//2))
 
 
+def app(text, scroll=False):
+    return wait(lambda n: n.get('package') == PACKAGE and text in label(n), text, scroll)
+
+
+def click(text, scroll=False):
+    tap(wait(lambda n: n.get('package') == PACKAGE and label(n) == text, text, scroll))
+
+
+def publish(content, candidate):
+    setup = adb('shell', 'am', 'instrument', '-w', '-r', '-e', 'fixture',
+                base64.b64encode(content.encode()).decode(), '-e', 'candidate', str(candidate),
+                PACKAGE + '.test/' + NAMESPACE + '.FixtureInstrumentation')
+    if 'INSTRUMENTATION_RESULT: fixture=published' not in setup or 'INSTRUMENTATION_CODE: -1' not in setup:
+        raise RuntimeError('Fixture instrumentation failed: ' + setup)
+
+
+def choose(button, filename):
+    click(button)
+    wait(lambda n: 'documentsui' in n.get('package', ''), 'system document picker')
+    if not any(label(n) == filename for n in tree()):
+        tap(wait(lambda n: 'show roots' in label(n).lower() or 'navigation drawer' in label(n).lower(), 'storage locations'))
+        tap(wait(lambda n: label(n) == 'Downloads', 'Downloads location'))
+    tap(wait(lambda n: label(n) == filename, 'synthetic profile'))
+
+
+def capture(theme, screen):
+    dark = theme == 'dark'
+    adb('shell', 'cmd', 'uimode', 'night', 'yes' if dark else 'no')
+    app('OFFLINE ·' if screen == 'profile' else 'LIVE ·')
+    colors = [(13, 16, 21), (21, 26, 34)] if dark else [(247, 248, 250), (255, 255, 255)]
+    for _ in range(10):
+        png = subprocess.check_output(['adb', '-e', 'exec-out', 'screencap', '-p'], timeout=30)
+        with Image.open(io.BytesIO(png)) as image:
+            histogram = dict((rgb, count) for count, rgb in image.convert('RGB').getcolors(image.width * image.height))
+        if all(histogram.get(rgb, 0) > 10000 for rgb in colors):
+            (OUTPUT / f'{screen}-{theme}.png').write_bytes(png)
+            return
+        time.sleep(.5)
+    raise RuntimeError(f'Missing {theme} instrument surfaces')
+
+
+def consent_button(text):
+    return wait(lambda n: 'vpndialogs' in n.get('package', '') and label(n).lower() == text, 'VPN system ' + text)
+
+
+def roundtrip():
+    with socket.socket() as server:
+        server.bind(('127.0.0.1', 0))
+        server.listen(1)
+        server.settimeout(25)
+        port = str(server.getsockname()[1])
+        with subprocess.Popen(['adb', '-e', 'shell', 'am', 'instrument', '-w', '-r', '-e', 'port', port,
+                               PACKAGE + '.test/' + NAMESPACE + '.TrafficInstrumentation'],
+                              stdout=subprocess.PIPE, text=True) as client:
+            try:
+                peer, _ = server.accept()
+                with peer, peer.makefile('rb') as reader:
+                    peer.settimeout(20)
+                    if reader.readline(128) != b'cn-tun\n':
+                        raise RuntimeError('Missing outbound packet payload')
+                    peer.sendall(b'cn-tun\n')
+                    if reader.readline(128) != b'received\n':
+                        raise RuntimeError('Missing device acknowledgement')
+                    tap(app('10.0.2.2:' + port, scroll=True))
+                    app('Observed trace', scroll=True)
+                    app('Action · direct')
+                    peer.sendall(b'done\n')
+                out, _ = client.communicate(timeout=15)
+                if 'INSTRUMENTATION_RESULT: traffic=roundtrip' not in out or 'INSTRUMENTATION_CODE: -1' not in out:
+                    raise RuntimeError('Traffic instrumentation failed: ' + out)
+            finally:
+                if client.poll() is None:
+                    client.kill()
+
+
 def main():
-    if adb('shell', 'getprop', 'ro.kernel.qemu').strip() != '1':
-        raise RuntimeError('expected an emulator')
+    if adb('shell', 'getprop', 'ro.kernel.qemu').strip() != '1' or adb('shell', 'getprop', 'ro.build.version.sdk').strip() != '35':
+        raise RuntimeError('Expected disposable API 35 emulator')
+    adb('shell', 'wm', 'size', '1080x2400')
+    adb('shell', 'wm', 'density', '360')
     adb('install', '-r', APK)
     adb('install', '-r', '-t', 'apps/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk')
-    setup = adb('shell', 'am', 'instrument', '-w', '-r', '-e', 'fixture',
-                base64.b64encode(FIXTURE.encode()).decode('ascii'),
-                PACKAGE + '.test/' + PACKAGE + '.FixtureInstrumentation')
-    if 'INSTRUMENTATION_RESULT: fixture=published' not in setup or 'INSTRUMENTATION_CODE: -1' not in setup:
-        raise RuntimeError('Downloads fixture was not published: ' + setup)
-    adb('shell', 'am', 'start', '-W', '-n', PACKAGE + '/.MainActivity')
-    tap(wait_node(lambda n: n.get('package') == PACKAGE and 'Open YAML…' in (n.get('text'), n.get('content-desc')), 'Open YAML button'))
-    wait_node(lambda n: 'documentsui' in n.get('package', ''), 'system document picker')
-    if not any(NAME in labels(n) for n in tree().iter('node')):
-        tap(wait_node(lambda n: 'show roots' in labels(n).lower() or 'navigation drawer' in labels(n).lower(), 'storage locations'))
-        tap(wait_node(lambda n: labels(n) == 'Downloads', 'Downloads location'))
-    tap(wait_node(lambda n: NAME == labels(n), 'synthetic profile'))
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        text = ' '.join(labels(n) for n in tree().iter('node') if n.get('package') == PACKAGE)
-        if all(re.search(rf'\b{key}\s*[:=]?\s*{value}\b', text, re.I) for key, value in [('nodes', 1), ('groups', 2), ('rules', 3)]):
-            image = subprocess.check_output(['adb', '-e', 'exec-out', 'screencap', '-p'], timeout=30)
-            Path('android-inspector.png').write_bytes(image)
-            print('Imported synthetic file through document picker: nodes=1 groups=2 rules=3')
-            return
-        time.sleep(0.4)
-    raise RuntimeError('Expected profile counts were not displayed')
+    publish(FIXTURE, 0)
+    publish('mode: global\n' + FIXTURE, 1)
+    adb('shell', 'am', 'start', '-W', '-n', PACKAGE + '/' + NAMESPACE + '.MainActivity')
+    choose('Open profile…', 'inspector-smoke.yaml')
+    wait(lambda n: re.search(r'Nodes\s+1\s+Groups\s+2\s+Rules\s+3', label(n)), 'import counts')
+    capture('light', 'profile')
+    capture('dark', 'profile')
+    choose('Compare profile…', 'instrument-next.yaml')
+    app('Mode rule → global')
+    click('Keep current')
+    click('Connect VPN')
+    tap(consent_button('cancel'))
+    app('VPN permission declined')
+    app('OFFLINE ·')
+    click('Connect VPN')
+    tap(consent_button('ok'))
+    app('LIVE · Authorized VPN')
+    click('Routes')
+    click('Direct')
+    app('Routing mode · direct')
+    click('Rule')
+    app('Routing mode · rule')
+    click('Select member of A', scroll=True)
+    click('DIRECT')
+    app('selected DIRECT')
+    # Reopen at the top of the connection list.
+    click('Status')
+    click('Routes')
+    roundtrip()
+    click('Metrics')
+    app('HTTP(S) probe · Not sampled')
+    app('Exit IP / ASN · Not observed')
+    capture('light', 'metrics')
+    capture('dark', 'metrics')
+    click('Logs')
+    app('group_selected')
+    click('Status')
+    click('Disconnect')
+    app('OFFLINE ·')
+    click('Routes')
+    app('Connect the VPN to inspect')
 
 
 if __name__ == '__main__':

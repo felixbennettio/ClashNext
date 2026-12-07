@@ -363,7 +363,10 @@ pub(crate) fn validate_clash_snell(node: &OutboundNode, path: &str) -> Result<()
         ));
     }
     if *quic && (*version != 5 || !node.udp) {
-        return Err(invalid("udp-mode", "QUIC relay requires version 5 and udp: true"));
+        return Err(invalid(
+            "udp-mode",
+            "QUIC relay requires version 5 and udp: true",
+        ));
     }
     if node.udp && *version < 3 {
         return Err(invalid("udp", "Snell UDP requires version 3 or later"));
@@ -401,7 +404,8 @@ pub fn validate_mieru(node: &OutboundNode, path: &str) -> std::result::Result<()
         transport,
         multiplexing,
         handshake_mode,
-    } = &node.settings else {
+    } = &node.settings
+    else {
         return Err(error(format!("{path}.type"), "expected Mieru node"));
     };
     for (key, value) in [
@@ -415,7 +419,10 @@ pub fn validate_mieru(node: &OutboundNode, path: &str) -> std::result::Result<()
         }
     }
     if (node.port == 0) == port_range.is_empty() {
-        return Err(error(format!("{path}.port"), "specify exactly one of port and port-range"));
+        return Err(error(
+            format!("{path}.port"),
+            "specify exactly one of port and port-range",
+        ));
     }
     if !port_range.is_empty() {
         let parse_port = |s: &str| -> Option<u16> {
@@ -424,24 +431,51 @@ pub fn validate_mieru(node: &OutboundNode, path: &str) -> std::result::Result<()
             }
             s.parse::<u16>().ok().filter(|port| *port > 0)
         };
-        let bounds = port_range.split_once('-')
+        let bounds = port_range
+            .split_once('-')
             .and_then(|(start, end)| Some((parse_port(start)?, parse_port(end)?)));
         if !matches!(bounds, Some((start, end)) if start <= end) {
-            return Err(error(format!("{path}.port-range"), "expected ordered ports in 1..=65535"));
+            return Err(error(
+                format!("{path}.port-range"),
+                "expected ordered ports in 1..=65535",
+            ));
         }
     }
     if transport != "TCP" {
-        return Err(error(format!("{path}.transport"), "Mieru transport must be TCP"));
+        return Err(error(
+            format!("{path}.transport"),
+            "Mieru transport must be TCP",
+        ));
     }
-    if !matches!(multiplexing.as_deref(), None | Some("MULTIPLEXING_DEFAULT" | "MULTIPLEXING_OFF"
-        | "MULTIPLEXING_LOW" | "MULTIPLEXING_MIDDLE" | "MULTIPLEXING_HIGH")) {
-        return Err(error(format!("{path}.multiplexing"), "invalid Mieru multiplexing level"));
+    if !matches!(
+        multiplexing.as_deref(),
+        None | Some(
+            "MULTIPLEXING_DEFAULT"
+                | "MULTIPLEXING_OFF"
+                | "MULTIPLEXING_LOW"
+                | "MULTIPLEXING_MIDDLE"
+                | "MULTIPLEXING_HIGH"
+        )
+    ) {
+        return Err(error(
+            format!("{path}.multiplexing"),
+            "invalid Mieru multiplexing level",
+        ));
     }
-    if !matches!(handshake_mode.as_deref(), None | Some("HANDSHAKE_DEFAULT" | "HANDSHAKE_STANDARD" | "HANDSHAKE_NO_WAIT")) {
-        return Err(error(format!("{path}.handshake-mode"), "invalid Mieru handshake mode"));
+    if !matches!(
+        handshake_mode.as_deref(),
+        None | Some("HANDSHAKE_DEFAULT" | "HANDSHAKE_STANDARD" | "HANDSHAKE_NO_WAIT")
+    ) {
+        return Err(error(
+            format!("{path}.handshake-mode"),
+            "invalid Mieru handshake mode",
+        ));
     }
     if node.tls.is_some() {
-        return Err(error(format!("{path}.tls"), "Mieru does not support TLS options"));
+        return Err(error(
+            format!("{path}.tls"),
+            "Mieru does not support TLS options",
+        ));
     }
     // Mihomo v1.19.15's Mieru constructor does not apply these BasicOption flags.
     if node.tfo || node.mptcp {
@@ -451,22 +485,51 @@ pub fn validate_mieru(node: &OutboundNode, path: &str) -> std::result::Result<()
 }
 
 pub(crate) fn validate_tail_settings(settings: &OutboundSettings, path: &str) -> Result<()> {
-    let OutboundSettings::Tailscale { control_url, hostname, auth_key, exit_node, .. } = settings else {
+    let OutboundSettings::Tailscale {
+        control_url,
+        hostname,
+        auth_key,
+        exit_node,
+        ..
+    } = settings
+    else {
         return Err(error(path, "expected Tailscale settings"));
     };
-    let invalid_url = || error(format!("{path}.control-url"), "expected HTTPS control origin");
+    let invalid_url = || {
+        error(
+            format!("{path}.control-url"),
+            "expected HTTPS control origin",
+        )
+    };
     let url = url::Url::parse(control_url).map_err(|_| invalid_url())?;
-    if url.scheme() != "https" || !url.has_host() || !url.username().is_empty()
-        || url.password().is_some() || url.query().is_some() || url.fragment().is_some()
-        || url.path() != "/" || url.port_or_known_default() == Some(0) {
+    if url.scheme() != "https"
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+        || url.port_or_known_default() == Some(0)
+    {
         return Err(invalid_url());
     }
-    if hostname.is_empty() || hostname.len() > 63 || hostname.starts_with('-') || hostname.ends_with('-')
-        || !hostname.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+    if hostname.is_empty()
+        || hostname.len() > 63
+        || hostname.starts_with('-')
+        || hostname.ends_with('-')
+        || !hostname
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
         return Err(error(format!("{path}.hostname"), "expected DNS label"));
     }
     for (field, value) in [("auth-key", auth_key), ("exit-node", exit_node)] {
-        if value.as_deref().is_some_and(|v| v.is_empty() || v.len() > 4096 || v.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())) {
+        if value.as_deref().is_some_and(|v| {
+            v.is_empty()
+                || v.len() > 4096
+                || v.bytes()
+                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        }) {
             return Err(error(format!("{path}.{field}"), "invalid field value"));
         }
     }
@@ -478,8 +541,12 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
     let kind = f.text("type")?;
     if kind == "tailscale" {
         let settings = OutboundSettings::Tailscale {
-            control_url: f.optional("control-url")?.unwrap_or_else(default_tailscale_control),
-            hostname: f.optional("hostname")?.unwrap_or_else(|| "clashnext".into()),
+            control_url: f
+                .optional("control-url")?
+                .unwrap_or_else(default_tailscale_control),
+            hostname: f
+                .optional("hostname")?
+                .unwrap_or_else(|| "clashnext".into()),
             auth_key: f.optional("auth-key")?,
             exit_node: f.optional("exit-node")?,
             accept_routes: f.optional("accept-routes")?.unwrap_or(false),
@@ -489,8 +556,17 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
         let udp = f.optional("udp")?.unwrap_or(false);
         f.finish()?;
         return Ok(OutboundNode {
-            name, settings, udp, server: String::new(), port: 0, tls: None,
-            tfo: false, mptcp: false, dialer_proxy: None, interface_name: None, routing_mark: None,
+            name,
+            settings,
+            udp,
+            server: String::new(),
+            port: 0,
+            tls: None,
+            tfo: false,
+            mptcp: false,
+            dialer_proxy: None,
+            interface_name: None,
+            routing_mark: None,
         });
     }
     let settings = match kind.as_str() {
@@ -555,7 +631,12 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
                 quic: match f.optional::<String>("udp-mode")?.as_deref() {
                     None | Some("over-tcp") => false,
                     Some("quic") => true,
-                    _ => return Err(error(format!("{}.udp-mode", f.path), "expected over-tcp or quic")),
+                    _ => {
+                        return Err(error(
+                            format!("{}.udp-mode", f.path),
+                            "expected over-tcp or quic",
+                        ))
+                    }
                 },
                 version,
                 obfs,
@@ -585,9 +666,16 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
             let legacy_xudp = f.optional::<bool>("xudp")?.unwrap_or(false);
             let packet_encoding = match f.optional::<String>("packet-encoding")?.as_deref() {
                 Some("packetaddr" | "packet") => VlessPacketEncoding::PacketAddr,
-                None | Some("" | "xudp") if legacy_packet_addr && !legacy_xudp => VlessPacketEncoding::PacketAddr,
+                None | Some("" | "xudp") if legacy_packet_addr && !legacy_xudp => {
+                    VlessPacketEncoding::PacketAddr
+                }
                 None | Some("" | "xudp") => VlessPacketEncoding::Xudp,
-                Some(_) => return Err(error(format!("{}.packet-encoding", f.path), "unsupported VLESS packet encoding")),
+                Some(_) => {
+                    return Err(error(
+                        format!("{}.packet-encoding", f.path),
+                        "unsupported VLESS packet encoding",
+                    ))
+                }
             };
             OutboundSettings::Vless {
                 uuid: f.text("uuid")?,
@@ -595,7 +683,7 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
                 packet_encoding,
                 transport: transport(&mut f)?,
             }
-        },
+        }
         "wireguard" => OutboundSettings::WireGuard {
             private_key: f.text("private-key")?,
             peer_public_key: f.text("public-key")?,
@@ -648,13 +736,32 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
         }
         "hysteria" => {
             for key in ["protocol", "obfs-protocol"] {
-                if f.optional::<String>(key)?.is_some_and(|network| network != "udp") {
-                    return Err(error(format!("{}.{key}", f.path), "Hysteria 1 requires UDP as its QUIC transport"));
+                if f.optional::<String>(key)?
+                    .is_some_and(|network| network != "udp")
+                {
+                    return Err(error(
+                        format!("{}.{key}", f.path),
+                        "Hysteria 1 requires UDP as its QUIC transport",
+                    ));
                 }
             }
-            for key in ["fast-open", "fingerprint", "certificate", "private-key", "ech-opts", "up-speed", "down-speed", "recv-window-conn", "recv-window", "disable-mtu-discovery"] {
+            for key in [
+                "fast-open",
+                "fingerprint",
+                "certificate",
+                "private-key",
+                "ech-opts",
+                "up-speed",
+                "down-speed",
+                "recv-window-conn",
+                "recv-window",
+                "disable-mtu-discovery",
+            ] {
                 if f.optional::<Value>(key)?.is_some() {
-                    return Err(error(format!("{}.{key}", f.path), "unsupported Hysteria 1 option"));
+                    return Err(error(
+                        format!("{}.{key}", f.path),
+                        "unsupported Hysteria 1 option",
+                    ));
                 }
             }
             let auth_str = f.optional::<String>("auth-str")?;
@@ -708,8 +815,13 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
                 if token.trim().is_empty() || token.len() > 4096 {
                     return Err(error(format!("{}.token", f.path), "invalid TUIC v4 token"));
                 }
-                if f.optional::<String>("uuid")?.is_some() || f.optional::<String>("password")?.is_some() {
-                    return Err(error(format!("{}.token", f.path), "TUIC v4 token conflicts with v5 credentials"));
+                if f.optional::<String>("uuid")?.is_some()
+                    || f.optional::<String>("password")?.is_some()
+                {
+                    return Err(error(
+                        format!("{}.token", f.path),
+                        "TUIC v4 token conflicts with v5 credentials",
+                    ));
                 }
                 (4, None, None)
             } else {
@@ -749,10 +861,17 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
                 return Err(error(format!("{}.uuid", f.path), "invalid Juicity UUID"));
             }
             let password = f.text("password")?;
-            let congestion_control: String = f.optional("congestion-controller")?
+            let congestion_control: String = f
+                .optional("congestion-controller")?
                 .unwrap_or_else(|| "bbr".into());
-            if !matches!(congestion_control.as_str(), "bbr" | "cubic" | "new_reno" | "new-reno") {
-                return Err(error(format!("{}.congestion-controller", f.path), "unsupported Juicity congestion controller"));
+            if !matches!(
+                congestion_control.as_str(),
+                "bbr" | "cubic" | "new_reno" | "new-reno"
+            ) {
+                return Err(error(
+                    format!("{}.congestion-controller", f.path),
+                    "unsupported Juicity congestion controller",
+                ));
             }
             OutboundSettings::Juicity {
                 uuid,
@@ -792,7 +911,10 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
         "juicity" => {
             let tls = tls(&mut f, true)?;
             if tls.as_ref().is_some_and(|tls| tls.skip_cert_verify) {
-                return Err(error(format!("{}.skip-cert-verify", f.path), "Juicity requires TLS certificate verification"));
+                return Err(error(
+                    format!("{}.skip-cert-verify", f.path),
+                    "Juicity requires TLS certificate verification",
+                ));
             }
             tls
         }
@@ -800,9 +922,13 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
         "http" | "socks5" | "vmess" | "vless" => tls(&mut f, false)?,
         _ => None,
     };
-    let port = if matches!(&settings, OutboundSettings::Mieru { port_range, .. } if !port_range.is_empty()) {
+    let port = if matches!(&settings, OutboundSettings::Mieru { port_range, .. } if !port_range.is_empty())
+    {
         if f.optional::<u16>("port")?.is_some() {
-            return Err(error(format!("{}.port", f.path), "conflicts with port-range"));
+            return Err(error(
+                format!("{}.port", f.path),
+                "conflicts with port-range",
+            ));
         }
         0
     } else {
@@ -814,8 +940,9 @@ fn node(mut f: Fields) -> Result<OutboundNode> {
     };
     let server = f.text("server")?;
     let tuic_v4 = matches!(&settings, OutboundSettings::Tuic { version: 4, .. });
-    let udp = f.optional("udp")?.unwrap_or(!tuic_v4
-        && matches!(kind.as_str(), "hysteria2" | "tuic" | "masque" | "juicity"));
+    let udp = f.optional("udp")?.unwrap_or(
+        !tuic_v4 && matches!(kind.as_str(), "hysteria2" | "tuic" | "masque" | "juicity"),
+    );
     if kind == "ssh" && udp {
         return Err(error(format!("{}.udp", f.path), "SSH supports only TCP"));
     }
@@ -904,6 +1031,102 @@ fn rule(line: &str, path: &str) -> Result<RuleSpec> {
         payload: payload.into(),
         target: target.into(),
         no_resolve,
+    })
+}
+
+pub(crate) fn has_mrs_extension(raw: &str) -> bool {
+    raw.split(['?', '#'])
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .to_ascii_lowercase()
+        .ends_with(".mrs")
+}
+
+fn rule_provider(mut f: Fields) -> Result<RuleProviderSpec> {
+    if let Some(kind) = f.optional::<String>("type")? {
+        if !matches!(
+            kind.trim().to_ascii_lowercase().as_str(),
+            "http" | "file" | "inline"
+        ) {
+            return Err(error(
+                format!("{}.type", f.path),
+                "unsupported rule-provider type",
+            ));
+        }
+    }
+    let behavior_raw = f.text("behavior")?;
+    let behavior = match behavior_raw.trim().to_ascii_lowercase().as_str() {
+        "domain" => RuleSetBehavior::Domain,
+        "ipcidr" => RuleSetBehavior::Ipcidr,
+        "classical" => RuleSetBehavior::Classical,
+        _ => {
+            return Err(error(
+                format!("{}.behavior", f.path),
+                "unsupported rule-provider behavior",
+            ))
+        }
+    };
+    let format = match f.optional::<String>("format")? {
+        None => String::new(),
+        Some(fmt) => {
+            let lower = fmt.trim().to_ascii_lowercase();
+            match lower.as_str() {
+                "yaml" | "text" => lower,
+                "mrs" => {
+                    return Err(error(
+                        format!("{}.format", f.path),
+                        "binary mrs rule-provider format is unsupported",
+                    ))
+                }
+                _ => {
+                    return Err(error(
+                        format!("{}.format", f.path),
+                        "unsupported rule-provider format",
+                    ))
+                }
+            }
+        }
+    };
+    let path = match f.optional::<String>("path")? {
+        None => None,
+        Some(p) => {
+            if p.trim().is_empty() {
+                return Err(error(format!("{}.path", f.path), "must not be blank"));
+            }
+            if has_mrs_extension(&p) {
+                return Err(error(
+                    format!("{}.path", f.path),
+                    "binary mrs rule-provider format is unsupported",
+                ));
+            }
+            Some(p)
+        }
+    };
+    let url = match f.optional::<String>("url")? {
+        None => None,
+        Some(u) => {
+            if u.trim().is_empty() {
+                return Err(error(format!("{}.url", f.path), "must not be blank"));
+            }
+            if has_mrs_extension(&u) {
+                return Err(error(
+                    format!("{}.url", f.path),
+                    "binary mrs rule-provider format is unsupported",
+                ));
+            }
+            Some(u)
+        }
+    };
+    let payload: Vec<String> = f.optional("payload")?.unwrap_or_default();
+    let _ = f.optional::<u64>("interval")?;
+    f.finish()?;
+    Ok(RuleProviderSpec {
+        behavior,
+        format,
+        path,
+        url,
+        payload,
     })
 }
 
@@ -1007,6 +1230,24 @@ pub(crate) fn import_mapping(map: Mapping) -> Result<IrProfile> {
             let id = names.len();
             if names.insert(name, id).is_some() {
                 return Err(error(format!("{path}.name"), "duplicate or reserved name"));
+            }
+        }
+    }
+    if let Some(providers_map) = root.optional::<Mapping>("rule-providers")? {
+        for (raw_name, raw_val) in providers_map {
+            let Some(name) = raw_name.as_str().filter(|s| !s.trim().is_empty()) else {
+                return Err(error("rule-providers", "invalid rule-provider name"));
+            };
+            let p_path = format!("rule-providers.{name}");
+            let Value::Mapping(pmap) = raw_val else {
+                return Err(error(&p_path, "expected rule-provider mapping"));
+            };
+            let spec = rule_provider(Fields {
+                path: p_path.clone(),
+                map: pmap,
+            })?;
+            if p.rule_providers.insert(name.to_owned(), spec).is_some() {
+                return Err(error(p_path, "duplicate rule-provider name"));
             }
         }
     }

@@ -586,8 +586,12 @@ impl OutboundNode {
     pub fn kind(&self) -> ProtocolKind {
         match &self.settings {
             OutboundSettings::Direct => ProtocolKind::Direct,
-            OutboundSettings::Reject { drop_silently: false } => ProtocolKind::Reject,
-            OutboundSettings::Reject { drop_silently: true } => ProtocolKind::RejectDrop,
+            OutboundSettings::Reject {
+                drop_silently: false,
+            } => ProtocolKind::Reject,
+            OutboundSettings::Reject {
+                drop_silently: true,
+            } => ProtocolKind::RejectDrop,
             OutboundSettings::Http { .. } => ProtocolKind::Http,
             OutboundSettings::Socks { version: 4, .. } => ProtocolKind::Socks4,
             OutboundSettings::Socks4a { .. } => ProtocolKind::Socks4a,
@@ -608,7 +612,9 @@ impl OutboundNode {
             OutboundSettings::Juicity { .. } => ProtocolKind::Juicity,
             OutboundSettings::Masque { .. } => ProtocolKind::Masque,
             OutboundSettings::Ssh { .. } => ProtocolKind::Ssh,
-            OutboundSettings::WireGuard { amnezia: Some(_), .. } => ProtocolKind::AmneziaWg,
+            OutboundSettings::WireGuard {
+                amnezia: Some(_), ..
+            } => ProtocolKind::AmneziaWg,
             OutboundSettings::WireGuard { amnezia: None, .. } => ProtocolKind::WireGuard,
             OutboundSettings::Tailscale { .. } => ProtocolKind::Tailscale,
         }
@@ -670,26 +676,42 @@ impl OutboundNode {
             | OutboundSettings::AnyTls { .. }
             | OutboundSettings::WireGuard { .. }
             | OutboundSettings::Tailscale { .. } => EngineTier::RustNative,
-            OutboundSettings::NaiveProxy { .. } if self.validate_naive().is_ok() => EngineTier::RustNative,
-            OutboundSettings::Masque { connect_ip, .. } if *connect_ip || self.udp => EngineTier::RustNative,
+            OutboundSettings::NaiveProxy { .. } if self.validate_naive().is_ok() => {
+                EngineTier::RustNative
+            }
+            OutboundSettings::Masque { connect_ip, .. } if *connect_ip || self.udp => {
+                EngineTier::RustNative
+            }
             OutboundSettings::Shadowsocks { plugin: None, .. } => EngineTier::RustNative,
-            OutboundSettings::ShadowTls { version: 1..=3, .. } if !self.udp => EngineTier::RustNative,
-            OutboundSettings::Hysteria { .. } if self.dialer_proxy.is_none() => EngineTier::RustNative,
-            OutboundSettings::Tuic { version: 4, .. } if self.dialer_proxy.is_none() => EngineTier::RustNative,
+            OutboundSettings::ShadowTls { version: 1..=3, .. } if !self.udp => {
+                EngineTier::RustNative
+            }
+            OutboundSettings::Hysteria { .. } if self.dialer_proxy.is_none() => {
+                EngineTier::RustNative
+            }
+            OutboundSettings::Tuic { version: 4, .. } if self.dialer_proxy.is_none() => {
+                EngineTier::RustNative
+            }
             OutboundSettings::Shadowsocks {
                 plugin: Some(plugin),
                 plugin_opts,
                 ..
             } if plugin == SHADOWTLS_PLUGIN
                 && !self.udp
-                && matches!(plugin_opts.get("version").map(String::as_str), Some("2" | "3")) =>
+                && matches!(
+                    plugin_opts.get("version").map(String::as_str),
+                    Some("2" | "3")
+                ) =>
             {
                 EngineTier::RustNative
             }
             OutboundSettings::Vless { transport, .. }
             | OutboundSettings::Vmess { transport, .. } => match transport {
                 TransportOpts::Xhttp { mode, .. }
-                    if !matches!(mode.as_str(), "auto" | "stream-one" | "stream-up" | "packet-up") =>
+                    if !matches!(
+                        mode.as_str(),
+                        "auto" | "stream-one" | "stream-up" | "packet-up"
+                    ) =>
                 {
                     EngineTier::BridgeProvider
                 }
@@ -794,6 +816,27 @@ impl RuleSpec {
             }
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleSetBehavior {
+    Domain,
+    Ipcidr,
+    Classical,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleProviderSpec {
+    pub behavior: RuleSetBehavior,
+    #[serde(default)]
+    pub format: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub payload: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -957,6 +1000,8 @@ pub struct IrProfile {
     #[serde(default)]
     pub groups: Vec<OutboundGroup>,
     #[serde(default)]
+    pub rule_providers: BTreeMap<String, RuleProviderSpec>,
+    #[serde(default)]
     pub rules: Vec<RuleSpec>,
 }
 
@@ -979,6 +1024,7 @@ impl Default for IrProfile {
                 OutboundNode::reject_drop(),
             ],
             groups: Vec::new(),
+            rule_providers: BTreeMap::new(),
             rules: vec![RuleSpec {
                 rule_type: RuleType::Match,
                 payload: String::new(),
@@ -995,7 +1041,8 @@ impl IrProfile {
             self.nodes.insert(0, OutboundNode::direct());
         }
         if !self.nodes.iter().any(|n| n.name == "REJECT") {
-            self.nodes.insert(1.min(self.nodes.len()), OutboundNode::reject());
+            self.nodes
+                .insert(1.min(self.nodes.len()), OutboundNode::reject());
         }
         if !self.nodes.iter().any(|n| n.name == "REJECT-DROP") {
             self.nodes

@@ -1,12 +1,15 @@
 //! Ordered evaluation and zero-copy `CNRB` v1 binary indexing of routing predicates,
 //! without network I/O.
 
+pub mod catalog;
 pub mod cnrb;
 
-use cn_ir::model::{RuleSpec, RuleType};
-use cnrb::{compile_cnrb_bytes, CnrbHeader, CnrbView, LoadError};
-use std::{net::IpAddr, path::Path};
-use thiserror::Error;
+pub use catalog::{
+    builtin_private_nets, CatalogError, GeositeRule, RuleCatalog, RuleSetEntries, RuleSetEntry,
+};
+use cn_ir::model::{IrProfile, RuleSpec, RuleType};
+use cnrb::{compile_cnrb_bytes_with_catalog, CnrbHeader, CnrbView, LoadError};
+use std::{fmt, net::IpAddr, path::Path};
 
 #[derive(Default)]
 pub struct Query<'a> {
@@ -32,21 +35,48 @@ pub enum Decision<'a> {
     NoMatch,
 }
 
-#[derive(Debug, Error)]
-#[error("rules[{index}]: {reason}")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompileError {
     pub index: usize,
     pub reason: &'static str,
+    pub detail: Option<String>,
 }
+
+impl fmt::Display for CompileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.detail {
+            Some(detail) => write!(f, "rules[{}]: {} '{}'", self.index, self.reason, detail),
+            None => write!(f, "rules[{}]: {}", self.index, self.reason),
+        }
+    }
+}
+
+impl std::error::Error for CompileError {}
 
 pub struct RuleTable(CnrbView);
 
 impl RuleTable {
     /// Compiles `rules` into a deterministic in-memory `CNRB` v1 indexed table.
     pub fn compile(rules: &[RuleSpec]) -> Result<Self, CompileError> {
-        let bytes = compile_cnrb_bytes(rules)?;
+        Self::compile_with_catalog(rules, &RuleCatalog::default())
+    }
+
+    /// Compiles `rules` into a deterministic in-memory `CNRB` v1 indexed table using `catalog`.
+    pub fn compile_with_catalog(
+        rules: &[RuleSpec],
+        catalog: &RuleCatalog,
+    ) -> Result<Self, CompileError> {
+        let bytes = compile_cnrb_bytes_with_catalog(rules, catalog)?;
         let view = CnrbView::from_owned(bytes, false).expect("freshly compiled CNRB is valid");
         Ok(Self(view))
+    }
+
+    /// Compiles `profile.rules` into a deterministic `CNRB` v1 indexed table using `catalog`.
+    pub fn compile_profile(
+        profile: &IrProfile,
+        catalog: &RuleCatalog,
+    ) -> Result<Self, CompileError> {
+        Self::compile_with_catalog(&profile.rules, catalog)
     }
 
     /// Loads an existing `CNRB` v1 binary image from memory.
@@ -80,6 +110,7 @@ impl RuleTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cnrb::compile_cnrb_bytes;
     use cn_ir::clash::import_clash_yaml;
     use ipnet::IpNet;
     use regex::Regex;
@@ -271,8 +302,7 @@ rules:
         });
 
         let blob = compile_cnrb_bytes(&rules).unwrap();
-        let path =
-            std::env::temp_dir().join(format!("clashnext-100k-{}.cnrb", std::process::id()));
+        let path = std::env::temp_dir().join(format!("clashnext-100k-{}.cnrb", std::process::id()));
         fs::write(&path, &blob).unwrap();
         let mapped = RuleTable::mmap_cnrb(&path, true).unwrap();
         assert_eq!(mapped.header().rule_count, 100_001);
@@ -381,5 +411,263 @@ rules:
             }
         }
         Decision::NoMatch
+    }
+
+    #[test]
+    fn builtin_geoip_lan_and_private_match_v4_and_v6_without_fake_ip_collision() {
+        let yaml = "rules: ['GEOIP,LAN,DIRECT,no-resolve', 'GEOIP,PRIVATE,REJECT', 'MATCH,DIRECT']";
+        let ir = import_clash_yaml(yaml).unwrap();
+        let table = RuleTable::compile(&ir.rules).unwrap();
+
+        for lan_ip in [
+            "10.1.2.3",
+            "100.64.10.1",
+            "127.0.0.1",
+            "169.254.10.20",
+            "172.16.5.5",
+            "192.168.1.1",
+            "::1",
+            "fd12:3456::1",
+            "fe80::1",
+        ] {
+            assert_eq!(
+                table.evaluate(&Query {
+                    destination: Some(lan_ip.parse().unwrap()),
+                    ..Query::default()
+                }),
+                Decision::Matched {
+                    index: 0,
+                    kind: RuleType::Geoip,
+                    target: "DIRECT",
+                },
+                "expected GEOIP,LAN match for {lan_ip}"
+            );
+        }
+
+        // Fake-IPv4 (198.18.0.0/15) and Fake-IPv6 (fc00::/18) must NOT match GEOIP,LAN/PRIVATE.
+        for non_lan_ip in ["198.18.0.5", "fc00::1", "8.8.8.8", "2001:4860:4860::8888"] {
+            assert_eq!(
+                table.evaluate(&Query {
+                    destination: Some(non_lan_ip.parse().unwrap()),
+                    ..Query::default()
+                }),
+                Decision::Matched {
+                    index: 2,
+                    kind: RuleType::Match,
+                    target: "DIRECT",
+                },
+                "did not expect LAN/PRIVATE match for {non_lan_ip}"
+            );
+        }
+
+        // Rule 0 has `no-resolve`, while Rule 1 (`GEOIP,PRIVATE,REJECT`) is resolvable -> index 1!
+        assert_eq!(
+            table.evaluate(&Query {
+                domain: Some("unknown.example"),
+                ..Query::default()
+            }),
+            Decision::NeedsAddress { index: 1 }
+        );
+    }
+
+    #[test]
+    fn rule_set_geoip_and_geosite_compile_to_zero_copy_cnrb_and_report_missing_assets() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("ads.yaml"),
+            "payload:\n  - '+.ad.example.com'\n  - 'exact-ad.test'\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("cn_nets.txt"),
+            "# CN CIDR list\n203.0.113.0/24\n2001:db8:88::/48\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("apps.yaml"),
+            "payload:\n  - 'DOMAIN-KEYWORD,copilot'\n  - 'DOMAIN-REGEX,^ai-[0-9]+\\.example\\.org$'\n  - 'DOMAIN-REGEX,^llm-[0-9]{1,2}\\.example\\.org$'\n  - 'DST-PORT,8443'\n  - 'IP-CIDR,198.51.100.0/24,no-resolve'\n",
+        )
+        .unwrap();
+        let geoip_path = dir.path().join("geoip.json");
+        fs::write(&geoip_path, r#"{"cn": ["1.0.1.0/24", "2400:3200::/32"]}"#).unwrap();
+        let geosite_path = dir.path().join("geosite.json");
+        fs::write(
+            &geosite_path,
+            r#"{"ai": ["openai.com", "full:claude.ai", "keyword:anthropic", "regexp:^gemini-[0-9]+\\.google\\.com$"], "google@cn": ["google.cn"]}"#,
+        )
+        .unwrap();
+
+        let yaml = r#"
+proxies:
+  - { name: Proxy, type: socks5, server: 127.0.0.1, port: 1080 }
+rule-providers:
+  ads:
+    type: file
+    behavior: domain
+    format: yaml
+    path: ./ads.yaml
+  apps:
+    type: file
+    behavior: classical
+    format: yaml
+    path: ./apps.yaml
+  cn_nets:
+    type: file
+    behavior: ipcidr
+    format: text
+    path: ./cn_nets.txt
+rules:
+  - RULE-SET,ads,REJECT
+  - GEOSITE,ai,Proxy
+  - GEOSITE,google@cn,DIRECT
+  - RULE-SET,apps,Proxy
+  - GEOIP,LAN,DIRECT,no-resolve
+  - GEOIP,CN,DIRECT
+  - RULE-SET,cn_nets,DIRECT
+  - MATCH,Proxy
+"#;
+        let ir = import_clash_yaml(yaml).unwrap();
+        let catalog = RuleCatalog::from_profile(
+            &ir,
+            Some(dir.path()),
+            Some(&geoip_path),
+            Some(&geosite_path),
+        )
+        .unwrap();
+        let compiled = RuleTable::compile_profile(&ir, &catalog).unwrap();
+        assert_eq!(compiled.header().rule_count, 8);
+
+        let cnrb_path = dir.path().join("compiled.cnrb");
+        fs::write(&cnrb_path, compiled.as_cnrb_bytes()).unwrap();
+        // Delete source assets to prove mmap evaluation is 100% self-contained!
+        fs::remove_file(dir.path().join("ads.yaml")).unwrap();
+        fs::remove_file(&geoip_path).unwrap();
+        fs::remove_file(&geosite_path).unwrap();
+
+        let mapped = RuleTable::mmap_cnrb(&cnrb_path, true).unwrap();
+        assert_eq!(
+            mapped.evaluate(&Query {
+                domain: Some("banner.ad.example.com"),
+                ..Query::default()
+            }),
+            Decision::Matched {
+                index: 0,
+                kind: RuleType::RuleSet,
+                target: "REJECT",
+            }
+        );
+        assert_eq!(
+            mapped.evaluate(&Query {
+                domain: Some("api.openai.com"),
+                ..Query::default()
+            }),
+            Decision::Matched {
+                index: 1,
+                kind: RuleType::Geosite,
+                target: "Proxy",
+            }
+        );
+        assert_eq!(
+            mapped.evaluate(&Query {
+                domain: Some("gemini-2.google.com"),
+                ..Query::default()
+            }),
+            Decision::Matched {
+                index: 1,
+                kind: RuleType::Geosite,
+                target: "Proxy",
+            }
+        );
+        assert_eq!(
+            mapped.evaluate(&Query {
+                domain: Some("dl.google.cn"),
+                ..Query::default()
+            }),
+            Decision::Matched {
+                index: 2,
+                kind: RuleType::Geosite,
+                target: "DIRECT",
+            }
+        );
+        // Second regex in classical `apps` rule-set (`llm-[0-9]{1,2}`) must also match index 3!
+        assert_eq!(
+            mapped.evaluate(&Query {
+                domain: Some("llm-42.example.org"),
+                ..Query::default()
+            }),
+            Decision::Matched {
+                index: 3,
+                kind: RuleType::RuleSet,
+                target: "Proxy",
+            }
+        );
+        // Unmatched domain with no destination IP suspends at first resolvable CIDR: `GEOIP,CN` (index 5)!
+        assert_eq!(
+            mapped.evaluate(&Query {
+                domain: Some("portal.cn.example"),
+                ..Query::default()
+            }),
+            Decision::NeedsAddress { index: 5 }
+        );
+        assert_eq!(
+            mapped.evaluate(&Query {
+                domain: Some("portal.cn.example"),
+                destination: Some("1.0.1.9".parse().unwrap()),
+                ..Query::default()
+            }),
+            Decision::Matched {
+                index: 5,
+                kind: RuleType::Geoip,
+                target: "DIRECT",
+            }
+        );
+        assert_eq!(
+            mapped.evaluate(&Query {
+                domain: Some("edge.cn.example"),
+                destination: Some("203.0.113.7".parse().unwrap()),
+                ..Query::default()
+            }),
+            Decision::Matched {
+                index: 6,
+                kind: RuleType::RuleSet,
+                target: "DIRECT",
+            }
+        );
+
+        // Missing assets produce explicit diagnostics naming the missing provider/tag and index.
+        let missing_rs = import_clash_yaml("rules: ['RULE-SET,ads,REJECT']").unwrap();
+        let err = RuleTable::compile_profile(&missing_rs, &RuleCatalog::new())
+            .err()
+            .unwrap();
+        assert_eq!(err.index, 0);
+        assert_eq!(err.to_string(), "rules[0]: missing rule-set 'ads'");
+
+        let missing_geoip =
+            import_clash_yaml("rules: ['GEOIP,LAN,DIRECT,no-resolve', 'GEOIP,CN,DIRECT']").unwrap();
+        let err = RuleTable::compile_profile(&missing_geoip, &RuleCatalog::new())
+            .err()
+            .unwrap();
+        assert_eq!(err.index, 1);
+        assert_eq!(err.to_string(), "rules[1]: missing geoip dataset 'cn'");
+
+        let missing_geosite = import_clash_yaml("rules: ['GEOSITE,private,REJECT']").unwrap();
+        let err = RuleTable::compile_profile(&missing_geosite, &RuleCatalog::new())
+            .err()
+            .unwrap();
+        assert_eq!(err.index, 0);
+        assert_eq!(
+            err.to_string(),
+            "rules[0]: missing geosite dataset 'private'"
+        );
+
+        // Path traversal in rule-provider path is rejected.
+        let traversal = import_clash_yaml(
+            "rule-providers:\n  evil: { behavior: domain, path: '../secret.yaml' }\nrules: ['MATCH,DIRECT']\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            RuleCatalog::from_profile(&traversal, Some(dir.path()), None, None),
+            Err(CatalogError::PathTraversal(_))
+        ));
     }
 }

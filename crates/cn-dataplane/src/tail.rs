@@ -16,7 +16,7 @@ use cn_mesh::{
     tail_control::{self, ControlConfig, ControlSnapshot, ControlUpdates},
     tail_routes::{PublishedPeer, TailRoutes},
 };
-use cn_rules::RuleTable;
+use cn_rules::{RuleCatalog, RuleTable};
 use ipnet::IpNet;
 use parking_lot::Mutex;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -58,6 +58,17 @@ impl ProxyRuntime {
         all_outbounds: bool,
         roots: RootCertStore,
     ) -> Result<Arc<Self>, RuntimeError> {
+        Self::with_tail_control_and_catalog(profile, helper, cnrb, None, all_outbounds, roots)
+    }
+
+    pub fn with_tail_control_and_catalog(
+        profile: &IrProfile,
+        helper: &Path,
+        cnrb: Option<&Path>,
+        catalog: Option<&RuleCatalog>,
+        all_outbounds: bool,
+        roots: RootCertStore,
+    ) -> Result<Arc<Self>, RuntimeError> {
         if !helper.is_absolute() || !helper.is_file() || profile.allow_lan {
             return Err(ConfigError::new(
                 "tail-control",
@@ -67,7 +78,13 @@ impl ProxyRuntime {
         }
         let rules = match cnrb {
             Some(p) => RuleTable::mmap_cnrb(p, true)?,
-            None => RuleTable::compile(&profile.rules)?,
+            None => match catalog {
+                Some(cat) => RuleTable::compile_profile(profile, cat)?,
+                None => {
+                    let default_cat = RuleCatalog::from_profile(profile, None, None, None)?;
+                    RuleTable::compile_profile(profile, &default_cat)?
+                }
+            },
         };
         let mut prepared = None;
         // Validate the complete routing graph before sending any registration credentials.

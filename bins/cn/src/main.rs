@@ -18,7 +18,7 @@ use cn_ir::{
     singbox::{export_singbox_json, import_singbox_json},
     surge::import_surge_conf,
 };
-use cn_rules::{Decision, Query, RuleTable};
+use cn_rules::{Decision, Query, RuleCatalog, RuleTable};
 use cn_sync::backend::{HttpVaultClient, LocalVaultStore, VaultSyncServer};
 use rustls::{pki_types::CertificateDer, RootCertStore};
 use serde_json::{json, Value};
@@ -145,6 +145,15 @@ struct Explain {
     process: Option<String>,
     #[arg(long)]
     network: Option<String>,
+    /// Optional base directory for local `rule-providers` files.
+    #[arg(long, value_name = "DIR", conflicts_with = "cnrb")]
+    rule_set_dir: Option<PathBuf>,
+    /// Optional GeoIP CIDR dataset (`.json` or `.yaml`).
+    #[arg(long, value_name = "FILE", conflicts_with = "cnrb")]
+    geoip: Option<PathBuf>,
+    /// Optional Geosite domain dataset (`.json` or `.yaml`).
+    #[arg(long, value_name = "FILE", conflicts_with = "cnrb")]
+    geosite: Option<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -155,6 +164,15 @@ struct CompileRules {
     format: Format,
     #[arg(long)]
     output: PathBuf,
+    /// Optional base directory for local `rule-providers` files.
+    #[arg(long, value_name = "DIR")]
+    rule_set_dir: Option<PathBuf>,
+    /// Optional GeoIP CIDR dataset (`.json` or `.yaml`).
+    #[arg(long, value_name = "FILE")]
+    geoip: Option<PathBuf>,
+    /// Optional Geosite domain dataset (`.json` or `.yaml`).
+    #[arg(long, value_name = "FILE")]
+    geosite: Option<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -199,6 +217,15 @@ struct Proxy {
     /// Follow committed signed CNRB updates in this app-private rules update state directory.
     #[arg(long, conflicts_with = "cnrb")]
     rule_state_dir: Option<PathBuf>,
+    /// Optional base directory for local `rule-providers` files when compiling `profile.rules`.
+    #[arg(long, value_name = "DIR")]
+    rule_set_dir: Option<PathBuf>,
+    /// Optional GeoIP CIDR dataset (`.json` or `.yaml`) when compiling `profile.rules`.
+    #[arg(long, value_name = "FILE")]
+    geoip: Option<PathBuf>,
+    /// Optional Geosite domain dataset (`.json` or `.yaml`) when compiling `profile.rules`.
+    #[arg(long, value_name = "FILE")]
+    geosite: Option<PathBuf>,
     /// Loopback bind address; defaults to 127.0.0.1:<mixed-port>.
     #[arg(long)]
     listen: Option<SocketAddr>,
@@ -464,10 +491,13 @@ fn run() -> Result<Option<Value>, String> {
                 Ok(Some(explain_table(&query, &table)))
             } else {
                 let profile_path = args.profile.as_deref().ok_or("missing --profile")?;
-                Ok(Some(cn_client::inspect(
+                Ok(Some(cn_client::inspect_with_assets(
                     &args.format,
                     &profile_bytes(profile_path)?,
                     Some(&query),
+                    args.rule_set_dir.as_deref(),
+                    args.geoip.as_deref(),
+                    args.geosite.as_deref(),
                 )))
             }
         }
@@ -476,7 +506,14 @@ fn run() -> Result<Option<Value>, String> {
             if p.mode != cn_ir::model::RoutingMode::Rule {
                 return Err("rules compile requires rule mode".into());
             }
-            let table = RuleTable::compile(&p.rules).map_err(|e| e.to_string())?;
+            let catalog = RuleCatalog::from_profile(
+                &p,
+                args.rule_set_dir.as_deref(),
+                args.geoip.as_deref(),
+                args.geosite.as_deref(),
+            )
+            .map_err(|e| e.to_string())?;
+            let table = RuleTable::compile_profile(&p, &catalog).map_err(|e| e.to_string())?;
             let bytes = table.as_cnrb_bytes();
             fs::write(&args.output, bytes).map_err(|_| "cannot write CNRB output file")?;
             let hdr = table.header();
@@ -622,6 +659,15 @@ fn run() -> Result<Option<Value>, String> {
                 .build()
                 .map_err(|e| e.to_string())?
                 .block_on(async {
+                    let build_catalog = || {
+                        RuleCatalog::from_profile(
+                            &ir,
+                            args.rule_set_dir.as_deref(),
+                            args.geoip.as_deref(),
+                            args.geosite.as_deref(),
+                        )
+                        .map_err(io::Error::other)
+                    };
                     let native_runtime = || {
                         if let Some(dir) = &args.rule_state_dir {
                             let rules =
@@ -641,10 +687,18 @@ fn run() -> Result<Option<Value>, String> {
                                 path,
                                 true,
                                 roots.clone(),
-                            ),
-                            None => ProxyRuntime::from_profile_with_roots(&ir, roots.clone()),
+                            )
+                            .map_err(io::Error::other),
+                            None => {
+                                let catalog = build_catalog()?;
+                                ProxyRuntime::from_profile_with_catalog_and_roots(
+                                    &ir,
+                                    &catalog,
+                                    roots.clone(),
+                                )
+                                .map_err(io::Error::other)
+                            }
                         }
-                        .map_err(io::Error::other)
                     };
                     #[cfg(feature = "direct_edition")]
                     let has_supervised = args.bridge_mihomo.is_some()
@@ -665,12 +719,19 @@ fn run() -> Result<Option<Value>, String> {
                         None
                     };
                     #[cfg(feature = "direct_edition")]
+                    let supervised_catalog = if has_supervised && args.cnrb.is_none() {
+                        Some(build_catalog()?)
+                    } else {
+                        None
+                    };
+                    #[cfg(feature = "direct_edition")]
                     let (runtime, bridge) = if let Some(path) = &args.bridge_mihomo {
                         let (runtime, bridge) =
-                            cn_dataplane::bridge::BridgeSupervisor::start_mihomo(
+                            cn_dataplane::bridge::BridgeSupervisor::start_mihomo_with_catalog(
                                 &ir,
                                 path,
                                 args.cnrb.as_deref(),
+                                supervised_catalog.as_ref(),
                                 all_outbounds,
                                 roots.clone(),
                             )
@@ -678,21 +739,24 @@ fn run() -> Result<Option<Value>, String> {
                             .map_err(io::Error::other)?;
                         (runtime, Some(bridge))
                     } else if let Some(path) = &args.bridge_xray {
-                        let (runtime, bridge) = cn_dataplane::bridge::BridgeSupervisor::start_xray(
-                            &ir,
-                            path,
-                            args.cnrb.as_deref(),
-                            all_outbounds,
-                        )
-                        .await
-                        .map_err(io::Error::other)?;
-                        (runtime, Some(bridge))
-                    } else if let Some(path) = &args.tail_control {
-                        (
-                            ProxyRuntime::with_tail_control(
+                        let (runtime, bridge) =
+                            cn_dataplane::bridge::BridgeSupervisor::start_xray_with_catalog(
                                 &ir,
                                 path,
                                 args.cnrb.as_deref(),
+                                supervised_catalog.as_ref(),
+                                all_outbounds,
+                            )
+                            .await
+                            .map_err(io::Error::other)?;
+                        (runtime, Some(bridge))
+                    } else if let Some(path) = &args.tail_control {
+                        (
+                            ProxyRuntime::with_tail_control_and_catalog(
+                                &ir,
+                                path,
+                                args.cnrb.as_deref(),
+                                supervised_catalog.as_ref(),
                                 all_outbounds,
                                 roots.clone(),
                             )
@@ -715,6 +779,11 @@ fn run() -> Result<Option<Value>, String> {
                             }
                         }
                         runtime.set_sniff_enabled(args.sniff);
+                        runtime.set_rule_asset_paths(
+                            args.rule_set_dir.clone(),
+                            args.geoip.clone(),
+                            args.geosite.clone(),
+                        );
                         if args.sandbox_loopback {
                             runtime.set_network_scope(cn_dataplane::NetworkScope::LoopbackSandbox);
                         }

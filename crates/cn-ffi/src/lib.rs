@@ -10,7 +10,7 @@ use cn_ir::{
     clash::import_clash_yaml, model::IrProfile, singbox::import_singbox_json,
     surge::import_surge_conf,
 };
-use cn_rules::RuleTable;
+use cn_rules::{RuleCatalog, RuleTable};
 use std::{fs, path::Path};
 
 pub(crate) const MAX_BYTES: usize = cn_client::MAX_PROFILE_BYTES;
@@ -64,7 +64,8 @@ pub unsafe extern "C" fn cn_compile_cnrb_file(
         if ir.mode != cn_ir::model::RoutingMode::Rule {
             return None;
         }
-        let table = RuleTable::compile(&ir.rules).ok()?;
+        let catalog = RuleCatalog::from_profile(&ir, None, None, None).ok()?;
+        let table = RuleTable::compile_profile(&ir, &catalog).ok()?;
         fs::write(Path::new(dest), table.as_cnrb_bytes()).ok()?;
         Some(table.header().rule_count)
     });

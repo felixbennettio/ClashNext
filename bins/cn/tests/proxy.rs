@@ -1833,3 +1833,266 @@ rules:
     bg_thread.join().unwrap();
     daemon.stop();
 }
+
+#[test]
+fn proxy_serve_routes_subscription_ruleset_geosite_and_geoip_end_to_end() {
+    use hickory_proto::{
+        op::{Message, MessageType},
+        rr::{rdata::A, RData, Record, RecordType},
+        serialize::binary::{BinDecodable, BinDecoder},
+    };
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let rules_dir = temp_dir.path().join("rules");
+    fs::create_dir(&rules_dir).unwrap();
+    fs::write(rules_dir.join("ads.yaml"), "payload:\n  - '+.ad.test'\n").unwrap();
+    let geoip_path = temp_dir.path().join("geoip.json");
+    // Map `lan` to RFC1918 and `cn` to 127.0.0.1/32 so both `GEOIP,LAN` and `GEOIP,CN`
+    // can be exercised deterministically inside `--sandbox-loopback` without public I/O.
+    fs::write(
+        &geoip_path,
+        r#"{"lan": ["10.0.0.0/8", "192.168.0.0/16"], "cn": ["127.0.0.1/32"]}"#,
+    )
+    .unwrap();
+    let geosite_path = temp_dir.path().join("geosite.json");
+    fs::write(&geosite_path, r#"{"ai": ["openai.test"]}"#).unwrap();
+
+    let target_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+
+    let upstream_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    let dns_std = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    dns_std.set_nonblocking(true).unwrap();
+    let dns_port = dns_std.local_addr().unwrap().port();
+
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let dns_thread = thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let dns_sock = tokio::net::UdpSocket::from_std(dns_std).unwrap();
+            let mut buf = [0u8; 512];
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    recv = dns_sock.recv_from(&mut buf) => {
+                        let Ok((n, peer)) = recv else { break };
+                        let mut dec = BinDecoder::new(&buf[..n]);
+                        let req = Message::read(&mut dec).unwrap();
+                        let q = req.queries()[0].clone();
+                        let mut resp = Message::new();
+                        resp.set_id(req.id())
+                            .set_message_type(MessageType::Response)
+                            .set_recursion_desired(true)
+                            .set_recursion_available(true)
+                            .add_query(q.clone());
+                        if q.query_type() == RecordType::A {
+                            let name = q.name().to_ascii();
+                            let answer_ip = if name.eq_ignore_ascii_case("portal.cn.test.") {
+                                Some(Ipv4Addr::LOCALHOST)
+                            } else if name.eq_ignore_ascii_case("global.example.test.") {
+                                Some(Ipv4Addr::new(198, 51, 100, 42))
+                            } else {
+                                None
+                            };
+                            if let Some(ip) = answer_ip {
+                                resp.add_answer(Record::from_rdata(
+                                    q.name().clone(),
+                                    120,
+                                    RData::A(A(ip)),
+                                ));
+                            }
+                        }
+                        let wire = resp.to_vec().unwrap();
+                        dns_sock.send_to(&wire, peer).await.unwrap();
+                    }
+                }
+            }
+        });
+    });
+
+    let cfg = profile(
+        "s23-subscription",
+        &format!(
+            "\
+mixed-port: 0
+dns:
+  enable: true
+  listen: '127.0.0.1:0'
+  enhanced-mode: redir-host
+  nameserver: ['127.0.0.1:{dns_port}']
+  direct-nameserver: ['127.0.0.1:{dns_port}']
+proxies:
+  - name: Proxy
+    type: socks5
+    server: 127.0.0.1
+    port: {}
+rule-providers:
+  ads:
+    type: http
+    behavior: domain
+    format: yaml
+    path: ./ads.yaml
+    url: https://example.invalid/ads.yaml
+rules:
+  - RULE-SET,ads,REJECT
+  - GEOSITE,ai,Proxy
+  - GEOIP,LAN,DIRECT,no-resolve
+  - GEOIP,CN,DIRECT
+  - MATCH,Proxy
+",
+            upstream_addr.port()
+        ),
+    );
+
+    let (mut daemon, proxy_addr) = spawn_proxy(
+        &cfg,
+        &[
+            "--enable-dns",
+            "--rule-set-dir",
+            rules_dir.to_str().unwrap(),
+            "--geoip",
+            geoip_path.to_str().unwrap(),
+            "--geosite",
+            geosite_path.to_str().unwrap(),
+        ],
+    );
+
+    // 1. `RULE-SET,ads,REJECT` blocks `banner.ad.test` immediately.
+    {
+        let (mut cli, rep) = socks5_connect(
+            proxy_addr,
+            &domain_wire("banner.ad.test"),
+            target_addr.port(),
+        );
+        assert_eq!(rep, 2);
+        assert_eq!(cli.read(&mut [0u8; 1]).unwrap(), 0);
+    }
+
+    let forward_socks5_once = |expected_host: &[u8]| {
+        let (mut inbound, _) = accept_until(&upstream_listener).unwrap();
+        let mut greet = [0u8; 3];
+        inbound.read_exact(&mut greet).unwrap();
+        assert_eq!(greet, [5, 1, 0]);
+        inbound.write_all(&[5, 0]).unwrap();
+
+        let mut req_hdr = [0u8; 5];
+        inbound.read_exact(&mut req_hdr).unwrap();
+        assert_eq!(&req_hdr[..4], &[5, 1, 0, 3]);
+        let mut host = vec![0u8; usize::from(req_hdr[4])];
+        inbound.read_exact(&mut host).unwrap();
+        assert_eq!(host, expected_host);
+        let mut port_buf = [0u8; 2];
+        inbound.read_exact(&mut port_buf).unwrap();
+        assert_eq!(u16::from_be_bytes(port_buf), target_addr.port());
+
+        let mut outbound = TcpStream::connect_timeout(&target_addr, WAIT).unwrap();
+        outbound.set_read_timeout(Some(WAIT)).unwrap();
+        outbound.set_write_timeout(Some(WAIT)).unwrap();
+        let mut reply = vec![5, 0, 0, 1, 127, 0, 0, 1, 0, 0];
+        let bound_port = outbound.local_addr().unwrap().port().to_be_bytes();
+        reply[8..10].copy_from_slice(&bound_port);
+        inbound.write_all(&reply).unwrap();
+
+        let mut in_r = inbound.try_clone().unwrap();
+        let mut out_w = outbound.try_clone().unwrap();
+        let c2s = thread::spawn(move || {
+            io::copy(&mut in_r, &mut out_w).unwrap();
+            let _ = out_w.shutdown(Shutdown::Write);
+        });
+        io::copy(&mut outbound, &mut inbound).unwrap();
+        let _ = inbound.shutdown(Shutdown::Write);
+        c2s.join().unwrap();
+    };
+
+    // 2. `GEOSITE,ai,Proxy` forwards `api.openai.test` via `Proxy` upstream without DNS lookup.
+    thread::scope(|scope| {
+        let up = scope.spawn(|| forward_socks5_once(b"api.openai.test"));
+        let tgt = scope.spawn(|| {
+            let (mut conn, _) = accept_until(&target_listener).unwrap();
+            let mut buf = Vec::new();
+            conn.read_to_end(&mut buf).unwrap();
+            assert_eq!(buf, b"geosite-ai");
+            conn.write_all(b"ai-ok").unwrap();
+            conn.shutdown(Shutdown::Write).unwrap();
+        });
+        let (mut cli, rep) = socks5_connect(
+            proxy_addr,
+            &domain_wire("api.openai.test"),
+            target_addr.port(),
+        );
+        assert_eq!(rep, 0);
+        cli.write_all(b"geosite-ai").unwrap();
+        cli.shutdown(Shutdown::Write).unwrap();
+        let mut out = Vec::new();
+        cli.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"ai-ok");
+        up.join().unwrap();
+        tgt.join().unwrap();
+    });
+
+    // 3. `GEOIP,LAN,DIRECT,no-resolve` intercepts `192.168.1.9` as `DIRECT` (sandbox-denied, never sent to `Proxy`).
+    {
+        let (_, rep) = socks5_connect(proxy_addr, &[1, 192, 168, 1, 9], target_addr.port());
+        assert_eq!(rep, 2);
+    }
+
+    // 4. `GEOIP,CN,DIRECT` resolves `portal.cn.test` -> `127.0.0.1` via DNS and routes `DIRECT` to `target_listener`.
+    thread::scope(|scope| {
+        let tgt = scope.spawn(|| {
+            let (mut conn, peer) = accept_until(&target_listener).unwrap();
+            let mut buf = Vec::new();
+            conn.read_to_end(&mut buf).unwrap();
+            assert_eq!(buf, b"geoip-cn-direct");
+            conn.write_all(b"cn-direct-ok").unwrap();
+            conn.shutdown(Shutdown::Write).unwrap();
+            peer
+        });
+        let (mut cli, rep) = socks5_connect(
+            proxy_addr,
+            &domain_wire("portal.cn.test"),
+            target_addr.port(),
+        );
+        assert_eq!(rep, 0);
+        cli.write_all(b"geoip-cn-direct").unwrap();
+        cli.shutdown(Shutdown::Write).unwrap();
+        let mut out = Vec::new();
+        cli.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"cn-direct-ok");
+        assert!(tgt.join().unwrap().ip().is_loopback());
+    });
+
+    // 5. `MATCH,Proxy` resolves `global.example.test` -> `198.51.100.42` (non-CN) and routes via `Proxy`.
+    thread::scope(|scope| {
+        let up = scope.spawn(|| forward_socks5_once(b"global.example.test"));
+        let tgt = scope.spawn(|| {
+            let (mut conn, _) = accept_until(&target_listener).unwrap();
+            let mut buf = Vec::new();
+            conn.read_to_end(&mut buf).unwrap();
+            assert_eq!(buf, b"match-proxy");
+            conn.write_all(b"match-ok").unwrap();
+            conn.shutdown(Shutdown::Write).unwrap();
+        });
+        let (mut cli, rep) = socks5_connect(
+            proxy_addr,
+            &domain_wire("global.example.test"),
+            target_addr.port(),
+        );
+        assert_eq!(rep, 0);
+        cli.write_all(b"match-proxy").unwrap();
+        cli.shutdown(Shutdown::Write).unwrap();
+        let mut out = Vec::new();
+        cli.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"match-ok");
+        up.join().unwrap();
+        tgt.join().unwrap();
+    });
+
+    let _ = stop_tx.send(());
+    dns_thread.join().unwrap();
+    daemon.stop();
+}

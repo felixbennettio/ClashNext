@@ -9,7 +9,7 @@ use crate::{
     runtime::{ProxyRuntime, RuntimeError},
 };
 use cn_ir::model::{IrProfile, OutboundNode, OutboundSettings};
-use cn_rules::RuleTable;
+use cn_rules::{RuleCatalog, RuleTable};
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls::RootCertStore;
 use serde_json::json;
@@ -72,10 +72,23 @@ impl BridgeSupervisor {
         all_outbounds: bool,
         roots: RootCertStore,
     ) -> Result<(Arc<ProxyRuntime>, Self), RuntimeError> {
+        Self::start_mihomo_with_catalog(profile, executable, cnrb_path, None, all_outbounds, roots)
+            .await
+    }
+
+    pub async fn start_mihomo_with_catalog(
+        profile: &IrProfile,
+        executable: &Path,
+        cnrb_path: Option<&Path>,
+        catalog: Option<&RuleCatalog>,
+        all_outbounds: bool,
+        roots: RootCertStore,
+    ) -> Result<(Arc<ProxyRuntime>, Self), RuntimeError> {
         Self::start(
             profile,
             executable,
             cnrb_path,
+            catalog,
             all_outbounds,
             roots,
             Engine::Mihomo,
@@ -91,10 +104,21 @@ impl BridgeSupervisor {
         cnrb_path: Option<&Path>,
         all_outbounds: bool,
     ) -> Result<(Arc<ProxyRuntime>, Self), RuntimeError> {
+        Self::start_xray_with_catalog(profile, executable, cnrb_path, None, all_outbounds).await
+    }
+
+    pub async fn start_xray_with_catalog(
+        profile: &IrProfile,
+        executable: &Path,
+        cnrb_path: Option<&Path>,
+        catalog: Option<&RuleCatalog>,
+        all_outbounds: bool,
+    ) -> Result<(Arc<ProxyRuntime>, Self), RuntimeError> {
         Self::start(
             profile,
             executable,
             cnrb_path,
+            catalog,
             all_outbounds,
             cn_dns::resolver::webpki_root_store(),
             Engine::Xray,
@@ -106,6 +130,7 @@ impl BridgeSupervisor {
         profile: &IrProfile,
         executable: &Path,
         cnrb_path: Option<&Path>,
+        catalog: Option<&RuleCatalog>,
         all_outbounds: bool,
         roots: RootCertStore,
         engine: Engine,
@@ -123,7 +148,13 @@ impl BridgeSupervisor {
         }
         let rules = match cnrb_path {
             Some(path) => RuleTable::mmap_cnrb(path, true)?,
-            None => RuleTable::compile(&profile.rules)?,
+            None => match catalog {
+                Some(cat) => RuleTable::compile_profile(profile, cat)?,
+                None => {
+                    let default_cat = RuleCatalog::from_profile(profile, None, None, None)?;
+                    RuleTable::compile_profile(profile, &default_cat)?
+                }
+            },
         };
         let (outbounds, pending) = prepare_workers(
             profile,

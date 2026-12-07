@@ -242,7 +242,10 @@ fn shadowtls_plugin_rejects_unverified_options_and_cross_format_export() {
 
     profile.nodes[3].udp = true;
     assert_eq!(profile.nodes[3].engine_tier(), EngineTier::BridgeProvider);
-    assert_eq!(export_clash_yaml(&profile).unwrap_err().path, "proxies[0].udp");
+    assert_eq!(
+        export_clash_yaml(&profile).unwrap_err().path,
+        "proxies[0].udp"
+    );
     profile.nodes[3].udp = false;
     let OutboundSettings::Shadowsocks { plugin_opts, .. } = &mut profile.nodes[3].settings else {
         panic!("expected Shadowsocks settings");
@@ -262,7 +265,10 @@ fn other_shadowsocks_plugin_versions_keep_string_representation() {
     let profile = import_clash_yaml(&yaml).unwrap();
     let out = crate::export::export_clash_yaml(&profile).unwrap();
     let doc: Value = serde_yaml::from_str(&out).unwrap();
-    assert_eq!(doc["proxies"][0]["plugin-opts"]["version"].as_str(), Some("3"));
+    assert_eq!(
+        doc["proxies"][0]["plugin-opts"]["version"].as_str(),
+        Some("3")
+    );
 }
 
 #[test]
@@ -352,7 +358,15 @@ rules: ['MATCH,edge']"#;
     let restored = import_clash_yaml(&exported).unwrap();
     let settings = &profile.find_node("edge").unwrap().settings;
     assert_eq!(&restored.find_node("edge").unwrap().settings, settings);
-    let OutboundSettings::Vless { transport: TransportOpts::Xhttp { download: Some(download), .. }, .. } = settings else {
+    let OutboundSettings::Vless {
+        transport:
+            TransportOpts::Xhttp {
+                download: Some(download),
+                ..
+            },
+        ..
+    } = settings
+    else {
         panic!("expected XHTTP download settings");
     };
     assert_eq!(download.server.as_deref(), Some("down.test"));
@@ -368,20 +382,35 @@ rules: ['MATCH,edge']"#;
 fn vless_packet_encoding_preserves_format_defaults() {
     let yaml = "proxies:\n  - {name: edge, type: vless, server: 127.0.0.1, port: 443, uuid: a2597bca-ffff-4aab-ae86-2a0b93d50caf, udp: true}\nrules: ['MATCH,edge']";
     for (suffix, expected) in [("", "xudp"), (", packet-addr: true", "packetaddr")] {
-        let profile = import_clash_yaml(&yaml.replace("udp: true", &format!("udp: true{suffix}"))).unwrap();
+        let profile =
+            import_clash_yaml(&yaml.replace("udp: true", &format!("udp: true{suffix}"))).unwrap();
         let json = crate::singbox::export_singbox_json(&profile).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let edge = value["outbounds"].as_array().unwrap().iter().find(|n| n["tag"] == "edge").unwrap();
+        let edge = value["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["tag"] == "edge")
+            .unwrap();
         assert_eq!(edge["packet_encoding"], expected);
         let restored = crate::singbox::import_singbox_json(&json).unwrap();
-        assert_eq!(restored.find_node("edge").unwrap().settings, profile.find_node("edge").unwrap().settings);
+        assert_eq!(
+            restored.find_node("edge").unwrap().settings,
+            profile.find_node("edge").unwrap().settings
+        );
     }
     let json = r#"{"outbounds":[{"type":"vless","tag":"edge","server":"127.0.0.1","server_port":443,"uuid":"a2597bca-ffff-4aab-ae86-2a0b93d50caf","packet_encoding":""}],"route":{"final":"edge"}}"#;
     let fixed = crate::singbox::import_singbox_json(json).unwrap();
     let exported = crate::singbox::export_singbox_json(&fixed).unwrap();
     let restored = crate::singbox::import_singbox_json(&exported).unwrap();
-    assert_eq!(restored.find_node("edge").unwrap().settings, fixed.find_node("edge").unwrap().settings);
-    assert!(crate::export::export_clash_yaml(&fixed).unwrap_err().path.ends_with(".packet-encoding"));
+    assert_eq!(
+        restored.find_node("edge").unwrap().settings,
+        fixed.find_node("edge").unwrap().settings
+    );
+    assert!(crate::export::export_clash_yaml(&fixed)
+        .unwrap_err()
+        .path
+        .ends_with(".packet-encoding"));
 }
 
 #[test]
@@ -440,8 +469,8 @@ fn grpc_preserves_clash_custom_path() {
 
     let equivalent =
         import_clash_yaml(&source.replace("/v1/peer%2Fname/Connect", "/peer/Tun")).unwrap();
-    let restored = crate::singbox::import_singbox_json(&export_singbox_json(&equivalent).unwrap())
-        .unwrap();
+    let restored =
+        crate::singbox::import_singbox_json(&export_singbox_json(&equivalent).unwrap()).unwrap();
     assert!(matches!(
         &restored.find_node("edge").unwrap().settings,
         OutboundSettings::Vless { transport: TransportOpts::Grpc { service_name }, .. }
@@ -563,15 +592,21 @@ fn juicity_share_link_and_clash_keep_wire_options() {
     let link = "juicity://123e4567-e89b-12d3-a456-426614174000:p%40ss@192.0.2.1:443?congestion_control=cubic&sni=edge.example&allow_insecure=0&pinned_certchain_sha256=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D#edge";
     let mut node = import_subscription(link).unwrap().remove(0);
     assert!(node.udp);
-    assert_eq!(node.tls.as_ref().unwrap().sni.as_deref(), Some("edge.example"));
-    assert!(matches!(&node.settings, OutboundSettings::Juicity { password, congestion_control, pinned_certchain_sha256: Some(pin), .. }
-        if password == "p@ss" && congestion_control == "cubic" && pin.ends_with('=')));
+    assert_eq!(
+        node.tls.as_ref().unwrap().sni.as_deref(),
+        Some("edge.example")
+    );
+    assert!(
+        matches!(&node.settings, OutboundSettings::Juicity { password, congestion_control, pinned_certchain_sha256: Some(pin), .. }
+        if password == "p@ss" && congestion_control == "cubic" && pin.ends_with('='))
+    );
     node.udp = false;
     let mut profile = import_clash_yaml("rules: ['MATCH,DIRECT']").unwrap();
     profile.nodes.push(node.clone());
     let restored = import_clash_yaml(&export_clash_yaml(&profile).unwrap()).unwrap();
     assert_eq!(restored.find_node("edge"), Some(&node));
-    let error = import_subscription(&link.replace("allow_insecure=0", "allow_insecure=1")).unwrap_err();
+    let error =
+        import_subscription(&link.replace("allow_insecure=0", "allow_insecure=1")).unwrap_err();
     assert!(!error.to_string().contains("p%40ss"));
     assert!(import_subscription(&link.replace("allow_insecure=0", "sni=duplicate")).is_err());
 }
@@ -597,11 +632,18 @@ rules: ["MATCH,edge"]
     let profile = import_clash_yaml(input).unwrap();
     let edge = profile.find_node("edge").unwrap();
     assert_eq!(edge.engine_tier(), EngineTier::RustNative);
-    assert_eq!(edge.settings, OutboundSettings::Hysteria {
-        auth_str: String::new(), auth_base64: Some("AP8=".into()), obfs: None,
-        up_mbps: 25, down_mbps: 50,
-        port_hopping: Some("443,8000-8010".into()), hop_interval_secs: Some(8),
-    });
+    assert_eq!(
+        edge.settings,
+        OutboundSettings::Hysteria {
+            auth_str: String::new(),
+            auth_base64: Some("AP8=".into()),
+            obfs: None,
+            up_mbps: 25,
+            down_mbps: 50,
+            port_hopping: Some("443,8000-8010".into()),
+            hop_interval_secs: Some(8),
+        }
+    );
     let exported = crate::export::export_clash_yaml(&profile).unwrap();
     let again = import_clash_yaml(&exported).unwrap();
     assert_eq!(again.find_node("edge"), Some(edge));
@@ -671,7 +713,10 @@ fn snell_round_trips_versions_obfs_and_opt_in_udp() {
 fn snell_import_rejects_unsupported_wire_options() {
     for (options, path) in [
         ("version: 6", "proxies[0].version"),
-        ("version: 4\n    udp: true\n    udp-mode: quic", "proxies[0].udp-mode"),
+        (
+            "version: 4\n    udp: true\n    udp-mode: quic",
+            "proxies[0].udp-mode",
+        ),
         ("version: 5\n    udp-mode: quic", "proxies[0].udp-mode"),
         ("udp-mode: auto", "proxies[0].udp-mode"),
         ("version: 2.5", "proxies[0].version"),
@@ -764,19 +809,32 @@ fn mieru_round_trips_port_range_options_and_udp_default() {
 #[test]
 fn mieru_rejects_invalid_clash_options_without_leaking_credentials() {
     for options in [
-        "", "port: 0", "port: 65536", "port: 443\n    port-range: 1-2",
-        "port: 0\n    port-range: 1-2", "port-range: ''", "port-range: 0-2",
-        "port-range: 1-65536", "port-range: 2-1", "port-range: 1-2junk", "port-range: 1-2-3",
-        "port: 443\n    multiplexing: high", "port: 443\n    handshake-mode: fast",
-        "port: 443\n    tls: true", "port: 443\n    unknown: true", "port: 443\n    tfo: true",
+        "",
+        "port: 0",
+        "port: 65536",
+        "port: 443\n    port-range: 1-2",
+        "port: 0\n    port-range: 1-2",
+        "port-range: ''",
+        "port-range: 0-2",
+        "port-range: 1-65536",
+        "port-range: 2-1",
+        "port-range: 1-2junk",
+        "port-range: 1-2-3",
+        "port: 443\n    multiplexing: high",
+        "port: 443\n    handshake-mode: fast",
+        "port: 443\n    tls: true",
+        "port: 443\n    unknown: true",
+        "port: 443\n    tfo: true",
     ] {
         let error = import_clash_yaml(&format!("{MIERU_BASE}    {options}\n")).unwrap_err();
         assert!(!error.to_string().contains("pass:word"));
     }
     let valid = format!("{MIERU_BASE}    port: 443\n");
     for (field, replacement) in [
-        ("    transport: TCP\n", ""), ("transport: TCP", "transport: UDP"),
-        ("transport: TCP", "transport: tcp"), ("username: alice", "username: ''"),
+        ("    transport: TCP\n", ""),
+        ("transport: TCP", "transport: UDP"),
+        ("transport: TCP", "transport: tcp"),
+        ("username: alice", "username: ''"),
         ("    password: ' pass:word '\n", ""),
     ] {
         assert!(import_clash_yaml(&valid.replace(field, replacement)).is_err());
@@ -786,20 +844,31 @@ fn mieru_rejects_invalid_clash_options_without_leaking_credentials() {
 #[test]
 fn mieru_legacy_ir_defaults_and_invalid_ir_export() {
     let mut profile = import_clash_yaml(&format!("{MIERU_BASE}    port: 443\n")).unwrap();
-    let index = profile.nodes.iter().position(|node| node.name == "edge").unwrap();
+    let index = profile
+        .nodes
+        .iter()
+        .position(|node| node.name == "edge")
+        .unwrap();
     let legacy = serde_json::json!({
         "protocol": "mieru", "username": "alice", "password": " pass:word ", "port_range": ""
     });
     let settings: OutboundSettings = serde_json::from_value(legacy.clone()).unwrap();
     assert_eq!(settings, profile.nodes[index].settings);
     for (field, value) in [
-        ("port_range", "1-2"), ("username", ""), ("password", " "), ("transport", "UDP"),
-        ("multiplexing", "bad"), ("handshake_mode", "bad"),
+        ("port_range", "1-2"),
+        ("username", ""),
+        ("password", " "),
+        ("transport", "UDP"),
+        ("multiplexing", "bad"),
+        ("handshake_mode", "bad"),
     ] {
         let mut invalid = legacy.clone();
         invalid[field] = serde_json::json!(value);
         profile.nodes[index].settings = serde_json::from_value(invalid).unwrap();
-        assert!(crate::export::export_clash_yaml(&profile).is_err(), "{field}");
+        assert!(
+            crate::export::export_clash_yaml(&profile).is_err(),
+            "{field}"
+        );
     }
     profile.nodes[index].settings = settings;
     profile.nodes[index].port = 0;
@@ -814,7 +883,11 @@ fn tailnet_config_round_trip_and_redacted_invalid_origin() {
     assert!(node.udp && node.server.is_empty() && node.port == 0);
     let restored = import_clash_yaml(&crate::export::export_clash_yaml(&profile).unwrap()).unwrap();
     assert_eq!(restored.find_node("mesh"), Some(node));
-    for bad in ["http://mesh.example", "https://secret@mesh.example", "https://mesh.example/?secret"] {
+    for bad in [
+        "http://mesh.example",
+        "https://secret@mesh.example",
+        "https://mesh.example/?secret",
+    ] {
         let err = import_clash_yaml(&source.replace("https://mesh.example:8443", bad)).unwrap_err();
         assert_eq!(err.path, "proxies[0].control-url");
         assert!(!err.to_string().contains("secret"));
@@ -851,4 +924,78 @@ fn silent_drop_builtin_roundtrips_without_a_synthetic_proxy() {
     profile.rules[0].target = "REJECT-DROP".into();
     let json = export_singbox_json(&profile).unwrap();
     assert_eq!(import_singbox_json(&json).unwrap().rules, profile.rules);
+}
+
+#[test]
+fn rule_providers_round_trip_and_reject_unknown_behavior_or_mrs() {
+    use crate::export::export_clash_yaml;
+
+    let yaml = r#"
+proxies:
+  - { name: edge, type: socks5, server: 127.0.0.1, port: 1080 }
+rule-providers:
+  ads:
+    type: inline
+    behavior: domain
+    payload:
+      - '+.ad.example.com'
+      - 'exact.ad.example.net'
+  lan_nets:
+    type: file
+    behavior: ipcidr
+    format: text
+    path: ./rules/lan.txt
+  apps:
+    type: http
+    behavior: classical
+    format: yaml
+    path: ./rules/apps.yaml
+    url: https://example.org/apps.yaml
+    interval: 86400
+rules:
+  - RULE-SET,ads,REJECT
+  - RULE-SET,lan_nets,DIRECT,no-resolve
+  - RULE-SET,apps,edge
+  - MATCH,DIRECT
+"#;
+    let profile = import_clash_yaml(yaml).unwrap();
+    assert_eq!(profile.rule_providers.len(), 3);
+    assert_eq!(
+        profile.rule_providers["ads"].behavior,
+        RuleSetBehavior::Domain
+    );
+    assert_eq!(
+        profile.rule_providers["lan_nets"].behavior,
+        RuleSetBehavior::Ipcidr
+    );
+    assert_eq!(
+        profile.rule_providers["apps"].behavior,
+        RuleSetBehavior::Classical
+    );
+    let exported = export_clash_yaml(&profile).unwrap();
+    assert!(exported.contains("rule-providers:"));
+    let round_tripped = import_clash_yaml(&exported).unwrap();
+    assert_eq!(round_tripped, profile);
+
+    for (bad_yaml, expected_sub) in [
+        (
+            "rule-providers:\n  p: { behavior: magic, path: ./a.yaml }\n",
+            "unsupported rule-provider behavior",
+        ),
+        (
+            "rule-providers:\n  p: { behavior: domain, format: mrs, path: ./a.yaml }\n",
+            "binary mrs rule-provider format is unsupported",
+        ),
+        (
+            "rule-providers:\n  p: { behavior: domain, path: ./a.mrs }\n",
+            "binary mrs rule-provider format is unsupported",
+        ),
+        (
+            "rule-providers:\n  p: { behavior: ipcidr, url: 'https://example.org/ip.mrs?v=1' }\n",
+            "binary mrs rule-provider format is unsupported",
+        ),
+    ] {
+        let err = import_clash_yaml(bad_yaml).unwrap_err();
+        assert_eq!(err.reason, expected_sub, "{err}");
+    }
 }

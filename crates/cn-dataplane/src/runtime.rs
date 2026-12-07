@@ -34,7 +34,8 @@ use arc_swap::ArcSwap;
 use cn_dns::{configured::SharedDns, resolver::webpki_root_store};
 use cn_ir::model::{IrProfile, RoutingMode, RuleType};
 use cn_rules::{
-    cnrb::LoadError as CnrbLoadError, CompileError as RuleCompileError, Decision, Query, RuleTable,
+    cnrb::LoadError as CnrbLoadError, CatalogError, CompileError as RuleCompileError, Decision,
+    Query, RuleCatalog, RuleTable,
 };
 use parking_lot::RwLock;
 use rustls::RootCertStore;
@@ -43,7 +44,7 @@ use std::{
     future::Future,
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::Path,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -82,6 +83,8 @@ pub enum RuntimeError {
     #[error(transparent)]
     Rules(#[from] RuleCompileError),
     #[error(transparent)]
+    Catalog(#[from] CatalogError),
+    #[error(transparent)]
     Cnrb(#[from] CnrbLoadError),
     #[error(transparent)]
     Outbound(#[from] ConfigError),
@@ -109,6 +112,8 @@ impl CompiledPolicy {
                         | RuleType::DomainSuffix
                         | RuleType::DomainKeyword
                         | RuleType::DomainRegex
+                        | RuleType::Geosite
+                        | RuleType::RuleSet
                 ) {
                     first_domain_drop = Some(i);
                     break;
@@ -238,6 +243,7 @@ pub struct ProxyRuntime {
     scope: RwLock<NetworkScope>,
     protector: RwLock<Option<SocketProtector>>,
     tls_roots: RwLock<RootCertStore>,
+    rule_assets: RwLock<(Option<PathBuf>, Option<PathBuf>, Option<PathBuf>)>,
     telemetry: Arc<Telemetry>,
     listener_addr: RwLock<Option<SocketAddr>>,
     mode: AtomicU8,
@@ -266,6 +272,7 @@ impl ProxyRuntime {
             scope: RwLock::new(NetworkScope::Standard),
             protector: RwLock::new(None),
             tls_roots: RwLock::new(roots),
+            rule_assets: RwLock::new((None, None, None)),
             telemetry,
             listener_addr: RwLock::new(None),
             mode: AtomicU8::new(encode_routing_mode(RoutingMode::Rule)),
@@ -312,6 +319,15 @@ impl ProxyRuntime {
         *self.bootstrap.write() = bootstrap;
     }
 
+    pub fn set_rule_asset_paths(
+        &self,
+        rule_set_dir: Option<PathBuf>,
+        geoip_path: Option<PathBuf>,
+        geosite_path: Option<PathBuf>,
+    ) {
+        *self.rule_assets.write() = (rule_set_dir, geoip_path, geosite_path);
+    }
+
     pub fn from_profile(profile: &IrProfile) -> Result<Arc<Self>, RuntimeError> {
         Self::from_profile_with_roots(profile, webpki_root_store())
     }
@@ -320,13 +336,22 @@ impl ProxyRuntime {
         profile: &IrProfile,
         roots: RootCertStore,
     ) -> Result<Arc<Self>, RuntimeError> {
+        let catalog = RuleCatalog::from_profile(profile, None, None, None)?;
+        Self::from_profile_with_catalog_and_roots(profile, &catalog, roots)
+    }
+
+    pub fn from_profile_with_catalog_and_roots(
+        profile: &IrProfile,
+        catalog: &RuleCatalog,
+        roots: RootCertStore,
+    ) -> Result<Arc<Self>, RuntimeError> {
         if profile.allow_lan {
             return Err(RuntimeError::Outbound(ConfigError::new(
                 "profile.allow-lan",
                 "allow-lan is not supported; proxy listener must be loopback",
             )));
         }
-        let rules = Arc::new(RuleTable::compile(&profile.rules)?);
+        let rules = Arc::new(RuleTable::compile_profile(profile, catalog)?);
         let outbounds = Arc::new(OutboundTable::from_profile_with_roots(profile, &roots)?);
         let bootstrap = Arc::new(BootstrapDns::from_dns_config(&profile.dns, &roots));
         let runtime = Self::new_with_roots(rules, outbounds, roots);
@@ -464,6 +489,21 @@ impl ProxyRuntime {
     /// active TCP sessions or dropping Fake-IP mappings. If validation fails,
     /// the previous snapshot and group selections remain untouched.
     pub fn reload_profile(&self, profile: &IrProfile) -> Result<(), RuntimeError> {
+        let (rs_dir, geoip, geosite) = self.rule_assets.read().clone();
+        let catalog = RuleCatalog::from_profile(
+            profile,
+            rs_dir.as_deref(),
+            geoip.as_deref(),
+            geosite.as_deref(),
+        )?;
+        self.reload_profile_with_catalog(profile, &catalog)
+    }
+
+    pub fn reload_profile_with_catalog(
+        &self,
+        profile: &IrProfile,
+        catalog: &RuleCatalog,
+    ) -> Result<(), RuntimeError> {
         self.allow_profile_reload()?;
         if profile.allow_lan {
             return Err(RuntimeError::Outbound(ConfigError::new(
@@ -471,7 +511,7 @@ impl ProxyRuntime {
                 "allow-lan is not supported; proxy listener must be loopback",
             )));
         }
-        let rules = Arc::new(RuleTable::compile(&profile.rules)?);
+        let rules = Arc::new(RuleTable::compile_profile(profile, catalog)?);
         let outbounds = {
             let roots = self.tls_roots.read();
             Arc::new(OutboundTable::from_profile_with_roots(profile, &roots)?)

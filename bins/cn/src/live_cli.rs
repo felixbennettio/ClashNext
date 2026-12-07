@@ -200,7 +200,8 @@ pub(crate) struct LatencyArgs {
     pub json: bool,
 }
 
-enum LiveClient {
+#[derive(Clone, Debug)]
+pub(crate) enum LiveClient {
     ControlSocket(SocketAddr),
     HttpController {
         addr: SocketAddr,
@@ -259,7 +260,7 @@ fn parse_http_controller_endpoint(raw: &str) -> Result<SocketAddr, String> {
 }
 
 impl LiveClient {
-    fn from_args(args: &ControllerArgs) -> Result<Self, String> {
+    pub(crate) fn from_args(args: &ControllerArgs) -> Result<Self, String> {
         match (args.control, args.http_controller.as_deref()) {
             (Some(addr), None) => {
                 if !addr.ip().is_loopback() || addr.port() == 0 {
@@ -283,6 +284,14 @@ impl LiveClient {
                 "live runtime command requires --control <IP:PORT> or --http-controller <ADDR>"
                     .into(),
             ),
+        }
+    }
+
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
+    pub(crate) fn endpoint_label(&self) -> String {
+        match self {
+            Self::ControlSocket(addr) => format!("ctrl://{addr}"),
+            Self::HttpController { addr, .. } => format!("http://{addr}"),
         }
     }
 
@@ -392,12 +401,13 @@ impl LiveClient {
         .map_err(|_| "HTTP controller request timed out".to_string())?
     }
 
-    async fn snapshot(&self) -> Result<Value, String> {
+    pub(crate) async fn snapshot_value_with_timeout(
+        &self,
+        wait: Duration,
+    ) -> Result<Value, String> {
         match self {
             Self::ControlSocket(addr) => {
-                let resp =
-                    Self::control_call(*addr, &json!({"op": "snapshot"}), DEFAULT_CTRL_TIMEOUT)
-                        .await?;
+                let resp = Self::control_call(*addr, &json!({"op": "snapshot"}), wait).await?;
                 if resp.get("ok") == Some(&Value::Bool(false)) {
                     let msg = resp["error"].as_str().unwrap_or("snapshot failed");
                     return Err(msg.to_owned());
@@ -405,15 +415,9 @@ impl LiveClient {
                 Ok(resp)
             }
             Self::HttpController { addr, secret } => {
-                let (code, body) = Self::http_call(
-                    *addr,
-                    secret.as_deref(),
-                    "GET",
-                    "/v2/snapshot",
-                    None,
-                    DEFAULT_CTRL_TIMEOUT,
-                )
-                .await?;
+                let (code, body) =
+                    Self::http_call(*addr, secret.as_deref(), "GET", "/v2/snapshot", None, wait)
+                        .await?;
                 if code != 200 {
                     let msg = body["message"].as_str().unwrap_or("unexpected HTTP status");
                     return Err(format!("GET /v2/snapshot failed ({code}): {msg}"));
@@ -423,7 +427,34 @@ impl LiveClient {
         }
     }
 
-    async fn trace(
+    pub(crate) async fn snapshot(&self) -> Result<Value, String> {
+        self.snapshot_value_with_timeout(DEFAULT_CTRL_TIMEOUT).await
+    }
+
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
+    pub(crate) async fn snapshot_with_timeout(
+        &self,
+        wait: Duration,
+    ) -> Result<cn_client::RuntimeSnapshotV2, String> {
+        let val = self.snapshot_value_with_timeout(wait).await?;
+        let snap: cn_client::RuntimeSnapshotV2 = serde_json::from_value(val)
+            .map_err(|e| format!("invalid RuntimeSnapshotV2 payload: {e}"))?;
+        if snap.schema_version != cn_client::RUNTIME_CONTRACT_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported snapshot schema_version {} (expected {})",
+                snap.schema_version,
+                cn_client::RUNTIME_CONTRACT_SCHEMA_VERSION
+            ));
+        }
+        Ok(snap)
+    }
+
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
+    pub(crate) async fn snapshot_typed(&self) -> Result<cn_client::RuntimeSnapshotV2, String> {
+        self.snapshot_with_timeout(DEFAULT_CTRL_TIMEOUT).await
+    }
+
+    pub(crate) async fn trace(
         &self,
         target: Option<&str>,
         ip: Option<IpAddr>,
@@ -493,7 +524,23 @@ impl LiveClient {
         }
     }
 
-    async fn set_mode(&self, mode: &str) -> Result<(), String> {
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
+    pub(crate) async fn trace_typed(
+        &self,
+        target: Option<&str>,
+        ip: Option<IpAddr>,
+        port: Option<u16>,
+        network: Option<&str>,
+        process: Option<&str>,
+        conn_id: Option<u64>,
+    ) -> Result<cn_client::RouteTraceV2, String> {
+        let val = self
+            .trace(target, ip, port, network, process, conn_id)
+            .await?;
+        serde_json::from_value(val).map_err(|e| format!("invalid RouteTraceV2 payload: {e}"))
+    }
+
+    pub(crate) async fn set_mode(&self, mode: &str) -> Result<(), String> {
         match self {
             Self::ControlSocket(addr) => {
                 let resp = Self::control_call(
@@ -529,7 +576,7 @@ impl LiveClient {
         }
     }
 
-    async fn select_group(&self, group: &str, member: &str) -> Result<(), String> {
+    pub(crate) async fn select_group(&self, group: &str, member: &str) -> Result<(), String> {
         match self {
             Self::ControlSocket(addr) => {
                 let resp = Self::control_call(
@@ -568,7 +615,7 @@ impl LiveClient {
         }
     }
 
-    async fn close_connection(&self, id: u64) -> Result<(), String> {
+    pub(crate) async fn close_connection(&self, id: u64) -> Result<(), String> {
         match self {
             Self::ControlSocket(addr) => {
                 let resp = Self::control_call(
@@ -605,7 +652,7 @@ impl LiveClient {
         }
     }
 
-    async fn close_all_connections(&self) -> Result<Option<u64>, String> {
+    pub(crate) async fn close_all_connections(&self) -> Result<Option<u64>, String> {
         match self {
             Self::ControlSocket(addr) => {
                 let resp = Self::control_call(
@@ -643,7 +690,7 @@ impl LiveClient {
         }
     }
 
-    async fn probe(
+    pub(crate) async fn probe(
         &self,
         target: Option<&str>,
         url: &str,
@@ -688,7 +735,7 @@ impl LiveClient {
     }
 }
 
-fn block_on_cli<F: std::future::Future>(fut: F) -> Result<F::Output, String> {
+pub(crate) fn block_on_cli<F: std::future::Future>(fut: F) -> Result<F::Output, String> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -696,7 +743,7 @@ fn block_on_cli<F: std::future::Future>(fut: F) -> Result<F::Output, String> {
         .map(|rt| rt.block_on(fut))
 }
 
-fn format_bytes(bytes: u64) -> String {
+pub(crate) fn format_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -712,11 +759,11 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn format_rate(bps: u64) -> String {
+pub(crate) fn format_rate(bps: u64) -> String {
     format!("{}/s", format_bytes(bps))
 }
 
-fn format_age_ms(age_ms: u64) -> String {
+pub(crate) fn format_age_ms(age_ms: u64) -> String {
     if age_ms < 1_000 {
         format!("{age_ms}ms")
     } else if age_ms < 60_000 {
@@ -735,7 +782,7 @@ fn opt_ms(v: &Value) -> String {
     }
 }
 
-fn sparkline(values: &[u64]) -> String {
+pub(crate) fn sparkline(values: &[u64]) -> String {
     const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     if values.is_empty() {
         return "(no samples yet)".to_string();
@@ -753,7 +800,7 @@ fn sparkline(values: &[u64]) -> String {
         .collect()
 }
 
-fn write_stdout(text: &str) -> Result<(), String> {
+pub(crate) fn write_stdout(text: &str) -> Result<(), String> {
     let mut out = io::stdout().lock();
     out.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
     out.flush().map_err(|e| e.to_string())

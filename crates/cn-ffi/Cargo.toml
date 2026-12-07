@@ -3,9 +3,15 @@ name = "cn-ffi"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [lib]
 crate-type = ["staticlib", "rlib"]
+
+[features]
+default = ["store_edition"]
+store_edition = []
+direct_edition = ["cn-dataplane/direct_edition"]
 
 [dependencies]
 cn-client.workspace = true
@@ -15,6 +21,3 @@ cn-rules.workspace = true
 cn-dataplane.workspace = true
 cn-dns.workspace = true
 tokio.workspace = true
-
-[target.'cfg(target_vendor = "apple")'.dependencies]
-cn-mesh.workspace = true

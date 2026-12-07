@@ -1,0 +1,334 @@
+name: Apple Notarized DMG and TestFlight
+on:
+  workflow_dispatch:
+    inputs:
+      build_notarized_dmg:
+        description: 'Build, sign, and notarize Universal macOS DMG (direct_edition)'
+        required: false
+        default: true
+        type: boolean
+      build_ios:
+        description: 'Archive and validate or upload iOS Store Edition'
+        type: boolean
+        default: true
+      upload_testflight:
+        description: 'Upload signed iOS IPA to TestFlight (false = validate-only dry run)'
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  macos-notarized-dmg:
+    name: macOS Direct Edition Notarized DMG
+    if: github.event_name == 'push' || inputs.build_notarized_dmg == true
+    environment: routeforge-dev
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Python cryptography and XcodeGen
+        run: |
+          python3 -m venv "$RUNNER_TEMP/asc-venv"
+          "$RUNNER_TEMP/asc-venv/bin/pip" install --quiet cryptography
+          echo "$RUNNER_TEMP/asc-venv/bin" >> "$GITHUB_PATH"
+          command -v xcodegen || brew install xcodegen
+
+      - name: Prepare ephemeral signing keychain and ASC API key
+        id: asc
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+        run: |
+          set +x
+          set -euo pipefail
+          if [[ -z "$APPLE_TEAM_ID" || -z "$APP_STORE_CONNECT_ISSUER_ID" || -z "$APP_STORE_CONNECT_KEY_ID" || -z "$APP_STORE_CONNECT_PRIVATE_KEY" ]]; then
+            echo "::error::Missing required routeforge-dev Apple signing secrets"
+            exit 1
+          fi
+
+          KEY_PATH="$RUNNER_TEMP/AuthKey_${APP_STORE_CONNECT_KEY_ID}.p8"
+          KEYCHAIN_PATH="$RUNNER_TEMP/clashnext-signing.keychain-db"
+          KEYCHAIN_PASS=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+
+          python3 -I .github/scripts/asc_provision.py write-p8 --output "$KEY_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user > "$RUNNER_TEMP/previous-keychains"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+
+          if [[ -n "${APPLE_DEVELOPER_ID_P12_BASE64:-}" ]]; then
+            P12_PATH="$RUNNER_TEMP/developer_id.p12"
+            python3 -c 'import base64, os, sys; raw = base64.b64decode(os.environ["APPLE_DEVELOPER_ID_P12_BASE64"]); fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600); os.write(fd, raw); os.close(fd)' "$P12_PATH"
+            security import "$P12_PATH" -k "$KEYCHAIN_PATH" -P "${APPLE_DEVELOPER_ID_P12_PASSWORD:-}" -T /usr/bin/codesign -T /usr/bin/security
+            rm -f "$P12_PATH"
+          fi
+
+          python3 -I .github/scripts/asc_provision.py provision-macos \
+            --issuer-id "$APP_STORE_CONNECT_ISSUER_ID" \
+            --key-id "$APP_STORE_CONNECT_KEY_ID" \
+            --p8-path "$KEY_PATH" \
+            --keychain "$KEYCHAIN_PATH" \
+            --temp-dir "$RUNNER_TEMP"
+
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH" > /dev/null
+          printf 'ASC_KEY_PATH=%s\n' "$KEY_PATH" >> "$GITHUB_ENV"
+
+      - name: Build Universal (arm64 + x86_64) Direct Edition Rust FFI archive
+        run: |
+          rustup target add --toolchain stable aarch64-apple-darwin x86_64-apple-darwin
+          cargo +stable build --release --target aarch64-apple-darwin -p cn-ffi --no-default-features --features direct_edition
+          cargo +stable build --release --target x86_64-apple-darwin -p cn-ffi --no-default-features --features direct_edition
+          mkdir -p "$RUNNER_TEMP/universal-rust"
+          lipo -create \
+            target/aarch64-apple-darwin/release/libcn_ffi.a \
+            target/x86_64-apple-darwin/release/libcn_ffi.a \
+            -output "$RUNNER_TEMP/universal-rust/libcn_ffi.a"
+          lipo -info "$RUNNER_TEMP/universal-rust/libcn_ffi.a"
+
+      - name: Build, sign, package, notarize, and staple ClashNext-macOS.dmg
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          DEV_ID_IDENTITY: ${{ steps.asc.outputs.developer_id_identity }}
+        run: |
+          set +x
+          set -euo pipefail
+          xcodegen generate --spec apps/apple/project.yml
+          auth=(-allowProvisioningUpdates -authenticationKeyPath "$ASC_KEY_PATH" -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID")
+          archive="$RUNNER_TEMP/ClashNext-macOS.xcarchive"
+          xcodebuild -project apps/apple/ClashNext.xcodeproj -scheme ClashNext-macOS \
+            -configuration Release -destination 'generic/platform=macOS' -archivePath "$archive" \
+            ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO ENABLE_HARDENED_RUNTIME=YES \
+            CODE_SIGNING_ALLOWED=YES CODE_SIGN_STYLE=Automatic DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            CN_RUST_LIB_DIR="$RUNNER_TEMP/universal-rust" "${auth[@]}" archive
+          options="$RUNNER_TEMP/mac-export.plist"
+          plutil -create xml1 "$options"
+          plutil -insert method -string developer-id "$options"
+          plutil -insert signingStyle -string automatic "$options"
+          plutil -insert teamID -string "$APPLE_TEAM_ID" "$options"
+          STAGE_DIR="$RUNNER_TEMP/dmg-stage"
+          xcodebuild -exportArchive -archivePath "$archive" -exportPath "$RUNNER_TEMP/mac-export" \
+            -exportOptionsPlist "$options" "${auth[@]}"
+          mkdir -p "$STAGE_DIR"
+          APP_BUNDLE="$STAGE_DIR/ClashNext-macOS.app"
+          ditto "$RUNNER_TEMP/mac-export/ClashNext-macOS.app" "$APP_BUNDLE"
+          codesign --verify --deep --strict "$APP_BUNDLE"
+          ln -s /Applications "$STAGE_DIR/Applications"
+          DMG_PATH="$RUNNER_TEMP/ClashNext-macOS.dmg"
+          hdiutil create -volname ClashNext -srcfolder "$STAGE_DIR" -ov -format UDZO "$DMG_PATH"
+          codesign --force --timestamp --sign "$DEV_ID_IDENTITY" "$DMG_PATH"
+          xcrun notarytool submit "$DMG_PATH" --key "$ASC_KEY_PATH" --key-id "$APP_STORE_CONNECT_KEY_ID" --issuer "$APP_STORE_CONNECT_ISSUER_ID" --wait
+          xcrun stapler staple "$DMG_PATH"
+          xcrun stapler validate "$DMG_PATH"
+          spctl -a -vv -t open --context context:primary-signature "$DMG_PATH"
+          (cd "$RUNNER_TEMP" && shasum -a 256 ClashNext-macOS.dmg > ClashNext-macOS.dmg.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clashnext-macos-dmg
+          path: |
+            ${{ runner.temp }}/ClashNext-macOS.dmg
+            ${{ runner.temp }}/ClashNext-macOS.dmg.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Purge ephemeral keychain and ASC key material
+        if: always()
+        run: |
+          set +x
+          if [[ -f "$RUNNER_TEMP/previous-keychains" ]]; then
+            previous=()
+            while IFS= read -r path; do previous+=("$path"); done < <(sed -E 's/^ *"(.*)"$/\1/' "$RUNNER_TEMP/previous-keychains")
+            security list-keychains -d user -s "${previous[@]}"
+          fi
+          security delete-keychain "$RUNNER_TEMP/clashnext-signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP"/signing_key.pem "$RUNNER_TEMP"/*.cer "$RUNNER_TEMP"/*.p12
+
+  apple-testflight:
+    name: iOS Store Edition Archive and TestFlight
+    if: github.event_name == 'push' || inputs.build_ios
+    environment: routeforge-dev
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: '17.0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Python cryptography and XcodeGen
+        run: |
+          python3 -m venv "$RUNNER_TEMP/asc-venv"
+          "$RUNNER_TEMP/asc-venv/bin/pip" install --quiet cryptography
+          echo "$RUNNER_TEMP/asc-venv/bin" >> "$GITHUB_PATH"
+          command -v xcodegen || brew install xcodegen
+
+      - name: Prepare ephemeral signing keychain and ASC API key
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+        run: |
+          set +x
+          set -euo pipefail
+          if [[ -z "$APPLE_TEAM_ID" || -z "$APP_STORE_CONNECT_ISSUER_ID" || -z "$APP_STORE_CONNECT_KEY_ID" || -z "$APP_STORE_CONNECT_PRIVATE_KEY" ]]; then
+            echo "::error::Missing required routeforge-dev Apple signing secrets"
+            exit 1
+          fi
+
+          KEY_PATH="$RUNNER_TEMP/AuthKey_${APP_STORE_CONNECT_KEY_ID}.p8"
+          KEYCHAIN_PATH="$RUNNER_TEMP/clashnext-signing.keychain-db"
+          KEYCHAIN_PASS=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+
+          python3 -I .github/scripts/asc_provision.py write-p8 --output "$KEY_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user > "$RUNNER_TEMP/previous-keychains"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+
+          python3 -I .github/scripts/asc_provision.py provision-ios \
+            --issuer-id "$APP_STORE_CONNECT_ISSUER_ID" \
+            --key-id "$APP_STORE_CONNECT_KEY_ID" \
+            --p8-path "$KEY_PATH" \
+            --keychain "$KEYCHAIN_PATH" \
+            --temp-dir "$RUNNER_TEMP"
+
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH" > /dev/null
+          printf 'ASC_KEY_PATH=%s\n' "$KEY_PATH" >> "$GITHUB_ENV"
+
+      - name: Build iOS Store Edition libcn_ffi.a and verify zero external bridge symbols
+        run: |
+          rustup target add --toolchain stable aarch64-apple-ios
+          cargo +stable build --release --target aarch64-apple-ios -p cn-ffi
+          ARCHIVE="target/aarch64-apple-ios/release/libcn_ffi.a"
+          test -f "$ARCHIVE"
+          nm -g "$ARCHIVE" > "$RUNNER_TEMP/ios-symbols.txt"
+          if grep -E 'BridgeSupervisor|spawn_bridge|cn_session_open' "$RUNNER_TEMP/ios-symbols.txt"; then
+            echo "::error::Forbidden external bridge or retired symbol found in iOS store_edition archive"
+            exit 1
+          fi
+          python3 -I -c '
+          import pathlib, sys
+          blob = pathlib.Path(sys.argv[1]).read_bytes()
+          for marker in (b"BridgeSupervisor", b"cannot start bridge executable", b"--engine-bin"):
+              assert marker not in blob, f"Forbidden bridge marker {marker!r} present in store_edition archive"
+          print("Verified zero external bridge symbols/markers in iOS store_edition libcn_ffi.a")
+          ' "$ARCHIVE"
+
+      - name: Archive, export IPA, and validate or upload to TestFlight
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          SHOULD_UPLOAD: ${{ github.event_name == 'push' || inputs.upload_testflight == true }}
+        run: |
+          set +x
+          set -euo pipefail
+          xcodegen generate --spec apps/apple/project.yml
+
+          ARCHIVE_PATH="$RUNNER_TEMP/ClashNext-iOS.xcarchive"
+          EXPORT_DIR="$RUNNER_TEMP/ipa-export"
+          EXPORT_PLIST="$RUNNER_TEMP/ExportOptions.plist"
+
+          cat > "$EXPORT_PLIST" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>method</key>
+              <string>app-store-connect</string>
+              <key>signingStyle</key>
+              <string>automatic</string>
+              <key>teamID</key>
+              <string>${APPLE_TEAM_ID}</string>
+              <key>uploadSymbols</key>
+              <true/>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$EXPORT_PLIST"
+
+          xcodebuild \
+            -project apps/apple/ClashNext.xcodeproj \
+            -scheme ClashNext-iOS \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$ARCHIVE_PATH" \
+            CODE_SIGNING_ALLOWED=YES \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            CODE_SIGN_STYLE=Automatic \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            CN_RUST_LIB_DIR="$PWD/target/aarch64-apple-ios/release" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
+            -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID" \
+            archive
+
+          xcodebuild \
+            -exportArchive \
+            -archivePath "$ARCHIVE_PATH" \
+            -exportPath "$EXPORT_DIR" \
+            -exportOptionsPlist "$EXPORT_PLIST" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
+            -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"
+
+          IPA_PATH=$(find "$EXPORT_DIR" -maxdepth 1 -name '*.ipa' | head -n 1)
+          test -n "$IPA_PATH"
+          export API_PRIVATE_KEYS_DIR="$RUNNER_TEMP"
+
+          if [[ "$SHOULD_UPLOAD" == "true" ]]; then
+            xcrun altool --upload-app \
+              -f "$IPA_PATH" \
+              -t ios \
+              --apiKey "$APP_STORE_CONNECT_KEY_ID" \
+              --apiIssuer "$APP_STORE_CONNECT_ISSUER_ID"
+          else
+            xcrun altool --validate-app \
+              -f "$IPA_PATH" \
+              -t ios \
+              --apiKey "$APP_STORE_CONNECT_KEY_ID" \
+              --apiIssuer "$APP_STORE_CONNECT_ISSUER_ID"
+          fi
+
+      - name: Purge ephemeral keychain, provisioning profiles, and ASC key material
+        if: always()
+        run: |
+          set +x
+          if [[ -f "$RUNNER_TEMP/installed_profiles.txt" ]]; then
+            while IFS= read -r prof; do
+              [[ -n "$prof" ]] && rm -f "$prof"
+            done < "$RUNNER_TEMP/installed_profiles.txt"
+            rm -f "$RUNNER_TEMP/installed_profiles.txt"
+          fi
+          if [[ -f "$RUNNER_TEMP/previous-keychains" ]]; then
+            previous=()
+            while IFS= read -r path; do previous+=("$path"); done < <(sed -E 's/^ *"(.*)"$/\1/' "$RUNNER_TEMP/previous-keychains")
+            security list-keychains -d user -s "${previous[@]}"
+          fi
+          security delete-keychain "$RUNNER_TEMP/clashnext-signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP"/signing_key.pem "$RUNNER_TEMP"/*.cer

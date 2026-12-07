@@ -1,0 +1,50 @@
+name: HarmonyOS native client
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  native:
+    name: OpenHarmony API 12 / ARM64 store client
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check Stage project and ArkTS bindings
+        run: python3 -I apps/harmonyos/tools/check_project.py
+      - name: Install OpenHarmony 5.0.0.71 native SDK
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=ohos-sdk-windows_linux-public.tar.gz
+          curl --fail --location --retry 3 "https://repo.huaweicloud.com/openharmony/os/5.0.0-Release/$archive" -o "$archive"
+          echo "f06a2a8ae38a3cf01c583557f5a4bb1e6e3626df975599aa71f4a59e9af70ecc  $archive" | sha256sum -c -
+          member=linux/native-linux-x64-5.0.0.71-Release.zip
+          ets=linux/ets-linux-x64-5.0.0.71-Release.zip
+          tar -xzf "$archive" "$member" "$ets"
+          rm "$archive"
+          unzip -q "$member" -d ohos
+          unzip -q "$ets" '*/api/@ohos.net.vpnExtension.d.ts' '*/api/@ohos.app.ability.VpnExtensionAbility.d.ts' -d ohos
+          rm "$member" "$ets"
+          python3 -I "$GITHUB_WORKSPACE/apps/harmonyos/tools/check_project.py" --api "$PWD/ohos/ets/api"
+          test -x ohos/native/llvm/bin/clang
+          echo "OHOS_NATIVE=$PWD/ohos/native" >> "$GITHUB_ENV"
+      - name: Resolve the Rust 1.82 graph
+        run: |
+          rustup toolchain install 1.82.0 --profile minimal --target aarch64-unknown-linux-ohos
+          cargo +stable generate-lockfile
+          cargo +stable update -p idna_adapter --precise 1.2.0
+      - name: Cross-build Rust and link the N-API module
+        run: bash apps/harmonyos/tools/build-native.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clashnext-ohos-arm64-store
+          path: target/harmonyos/libclashnext.so
+          if-no-files-found: error

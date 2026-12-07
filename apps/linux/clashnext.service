@@ -1,0 +1,13 @@
+[Unit]
+Description=ClashNext user loopback proxy
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/clashnext-linux --headless --listen 127.0.0.1:7890 --profile %E/clashnext/profile.yaml
+Restart=on-failure
+RestartSec=3s
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

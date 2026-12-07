@@ -1,0 +1,70 @@
+name: Linux native client
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux:
+    name: Linux client / Rust 1.82
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: apps/linux
+        shell: bash
+    env:
+      CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build and smoke-test dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev \
+            libfontconfig1-dev libudev-dev libx11-xcb-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            xvfb xauth xdotool imagemagick python3-pil python3-license-expression fonts-dejavu dbus-user-session
+          rustup toolchain install 1.82.0 --profile minimal
+      - name: Resolve the isolated Linux graph and compile the shipped GUI at MSRV
+        run: |
+          cargo +stable generate-lockfile
+          cargo +stable update -p idna_adapter --precise 1.2.0
+          cargo +1.82.0 build --locked --release
+          cargo +1.82.0 test --locked --release
+      - name: Record linked dependencies and check license and crypto boundaries
+        run: /usr/bin/python3 ci/notices.py THIRD_PARTY.txt
+      - name: Exercise the headless user service and capture both native themes
+        run: |
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl start "user@$(id -u).service"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          xvfb-run -a -s '-screen 0 1280x900x24' bash ci/smoke.sh target/release/clashnext-linux "$RUNNER_TEMP/screenshots"
+      - name: Sign, verify and reproduce the package
+        run: |
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          signing=$(mktemp -d)
+          trap 'rm -rf "$signing"' EXIT
+          export SIGN_KEY="$signing/key.pem" SIGN_CERT="$signing/cert.pem"
+          openssl req -x509 -newkey rsa:3072 -sha256 -nodes -days 30 -subj '/CN=ClashNext Linux CI/' -keyout "$SIGN_KEY" -out "$SIGN_CERT"
+          for dir in dist repeat; do
+            ./package.sh target/release/clashnext-linux THIRD_PARTY.txt "$RUNNER_TEMP/$dir"
+          done
+          diff -r "$RUNNER_TEMP/dist" "$RUNNER_TEMP/repeat"
+          cd "$RUNNER_TEMP/dist"
+          openssl verify -check_ss_sig -CAfile signer.pem signer.pem
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clashnext-linux-x86_64
+          if-no-files-found: error
+          path: ${{ runner.temp }}/dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clashnext-linux-screenshots
+          if-no-files-found: error
+          path: ${{ runner.temp }}/screenshots/*.png

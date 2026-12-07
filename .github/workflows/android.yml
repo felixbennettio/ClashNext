@@ -11,7 +11,7 @@ jobs:
   debug:
     name: Android debug import
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,6 +29,8 @@ jobs:
       - name: Build native libraries for phone and emulator
         run: |
           sdkmanager 'ndk;27.2.12479018' 'cmake;3.22.1' 'platforms;android-35' 'build-tools;35.0.0'
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
           tools="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$tools/aarch64-linux-android29-clang"
           export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$tools/x86_64-linux-android29-clang"
@@ -41,6 +43,8 @@ jobs:
           rustup target add aarch64-linux-android x86_64-linux-android
           for target in aarch64-linux-android x86_64-linux-android; do
             cargo build --release --target "$target" -p cn-ffi
+            features=$(cargo tree --locked -e features --target "$target" -p cn-ffi)
+            if grep -Fq 'feature "direct_edition"' <<< "$features"; then exit 1; fi
             # Check the static archive used by JNI for each ABI.
             symbols=$("$tools/llvm-nm" --defined-only --extern-only --format=just-symbols \
               "target/$target/release/libcn_ffi.a")
@@ -62,20 +66,37 @@ jobs:
               fi
             done
           done
+      - name: Create public CI debug identity
+        run: |
+          python3 -m venv "$RUNNER_TEMP/android-ci"
+          "$RUNNER_TEMP/android-ci/bin/pip" install pycryptodome==3.23.0 cryptography==46.0.5 Pillow==12.1.1
+          keystore="$RUNNER_TEMP/android-ci.p12"
+          "$RUNNER_TEMP/android-ci/bin/python" -I .github/scripts/android_debug_identity.py "$keystore" > "$RUNNER_TEMP/cert-sha256"
+          echo "CN_ANDROID_CI_KEYSTORE=$keystore" >> "$GITHUB_ENV"
       - name: Build and verify debug APK
         run: |
           gradle -p apps/android :app:assembleDebug :app:assembleDebugAndroidTest
           apk=apps/android/app/build/outputs/apk/debug/app-debug.apk
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$apk" | grep -F 'CN=Android Debug'
-          permissions=$("$ANDROID_HOME/build-tools/35.0.0/aapt2" dump permissions "$apk")
-          if grep -Fq 'android.permission.INTERNET' <<< "$permissions"; then
-            echo 'Offline inspector unexpectedly requests internet access' >&2
-            exit 1
-          fi
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          certs=$("$tools/apksigner" verify --print-certs "$apk")
+          grep -F 'CN=Android Debug' <<< "$certs"
+          grep -F "certificate SHA-256 digest: $(cat "$RUNNER_TEMP/cert-sha256")" <<< "$certs"
+          permissions=$("$tools/aapt2" dump permissions "$apk")
+          for p in INTERNET FOREGROUND_SERVICE FOREGROUND_SERVICE_SYSTEM_EXEMPTED; do
+            grep -F "'android.permission.$p'" <<< "$permissions"
+          done
+          if grep -Eq 'BIND_VPN_SERVICE|READ_EXTERNAL_STORAGE|MANAGE_EXTERNAL_STORAGE|ACCESS_FINE_LOCATION' <<< "$permissions"; then exit 1; fi
           entries=$(unzip -Z1 "$apk")
           for abi in arm64-v8a x86_64; do
             grep -Fxq "lib/$abi/libcn_profile_jni.so" <<< "$entries"
           done
+          mkdir -p android-artifacts
+          cp "$apk" android-artifacts/clashnext-android-debug.apk
+          # Repackage from the same compiled inputs and compare the signed APK bytes.
+          rm "$apk"
+          gradle -p apps/android --no-build-cache :app:assembleDebug
+          cmp "$apk" android-artifacts/clashnext-android-debug.apk
+          (cd android-artifacts && sha256sum clashnext-android-debug.apk > SHA256SUMS)
       - name: Allow the runner to use KVM
         run: |
           sudo setfacl -m "u:$(id -un):rw" /dev/kvm
@@ -84,10 +105,10 @@ jobs:
           api-level: 35
           arch: x86_64
           disable-animations: true
-          script: python3 -I .github/scripts/android_inspect.py
+          script: '"$RUNNER_TEMP/android-ci/bin/python" -I .github/scripts/android_inspect.py'
       - uses: actions/upload-artifact@v4
         with:
           name: android-inspector
-          path: android-inspector.png
+          path: android-artifacts/
           if-no-files-found: error
           retention-days: 7

@@ -6,11 +6,11 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-direct_edition = ["tokio/process", "dep:tempfile", "dep:argon2", "cn-mesh/direct_edition"]
+direct_edition = ["tokio/process", "dep:tempfile", "cn-mesh/direct_edition"]
 
 [dependencies]
 aes = "0.8"
-argon2 = { workspace = true, optional = true }
+argon2.workspace = true
 arc-swap.workspace = true
 async-io = "2.6"
 base64.workspace = true

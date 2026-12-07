@@ -15,6 +15,7 @@ use crate::{
         VlessUpstream, UDP_BUFFER_LEN,
     },
     shadowtls::ShadowTls,
+    snell::SnellUpstream,
     socks4::Socks4Upstream,
     ss2022::{is_ss2022_cipher, Shadowsocks2022Upstream},
     ssh::SshUpstream,
@@ -112,7 +113,7 @@ pub struct Socks5Upstream {
     #[cfg(feature = "direct_edition")]
     bridge_udp: Option<Arc<ShadowsocksUpstream>>,
     #[cfg(feature = "direct_edition")]
-    pub(crate) snell_quic: Option<Arc<crate::bridge::snell_quic::Upstream>>,
+    pub(crate) snell_quic: Option<Arc<crate::snell::quic::Upstream>>,
 }
 
 impl fmt::Debug for Socks5Upstream {
@@ -589,6 +590,7 @@ pub(crate) enum RouteAction {
     Juicity(JuicityUpstream),
     AnyTls(AnyTlsUpstream),
     ShadowTls(ShadowTls),
+    Snell(SnellUpstream),
     #[cfg(feature = "direct_edition")]
     Tail(Arc<crate::tail::Tail>),
     WireGuard(WireGuardOutbound, Option<Arc<OutboundNode>>),
@@ -615,6 +617,7 @@ impl RouteAction {
             Self::Juicity(u) => Some(u.upstream_endpoint()),
             Self::AnyTls(u) => Some(u.upstream_endpoint()),
             Self::ShadowTls(u) => Some(u.upstream_endpoint()),
+            Self::Snell(u) => Some(u.upstream_endpoint()),
             #[cfg(feature = "direct_edition")]
             Self::Tail(_) => None,
             Self::WireGuard(u, _) => Some(u.upstream_endpoint()),
@@ -642,6 +645,7 @@ impl RouteAction {
             Self::Juicity(u) => u.supports_udp(),
             Self::AnyTls(u) => u.supports_udp(),
             Self::ShadowTls(_) => false,
+            Self::Snell(u) => u.supports_udp(),
             #[cfg(feature = "direct_edition")]
             Self::Tail(u) => u.udp,
             Self::WireGuard(u, _) => u.udp_enabled(),
@@ -722,6 +726,7 @@ impl fmt::Debug for RouteAction {
                 .debug_tuple("ShadowTLS")
                 .field(u.upstream_endpoint())
                 .finish(),
+            Self::Snell(u) => f.debug_tuple("Snell").field(u.upstream_endpoint()).finish(),
             Self::AnyTls(u) => f
                 .debug_tuple("AnyTLS")
                 .field(u.upstream_endpoint())
@@ -1314,6 +1319,7 @@ impl OutboundTable {
                 RouteAction::Juicity(_) => "JUICITY",
                 RouteAction::AnyTls(_) => "AnyTLS",
                 RouteAction::ShadowTls(_) => "ShadowTLS",
+                RouteAction::Snell(_) => "Snell",
                 #[cfg(feature = "direct_edition")]
                 RouteAction::Tail(_) => "Tailscale",
                 RouteAction::WireGuard(..) => "WireGuard",
@@ -1829,6 +1835,7 @@ pub(crate) fn compile_node(
         OutboundSettings::ShadowTls { .. } => {
             Ok(RouteAction::ShadowTls(ShadowTls::from_node(node, roots)?))
         }
+        OutboundSettings::Snell { .. } => Ok(RouteAction::Snell(SnellUpstream::from_node(node)?)),
         OutboundSettings::WireGuard { .. } => {
             let upstream = WireGuardOutbound::from_node(node)?;
             let config = upstream

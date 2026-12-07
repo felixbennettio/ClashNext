@@ -38,7 +38,7 @@ Juicity v0 使用经验证的 QUIC TLS 1.3 与 h3 ALPN。原生出站支持 TCP 
 
 NaiveProxy 原生出站在两个版本中均可用。支持 Sing-box 1.13 格式的 `type: naive`、用户名／密码和可选 `tls.server_name`。直连上游使用数字 IP，TLS 验证证书链、服务器名称和 `h2` ALPN。每个 TCP 目标使用单独的 HTTP/2 CONNECT 连接，协商填充类型 1（兼容旧版 `Padding` 响应头），双向各前八条记录带填充。Ubuntu 和 Windows CI 配置了独立 Sing-box v1.12.13 入站，检查配置往返、跨填充边界的收发、错误密码、证书名称不匹配和不受信证书时目标不可达。尚未覆盖 QUIC／HTTP/3、UDP-over-TCP、HTTP/1.1、无填充、其他填充模式、连接复用、Chromium TLS／HTTP 指纹、Clash／Surge 配置、官方 Caddy 对端和多跳互操作。
 
-直装版外部桥接支持 SSR TCP 和显式开启的 UDP。用 `cargo build -p cn --features direct_edition` 构建 CLI 后，通过 `cn proxy serve --profile profile.yaml --bridge-mihomo /path/to/mihomo` 显式选择 Mihomo v1.19.15。每个进入已编译策略的 SSR 节点使用独立进程和认证回环 SOCKS5。启用 UDP 时，同一子进程使用独立随机密钥的回环 AES-128-GCM 入口。配置经标准输入投递。出站要求数字 IP，保留 `cipher`、`protocol`、`obfs` 及其参数。SSR 上游 detour、自定义 socket 参数和桥接配置热重载待后续覆盖。
+直装版外部桥接支持 SSR TCP 和显式开启的 UDP。用 `cargo build -p cn --features direct_edition` 构建 CLI 后，通过 `cn proxy serve --profile profile.yaml --engine mihomo --engine-bin /path/to/mihomo` 显式选择 Mihomo v1.19.15（同样支持 `--engine sing-box --engine-bin /path/to/sing-box` 与 `--engine xray --engine-bin /path/to/xray`；默认 `--engine rust-native` 不启动外部进程）。每个进入已编译策略的桥接节点使用独立进程和认证回环 SOCKS5。启用 UDP 时，同一子进程使用独立随机密钥的回环 AES-128-GCM 入口。SSR 出站要求数字 IP，保留 `cipher`、`protocol`、`obfs` 及其参数。SSR 上游 detour、自定义 socket 参数和桥接配置热重载待后续覆盖。
 
 SSR 桌面 CI 配置如下。新增用例的转发结果以 Ubuntu 和 Windows 两项工作流为准。
 
@@ -50,14 +50,14 @@ SSR 桌面 CI 配置如下。新增用例的转发结果以 Ubuntu 和 Windows �
 
 独立编解码器取自 [shadowsocksrr/shadowsocksr 的固定提交](https://github.com/shadowsocksrr/shadowsocksr/tree/fd723a92c488d202b407323f0512987346944136)。测试使用其服务端协议和混淆代码，以跨平台密码库提供底层算法。受控套接字只连接预设的 IPv4 回环目标。各用例检查上游不可达、子进程退出时无直连降级，以及回环 DIRECT 仍可用。完整的 cipher × protocol × obfs 笛卡尔积、IPv6 和公网部署不在此矩阵内。
 
-Snell v4/v5 的 TCP 和常规 UDP 使用 Mihomo v1.19.34 的 v4 兼容传输。`udp: true` 默认使用 UDP over TCP。需要 v5 QUIC 中继时，为 QUIC 流量配置独立节点，在 Clash YAML 节点上同时指定 `version: 5`、`udp: true` 和 ClashNext 扩展 `udp-mode: quic`。例如：
+Snell v1–v5 在商店版和直装版中均由默认 `rust-native` 引擎原生支持（覆盖 v1 ChaCha20-Poly1305、v2–v5 AES-128-GCM、simple-obfs `http`/`tls`、v3–v5 UDP over TCP 及 v5 QUIC UDP），直装版也可显式通过 `--engine mihomo --engine-bin /path/to/mihomo` 切换至 Mihomo v1.19.34 兼容路径。`udp: true` 默认使用 UDP over TCP。需要 v5 QUIC 中继时，为 QUIC 流量配置独立节点，在 Clash YAML 节点上同时指定 `version: 5`、`udp: true` 和 ClashNext 扩展 `udp-mode: quic`。例如：
 
 ```yaml
 proxies:
   - {name: quic-edge, type: snell, server: 192.0.2.1, port: 2333, psk: "replace-me", version: 5, udp: true, udp-mode: quic}
 ```
 
-该节点仍要求 `direct_edition` 和显式的 `--bridge-mihomo`，TCP 由桥接进程处理。服务端需在同端口启用 QUIC UDP 监听（OpenSnell 的 `quic = true`）。常规 UDP 可路由到省略 `udp-mode` 或指定 `udp-mode: over-tcp` 的节点。QUIC 模式仅为 QUIC v1/v2 Initial 形态且至少 1200 字节的首包建立映射，不按端口猜测，也不在失败时改走直连。首包携带加密的目标和报文，后续双向数据报按原样中继，内层 QUIC 的认证由应用负责。SOCKS5 UDP ASSOCIATE 中每个客户端端点和目标使用独立的已连接 UDP 套接字，每个关联最多 16 条流，空闲 120 秒回收。
+服务端需在同端口启用 QUIC UDP 监听（OpenSnell 的 `quic = true`）。常规 UDP 可路由到省略 `udp-mode` 或指定 `udp-mode: over-tcp` 的节点。QUIC 模式仅为 QUIC v1/v2 Initial 形态且至少 1200 字节的首包建立映射，不按端口猜测，也不在失败时改走直连。首包携带加密的目标和报文，后续双向数据报按原样中继，内层 QUIC 的认证由应用负责。SOCKS5 UDP ASSOCIATE 中每个客户端端点和目标使用独立的已连接 UDP 套接字，每个关联最多 16 条流，空闲 120 秒回收。
 
 Ubuntu/Windows 的 `snell45_peer.py` 使用固定 SHA-256 的 OpenSnell v1.0.4 发布程序。报文级用例验证解封装、连续报文、反向多包、错误来源端口和错误 PSK。独立的流用例让 Quinn 0.11.9 客户端经 cn 的 SOCKS5 UDP ASSOCIATE 和专用 Snell 中继连接回环 Quinn 服务端，使用本次签发的 CA 和证书 DNS 名称完成 QUIC/TLS 1.3 握手，并校验双向流上的请求和响应。测试核对 OpenSnell 记录的目标与 Initial 长度，并核实目标看到的 UDP 来源端口属于本次 OpenSnell 进程。HTTP/3 应用协议仍待验证。[OpenSnell v1.0.4 线格式](https://github.com/missuo/opensnell/tree/v1.0.4#quic-envelope-layout-v5-only--client--server-first-packet-of-a-flow)
 

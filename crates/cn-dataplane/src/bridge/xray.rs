@@ -77,6 +77,7 @@ pub(super) fn prepare(node: &OutboundNode) -> Result<PendingWorker, ConfigError>
     Ok(PendingWorker {
         reservation,
         ss_reservation: None,
+        state_dir: None,
         config: Zeroizing::new(config),
         ingress: Socks5Upstream::bridged(address, INBOUND_USER.into(), password, active, None),
         alive,
@@ -299,8 +300,9 @@ proxy-groups: [{name: Group, type: select, proxies: [native, edge]}]
 rules: ['MATCH,Group']
 "#).unwrap();
         let roots = rustls::RootCertStore::empty();
-        let prepare =
-            |all| super::super::prepare_workers(&profile, &roots, all, super::super::Engine::Xray);
+        let prepare = |all| {
+            super::super::prepare_workers(&profile, &roots, all, super::super::Engine::Xray, None)
+        };
         let (table, workers) = prepare(false).unwrap();
         assert_eq!(workers.len(), 1);
         assert!(table.proxy_node_names().any(|name| name == "native"));

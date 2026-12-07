@@ -75,16 +75,17 @@ jobs:
             cn="$cn.exe"
           fi
           export CLASHNEXT_TEST_CN="$cn"
-          python -I -c 'import os, pathlib, subprocess; p = os.environ["CLASHNEXT_TEST_CN"]; assert b"--bridge-mihomo" not in subprocess.check_output([p, "proxy", "serve", "--help"]); assert b"cannot start Mihomo" not in pathlib.Path(p).read_bytes(); print("default edition excludes Mihomo option and bridge startup code", flush=True)'
+          python -I -c 'import os, pathlib, subprocess; p = os.environ["CLASHNEXT_TEST_CN"]; help_text = subprocess.check_output([p, "proxy", "serve", "--help"]); assert b"--engine-bin" not in help_text; assert b"mihomo" not in help_text; assert b"cannot start bridge executable" not in pathlib.Path(p).read_bytes(); print("default edition excludes external engine options and bridge startup code", flush=True)'
           python -I -c 'import os, subprocess; assert b"--tail-control" not in subprocess.check_output([os.environ["CLASHNEXT_TEST_CN"], "proxy", "serve", "--help"])'
-          python -I -c 'import os, subprocess; assert b"--bridge-xray" not in subprocess.check_output([os.environ["CLASHNEXT_TEST_CN"], "proxy", "serve", "--help"])'
-          python -I -c 'import os, subprocess; help_text = subprocess.check_output([os.environ["CLASHNEXT_TEST_CN"], "doctor", "--help"]); assert b"--bridge-" not in help_text; print("Store doctor excludes external engine probes", flush=True)'
+          python -I -c 'import os, subprocess; help_text = subprocess.check_output([os.environ["CLASHNEXT_TEST_CN"], "doctor", "--help"]); assert b"--engine-bin" not in help_text; assert b"mihomo" not in help_text; print("Store doctor excludes external engine probes", flush=True)'
           cargo +stable test -p cn-ir --lib snell
+          cargo +stable test -p cn-dataplane --lib snell::tests
           cargo +stable test -p cn-dataplane --lib --features direct_edition tail::tests
           cargo +stable test -p cn-dataplane --lib --features direct_edition bridge::tests
           cargo +stable build -p cn --bin cn --features direct_edition
           python -I .github/scripts/xray_bridge_peer.py
-          python -I -c 'import os, subprocess; assert b"--tail-control" in subprocess.check_output([os.environ["CLASHNEXT_TEST_CN"], "proxy", "serve", "--help"])'
+          python -I .github/scripts/singbox_bridge_peer.py
+          python -I -c 'import os, subprocess; help_text = subprocess.check_output([os.environ["CLASHNEXT_TEST_CN"], "proxy", "serve", "--help"]); assert b"--tail-control" in help_text and b"--engine-bin" in help_text'
           case "$RUNNER_OS" in
             Windows) wheel=pycryptodome-3.23.0-cp37-abi3-win_amd64.whl
               url=https://files.pythonhosted.org/packages/54/2f/e97a1b8294db0daaa87012c24a7bb714147c7ade7656973fd6c736b484ff/pycryptodome-3.23.0-cp37-abi3-win_amd64.whl

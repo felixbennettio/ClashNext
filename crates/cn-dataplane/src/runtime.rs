@@ -19,6 +19,7 @@ use crate::{
         bind_udp_matching, BoxStream, ShadowsocksUdpSession, ShadowsocksUpstream, TrojanUdpSession,
         UpstreamEndpoint, VlessUpstream, UDP_BUFFER_LEN,
     },
+    snell::SnellUdp,
     ss2022::Shadowsocks2022Udp,
     telemetry::{
         ConnectionSnapshot, FailureKind, NodeLease, SessionGuard, Telemetry, TelemetrySnapshot,
@@ -78,6 +79,34 @@ const fn decode_routing_mode(raw: u8) -> RoutingMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EngineBackend {
+    #[default]
+    RustNative,
+    Mihomo,
+    SingBox,
+    Xray,
+}
+
+const fn encode_engine_backend(engine: EngineBackend) -> u8 {
+    match engine {
+        EngineBackend::RustNative => 0,
+        EngineBackend::Mihomo => 1,
+        EngineBackend::SingBox => 2,
+        EngineBackend::Xray => 3,
+    }
+}
+
+const fn decode_engine_backend(raw: u8) -> EngineBackend {
+    match raw {
+        1 => EngineBackend::Mihomo,
+        2 => EngineBackend::SingBox,
+        3 => EngineBackend::Xray,
+        _ => EngineBackend::RustNative,
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum RuntimeError {
     #[error(transparent)]
@@ -131,8 +160,7 @@ impl CompiledPolicy {
 
 pub(crate) enum UdpDispatch {
     Reply(Vec<u8>),
-    #[cfg(feature = "direct_edition")]
-    SnellQuic(crate::bridge::snell_quic::Route),
+    SnellQuic(crate::snell::quic::Route),
 }
 
 pub(crate) enum UdpFlowTransport {
@@ -153,8 +181,8 @@ pub(crate) enum UdpFlowTransport {
 pub(crate) enum ProxyUdpSession {
     #[cfg(feature = "direct_edition")]
     Bridge(ShadowsocksUdpSession, tokio::sync::watch::Receiver<()>),
-    #[cfg(feature = "direct_edition")]
-    SnellQuic(crate::bridge::snell_quic::Session),
+    SnellQuic(crate::snell::quic::Session),
+    Snell(SnellUdp),
     Vless(VlessUdp),
     Vmess(VmessUdp),
     Shadowsocks2022(Shadowsocks2022Udp),
@@ -173,8 +201,8 @@ impl ProxyUdpSession {
             Self::Bridge(session, alive) => {
                 crate::bridge::while_worker_alive(alive, session.send(payload)).await
             }
-            #[cfg(feature = "direct_edition")]
             Self::SnellQuic(session) => session.send(payload).await,
+            Self::Snell(session) => session.send(payload).await,
             Self::Vmess(session) => session.send(payload).await,
             Self::Vless(session) => session.send(payload).await,
             Self::Shadowsocks2022(session) => session.send(payload).await,
@@ -201,8 +229,8 @@ impl ProxyUdpSession {
                 })
                 .await
             }
-            #[cfg(feature = "direct_edition")]
             Self::SnellQuic(session) => session.recv().await,
+            Self::Snell(session) => session.recv().await,
             Self::Vmess(session) => session.recv().await,
             Self::Vless(session) => session.recv().await,
             Self::Shadowsocks2022(session) => session.recv().await,
@@ -247,6 +275,7 @@ pub struct ProxyRuntime {
     telemetry: Arc<Telemetry>,
     listener_addr: RwLock<Option<SocketAddr>>,
     mode: AtomicU8,
+    engine: AtomicU8,
     sniff_enabled: AtomicBool,
     signed_rule_source: AtomicBool,
     supervised_outbounds: AtomicBool,
@@ -276,6 +305,7 @@ impl ProxyRuntime {
             telemetry,
             listener_addr: RwLock::new(None),
             mode: AtomicU8::new(encode_routing_mode(RoutingMode::Rule)),
+            engine: AtomicU8::new(encode_engine_backend(EngineBackend::RustNative)),
             sniff_enabled: AtomicBool::new(false),
             signed_rule_source: AtomicBool::new(false),
             supervised_outbounds: AtomicBool::new(false),
@@ -289,6 +319,16 @@ impl ProxyRuntime {
     pub fn set_routing_mode(&self, mode: RoutingMode) {
         self.mode
             .store(encode_routing_mode(mode), Ordering::Release);
+    }
+
+    pub fn engine_backend(&self) -> EngineBackend {
+        decode_engine_backend(self.engine.load(Ordering::Acquire))
+    }
+
+    #[cfg(feature = "direct_edition")]
+    pub(crate) fn set_engine_backend(&self, engine: EngineBackend) {
+        self.engine
+            .store(encode_engine_backend(engine), Ordering::Release);
     }
 
     pub fn lock_supervised_outbounds(&self) {
@@ -1284,6 +1324,7 @@ impl ProxyRuntime {
                     RouteAction::Shadowsocks2022(u) => {
                         u.connect_over_stream(transport, target).await
                     }
+                    RouteAction::Snell(u) => u.connect_over_stream(transport, target).await,
                     RouteAction::Vless(_) => unreachable!(),
                     RouteAction::Vmess(u) => u.connect_over_stream(transport, &target).await,
                 }?;
@@ -1787,6 +1828,32 @@ impl ProxyRuntime {
                         Vec::new(),
                     ))
                 }
+                RouteAction::Snell(upstream) if upstream.supports_udp() => {
+                    if upstream.is_quic() {
+                        let peer = self
+                            .resolve_direct_upstream(upstream.upstream_endpoint())
+                            .await?;
+                        let protector = self.socket_protector();
+                        let session = upstream.quic_route(peer, protector, target)?.open().await?;
+                        return Ok((
+                            UdpFlowTransport::Proxy(ProxyUdpSession::SnellQuic(session)),
+                            Vec::new(),
+                        ));
+                    }
+                    let (stream, _, leases) = self
+                        .open_endpoint_transport(
+                            policy,
+                            upstream.upstream_endpoint(),
+                            hop_num,
+                            false,
+                        )
+                        .await?;
+                    let session = upstream.open_udp_over_stream(stream, target).await?;
+                    Ok((
+                        UdpFlowTransport::Proxy(ProxyUdpSession::Snell(session)),
+                        leases,
+                    ))
+                }
                 #[cfg(feature = "direct_edition")]
                 RouteAction::Tail(tail) => {
                     let protector = self.socket_protector();
@@ -2082,7 +2149,6 @@ impl ProxyRuntime {
             .await?
         {
             UdpDispatch::Reply(bytes) => Ok(bytes),
-            #[cfg(feature = "direct_edition")]
             UdpDispatch::SnellQuic(route) => timeout(deadline, async {
                 let session = route.open().await?;
                 session.send(payload).await?;
@@ -2278,6 +2344,23 @@ impl ProxyRuntime {
                             last_failure = Reply::GeneralFailure;
                         }
                     }
+                }
+                RouteAction::Snell(u) if u.is_quic() => {
+                    let peer = match self.resolve_direct_upstream(u.upstream_endpoint()).await {
+                        Ok(peer) => peer,
+                        Err(DialFailure { reply, kind }) => {
+                            self.telemetry.record_node_failure(node_name, kind);
+                            last_failure = reply;
+                            continue;
+                        }
+                    };
+                    return u
+                        .quic_route(peer, self.socket_protector(), target_addr)
+                        .map(UdpDispatch::SnellQuic)
+                        .map_err(|err| {
+                            self.telemetry.record_node_failure(node_name, err.kind);
+                            err.reply
+                        });
                 }
                 RouteAction::Http(_)
                 | RouteAction::Naive(_)

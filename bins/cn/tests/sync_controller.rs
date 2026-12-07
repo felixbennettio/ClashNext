@@ -858,9 +858,16 @@ rules:
     // 1. Verify initial Global mode on both controllers
     let (code, cfg) = http_req(http_addr, "GET", "/configs", Some("s22-secret"), None);
     assert_eq!(code, 200);
-    assert_eq!(cfg, json!({"mode": "global", "allow-lan": false}));
-    assert_eq!(control_call(json!({"op": "stats"}))["mode"], "global");
-    assert_eq!(control_call(json!({"op": "diagnostics"}))["mode"], "global");
+    assert_eq!(
+        cfg,
+        json!({"mode": "global", "allow-lan": false, "engine": "rust-native"})
+    );
+    let stats_init = control_call(json!({"op": "stats"}));
+    assert_eq!(stats_init["mode"], "global");
+    assert_eq!(stats_init["engine"], "rust-native");
+    let diag_init = control_call(json!({"op": "diagnostics"}));
+    assert_eq!(diag_init["mode"], "global");
+    assert_eq!(diag_init["engine"], "rust-native");
 
     // 2. Open long-lived TCP stream in Global mode -> routes via GLOBAL -> Main -> s1
     let (mut held, rep) = socks_open(&[1, 127, 0, 0, 1], direct_port);

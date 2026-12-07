@@ -1,6 +1,7 @@
 //! SSH direct-tcpip outbound with explicitly pinned host keys.
 
 use crate::{
+    bootstrap::{connect_happy_eyeballs, SocketProtector},
     map_connect_error,
     outbound::{ConfigError, DialFailure, TargetAddr, TargetHost},
     protocols::{parse_node_endpoint, BoxStream, UpstreamEndpoint},
@@ -119,13 +120,11 @@ impl SshUpstream {
 
     pub(crate) async fn connect(
         &self,
+        addrs: &[SocketAddr],
+        protector: Option<&SocketProtector>,
         target: TargetAddr<'_>,
     ) -> Result<(BoxStream, Option<SocketAddr>), DialFailure> {
-        let address = self
-            .endpoint
-            .direct_socket_addr()
-            .ok_or_else(DialFailure::protocol)?;
-        let tcp = tokio::net::TcpStream::connect(address)
+        let tcp = connect_happy_eyeballs(addrs, protector)
             .await
             .map_err(|err| {
                 let reply = map_connect_error(err);

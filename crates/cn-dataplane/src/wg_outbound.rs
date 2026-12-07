@@ -68,8 +68,15 @@ impl WireGuardOutbound {
     pub(crate) fn from_node(node: &OutboundNode) -> Result<Self, ConfigError> {
         let endpoint = parse_node_endpoint(node, "WireGuard")?;
         let path = format!("proxies[{}]", node.name);
-        let settings = OutboundPeerConfig::try_from(node)
-            .map_err(|_| ConfigError::new(&path, "invalid WireGuard outbound configuration"))?;
+        let settings = match &endpoint {
+            UpstreamEndpoint::DirectDomain { .. } => {
+                let mut placeholder = node.clone();
+                placeholder.server = "192.0.2.1".to_owned();
+                OutboundPeerConfig::try_from(&placeholder)
+            }
+            _ => OutboundPeerConfig::try_from(node),
+        }
+        .map_err(|_| ConfigError::new(&path, "invalid WireGuard outbound configuration"))?;
         Peer::from_outbound_config(&settings, 0)
             .map_err(|_| ConfigError::new(path, "invalid WireGuard peer settings"))?;
         Ok(Self {
@@ -131,7 +138,7 @@ impl WireGuardOutbound {
 
     async fn actor(
         &self,
-        outer: impl Future<Output = Result<OuterSocket, DialFailure>> + Send,
+        outer: impl Future<Output = Result<(OuterSocket, IpAddr), DialFailure>> + Send,
     ) -> Result<mpsc::Sender<Command>, DialFailure> {
         let mut commands = self.commands.lock().await;
         #[cfg(feature = "direct_edition")]
@@ -155,9 +162,8 @@ impl WireGuardOutbound {
             controlled: self.generation.is_some(),
             ..stack
         };
-        let outer = outer.await?;
+        let (outer, remote) = outer.await?;
         let (sender, receiver) = mpsc::channel(COMMAND_LIMIT);
-        let remote = self.settings.endpoint.ip();
         let run = stack.run_wireguard(receiver, peer, remote, outer);
         #[cfg(feature = "direct_edition")]
         let generation = self.generation.clone();
@@ -177,7 +183,7 @@ impl WireGuardOutbound {
     pub(crate) async fn connect_tcp(
         &self,
         target: SocketAddr,
-        outer: impl Future<Output = Result<OuterSocket, DialFailure>> + Send,
+        outer: impl Future<Output = Result<(OuterSocket, IpAddr), DialFailure>> + Send,
     ) -> Result<BoxStream, DialFailure> {
         let local_ip = self.local_ip(target)?;
         let commands = self.actor(outer).await?;
@@ -187,7 +193,7 @@ impl WireGuardOutbound {
     pub(crate) async fn connect_udp(
         &self,
         target: SocketAddr,
-        outer: impl Future<Output = Result<OuterSocket, DialFailure>> + Send,
+        outer: impl Future<Output = Result<(OuterSocket, IpAddr), DialFailure>> + Send,
     ) -> Result<TunnelUdp, DialFailure> {
         if !self.udp_enabled {
             return Err(denied());

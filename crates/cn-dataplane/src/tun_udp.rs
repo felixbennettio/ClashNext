@@ -4,8 +4,7 @@ use crate::{
     outbound::Socks5UdpSession,
     protocols::{BoxStream, TrojanUdpSession},
     runtime::{
-        send_tunnel_datagram, udp_target, ProxyRuntime, ProxyUdpSession, UdpFlow,
-        UdpFlowTransport,
+        send_tunnel_datagram, udp_target, ProxyRuntime, ProxyUdpSession, UdpFlow, UdpFlowTransport,
     },
     telemetry::FailureKind,
     tun::encode_udp_reply,
@@ -151,6 +150,8 @@ impl Flow<'_> {
             }
             UdpFlowTransport::Shadowsocks {
                 upstream,
+                server_addr,
+                protector,
                 host,
                 port,
             } => {
@@ -161,7 +162,12 @@ impl Flow<'_> {
                 while let Some(payload) = next.take() {
                     if payload.len() <= PROXY_PAYLOAD_LIMIT {
                         let started = Instant::now();
-                        let exchange = upstream.exchange_udp_verified(target, &payload);
+                        let exchange = upstream.exchange_udp_verified(
+                            server_addr,
+                            protector.as_ref(),
+                            target,
+                            &payload,
+                        );
                         match timeout(OP_TIMEOUT, exchange).await {
                             Ok(Ok(reply)) => {
                                 self.runtime.record_udp_exchange_success(
@@ -235,7 +241,8 @@ impl Flow<'_> {
                 match sent {
                     Ok(()) => self.runtime.record_udp_flow_traffic(payload.len(), 0),
                     // The configured peer MTU can be smaller than the TUN MTU.
-                    Err(FailureKind::ProtocolError) if matches!(writer, UpstreamWriter::Tunnel(_)) => {}
+                    Err(FailureKind::ProtocolError)
+                        if matches!(writer, UpstreamWriter::Tunnel(_)) => {}
                     Err(kind) => return Err(kind),
                 }
             }

@@ -1,6 +1,7 @@
 //! Native Hysteria 2 over authenticated QUIC with HTTP/3 authentication.
 
 use crate::{
+    bootstrap::SocketProtector,
     hysteria_cc::{BrutalConfig, PacedSocket},
     outbound::{ConfigError, DialFailure, TargetAddr, TargetHost},
     protocols::{bind_udp_matching, parse_node_endpoint, BoxStream, UpstreamEndpoint},
@@ -168,7 +169,11 @@ impl Hysteria2Upstream {
         })
     }
 
-    async fn session(&self) -> Result<Arc<Session>, DialFailure> {
+    async fn session(
+        &self,
+        remote: SocketAddr,
+        protector: Option<&SocketProtector>,
+    ) -> Result<Arc<Session>, DialFailure> {
         timeout(HANDSHAKE_TIMEOUT, async {
             let mut slot = self.session.lock().await;
             if let Some(session) = slot.as_ref() {
@@ -177,7 +182,7 @@ impl Hysteria2Upstream {
                 }
             }
             *slot = None;
-            let session = Arc::new(self.establish().await?);
+            let session = Arc::new(self.establish(remote, protector).await?);
             *slot = Some(session.clone());
             Ok(session)
         })
@@ -185,10 +190,14 @@ impl Hysteria2Upstream {
         .map_err(|_| timed_out())?
     }
 
-    async fn establish(&self) -> Result<Session, DialFailure> {
-        let remote = self.direct_endpoint().ok_or_else(DialFailure::protocol)?;
+    async fn establish(
+        &self,
+        remote: SocketAddr,
+        protector: Option<&SocketProtector>,
+    ) -> Result<Session, DialFailure> {
         let socket = quic_obfs::hysteria_socket(
             bind_udp_matching(remote),
+            protector,
             self.salamander.clone().map(PacketMask::Salamander),
             remote,
             self.hopping.clone(),
@@ -291,9 +300,14 @@ impl Hysteria2Upstream {
         })
     }
 
-    pub(crate) async fn connect(&self, target: &TargetAddr<'_>) -> Result<BoxStream, DialFailure> {
+    pub(crate) async fn connect(
+        &self,
+        remote: SocketAddr,
+        protector: Option<&SocketProtector>,
+        target: &TargetAddr<'_>,
+    ) -> Result<BoxStream, DialFailure> {
         let address = target_address(target)?;
-        let session = self.session().await?;
+        let session = self.session(remote, protector).await?;
         timeout(HANDSHAKE_TIMEOUT, async {
             let (mut send, mut recv) = session
                 .connection
@@ -325,13 +339,15 @@ impl Hysteria2Upstream {
 
     pub(crate) async fn open_udp(
         &self,
+        remote: SocketAddr,
+        protector: Option<&SocketProtector>,
         target: &TargetAddr<'_>,
     ) -> Result<Hysteria2Udp, DialFailure> {
         if !self.udp_enabled {
             return Err(udp_unavailable());
         }
         let address = target_address(target)?;
-        let session = self.session().await?;
+        let session = self.session(remote, protector).await?;
         if !session.udp {
             return Err(udp_unavailable());
         }

@@ -115,8 +115,8 @@ async fn accept_tcp(
 async fn tcp_reuses_authenticated_quic_and_parses_both_reply_statuses() {
     timeout(TEST_TIMEOUT, async {
         let (peer, roots) = peer(true);
-        let upstream =
-            Hysteria2Upstream::from_node(&node(peer.local_addr().unwrap(), None), &roots).unwrap();
+        let remote = peer.local_addr().unwrap();
+        let upstream = Hysteria2Upstream::from_node(&node(remote, None), &roots).unwrap();
         let server = async {
             let (connection, _http3) =
                 authenticate(&peer, 233, Some("true"), Some("auto"), "0").await;
@@ -134,7 +134,10 @@ async fn tcp_reuses_authenticated_quic_and_parses_both_reply_statuses() {
             connection.closed().await;
         };
         let client = async move {
-            let mut first = upstream.connect(&DOMAIN_TARGET).await.unwrap();
+            let mut first = upstream
+                .connect(remote, None, &DOMAIN_TARGET)
+                .await
+                .unwrap();
             let mut ready = [0; 5];
             first.read_exact(&mut ready).await.unwrap();
             assert_eq!(&ready, b"ready");
@@ -144,11 +147,21 @@ async fn tcp_reuses_authenticated_quic_and_parses_both_reply_statuses() {
             first.read_to_end(&mut response).await.unwrap();
             assert_eq!(response, b"pong");
             assert_eq!(
-                upstream.connect(&DOMAIN_TARGET).await.err().unwrap().kind,
+                upstream
+                    .connect(remote, None, &DOMAIN_TARGET)
+                    .await
+                    .err()
+                    .unwrap()
+                    .kind,
                 FailureKind::HostUnreachable
             );
             assert_eq!(
-                upstream.connect(&DOMAIN_TARGET).await.err().unwrap().kind,
+                upstream
+                    .connect(remote, None, &DOMAIN_TARGET)
+                    .await
+                    .err()
+                    .unwrap()
+                    .kind,
                 FailureKind::ProtocolError
             );
         };
@@ -195,16 +208,19 @@ async fn auth_status_headers_and_datagram_negotiation() {
     ] {
         timeout(TEST_TIMEOUT, async {
             let (peer, roots) = peer(datagrams);
-            let upstream =
-                Hysteria2Upstream::from_node(&node(peer.local_addr().unwrap(), None), &roots)
-                    .unwrap();
+            let remote = peer.local_addr().unwrap();
+            let upstream = Hysteria2Upstream::from_node(&node(remote, None), &roots).unwrap();
             let server = async {
                 let (connection, _http3) = authenticate(&peer, status, udp, cc_rx, "0").await;
                 // The client must not open a tunnel in these cases.
                 assert!(connection.accept_bi().await.is_err());
             };
             let client = async move {
-                let actual = upstream.open_udp(&DOMAIN_TARGET).await.err().unwrap();
+                let actual = upstream
+                    .open_udp(remote, None, &DOMAIN_TARGET)
+                    .await
+                    .err()
+                    .unwrap();
                 assert_eq!(actual.kind, expected);
                 if udp == Some("false") || !datagrams {
                     assert_eq!(actual.reply, Reply::CommandNotSupported);
@@ -222,7 +238,8 @@ async fn requires_trusted_tls_and_matching_server_name() {
     for trust_peer in [false, true] {
         timeout(TEST_TIMEOUT, async {
             let (peer, roots) = peer(true);
-            let mut config = node(peer.local_addr().unwrap(), None);
+            let remote = peer.local_addr().unwrap();
+            let mut config = node(remote, None);
             let roots = if trust_peer {
                 roots
             } else {
@@ -237,7 +254,12 @@ async fn requires_trusted_tls_and_matching_server_name() {
             };
             let client = async {
                 assert_eq!(
-                    upstream.connect(&DOMAIN_TARGET).await.err().unwrap().kind,
+                    upstream
+                        .connect(remote, None, &DOMAIN_TARGET)
+                        .await
+                        .err()
+                        .unwrap()
+                        .kind,
                     FailureKind::GeneralFailure
                 );
             };
@@ -391,8 +413,8 @@ async fn salamander_udp_fragments_and_demultiplexes_shared_connection() {
                 host: TargetHost::Ip("2001:db8::1".parse().unwrap()),
                 port: 5353,
             };
-            let short = upstream.open_udp(&ip_target).await.unwrap();
-            let long = upstream.open_udp(&DOMAIN_TARGET).await.unwrap();
+            let short = upstream.open_udp(addr, None, &ip_target).await.unwrap();
+            let long = upstream.open_udp(addr, None, &DOMAIN_TARGET).await.unwrap();
             short.send(b"short").await.unwrap();
             long.send(&long_payload).await.unwrap();
             assert_eq!(short.recv().await.unwrap(), b"short reply");
@@ -452,7 +474,7 @@ fn rejects_unsupported_configuration() {
     config.dialer_proxy = Some("OTHER".to_string());
     check(&config, ".dialer-proxy");
     config = original.clone();
-    config.server = TEST_NAME.to_string();
+    config.server = "bad host:443".to_string();
     check(&config, ".server");
     config = original;
     if let OutboundSettings::Hysteria2 { port_hopping, .. } = &mut config.settings {

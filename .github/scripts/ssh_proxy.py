@@ -120,7 +120,7 @@ def run_case(host_key, pinned_key, user_key, auth_config, attempts, stdout_dir):
         config_path.write_text(json.dumps(config), encoding="utf-8")
         executable = os.environ["CLASHNEXT_TEST_CN"]
         with subprocess.Popen(
-            [executable, "proxy", "serve", "--listen", "127.0.0.1:0", "--profile", str(config_path)],
+            [executable, "proxy", "serve", "--sandbox-loopback", "--listen", "127.0.0.1:0", "--profile", str(config_path)],
             stdout=subprocess.PIPE,
             text=True,
         ) as proxy:

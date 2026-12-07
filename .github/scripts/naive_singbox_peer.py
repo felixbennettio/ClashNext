@@ -92,7 +92,7 @@ def main():
             assert outbound == edge
             assert all(i["listen"] == LOOPBACK for i in converted["inbounds"])
             assert converted["route"]["final"] == "edge"
-            command = [cn, "proxy", "serve", "--listen", f"{LOOPBACK}:0", "--format", "singbox",
+            command = [cn, "proxy", "serve", "--sandbox-loopback", "--listen", f"{LOOPBACK}:0", "--format", "singbox",
                        "--profile", str(output_path)]
             trusted = command + ["--tls-ca-cert", str(ca)]
             with run(trusted, helpers["cn_port"]) as listener:

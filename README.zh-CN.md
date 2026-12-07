@@ -2,7 +2,7 @@
 
 [English](README.md) · 简体中文 · [开发路线图](docs/ROADMAP.md) · [目标架构](docs/ARCHITECTURE.md)
 
-[![main 的 Rust 和 Apple 持续集成](https://github.com/felixbennettio/ClashNext/actions/workflows/cn-ir.yml/badge.svg?branch=main)](https://github.com/felixbennettio/ClashNext/actions/workflows/cn-ir.yml)
+[![main 的 Rust 和 Apple 持续集成](https://github.com/routeforge-dev/ClashNext/actions/workflows/cn-ir.yml/badge.svg?branch=main)](https://github.com/routeforge-dev/ClashNext/actions/workflows/cn-ir.yml)
 
 ClashNext 使用 Rust 共享路由核心，并为 Apple 和 Android 提供原生客户端。目前可以检查与互转静态 Clash/Surge/Sing-box 配置、编译并内存映射 `CNRB` v1 二进制规则索引、解释规则命中原因、运行分流 DNS 解析器（支持 `tls://` DoT 加密上游）、通过 `CNS1` 零知识加密容器同步配置，以及在回环 Mixed（`SOCKS5` + `SOCKS5 UDP ASSOCIATE` + `HTTP CONNECT` + 明文 HTTP）同端口监听器上通过 `SOCKS5`（TCP/UDP）、`HTTP(S) CONNECT`、`Trojan`（TLS/WSS TCP 与 UDP）、`Shadowsocks AEAD`（TCP/UDP，`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`）、`VLESS`（TCP/TLS/WS/HTTPUpgrade）出站、`dialer-proxy`（`detour`）多跳代理链及 `Select` / `Fallback` / `UrlTest` 策略组转发会话，具备 Fake-IP 域名还原、逐跳实时遥测、不断流原子热重载与回环 Clash 兼容 HTTP REST 控制面。Apple 宿主已嵌入单对端 WireGuard 扩展，仅为一个私有 IPv4 主机（`/32`）设置路由。**尚未在已签名的 Mac 或 iPhone 上验证系统 VPN 转发。** 能导入某种未实现协议或传输层的节点，不等于已经能用该节点转发流量。
 
@@ -93,10 +93,10 @@ cn sync pull --output profile.yaml --target https://sync.example.org/vault --pas
 
 | 工作流 | 验证内容 | 运行记录 |
 |---|---|---|
-| [Rust 与 Apple](.github/workflows/cn-ir.yml) | 工作区测试、Swift 实际调用、Apple 构建、扩展嵌入及宿主启动 | [Actions](https://github.com/felixbennettio/ClashNext/actions/workflows/cn-ir.yml) |
-| [桌面命令行](.github/workflows/desktop-cli.yml) | 在 Windows/Linux 启动真实 `cn` 进程 | [Actions](https://github.com/felixbennettio/ClashNext/actions/workflows/desktop-cli.yml) |
-| [Android](.github/workflows/android.yml) | 调试签名、模拟器安装及 YAML 导入 | [Actions](https://github.com/felixbennettio/ClashNext/actions/workflows/android.yml) |
-| [WireGuard 互通](.github/workflows/wireguard-interop.yml) | 与独立 Linux 内核对端完成认证回显 | [Actions](https://github.com/felixbennettio/ClashNext/actions/workflows/wireguard-interop.yml) |
+| [Rust 与 Apple](.github/workflows/cn-ir.yml) | 工作区测试、Swift 实际调用、Apple 构建、扩展嵌入及宿主启动 | [Actions](https://github.com/routeforge-dev/ClashNext/actions/workflows/cn-ir.yml) |
+| [桌面命令行](.github/workflows/desktop-cli.yml) | 在 Windows/Linux 启动真实 `cn` 进程 | [Actions](https://github.com/routeforge-dev/ClashNext/actions/workflows/desktop-cli.yml) |
+| [Android](.github/workflows/android.yml) | 调试签名、模拟器安装及 YAML 导入 | [Actions](https://github.com/routeforge-dev/ClashNext/actions/workflows/android.yml) |
+| [WireGuard 互通](.github/workflows/wireguard-interop.yml) | 与独立 Linux 内核对端完成认证回显 | [Actions](https://github.com/routeforge-dev/ClashNext/actions/workflows/wireguard-interop.yml) |
 
 编译、测试和打包均在 GitHub Actions 上执行。截图不代表已发布可安装的正式版本。[路线图](docs/ROADMAP.md)区分已验证功能、协议和界面规划，以及最终发布条件。
 

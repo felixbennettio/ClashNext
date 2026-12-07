@@ -3,22 +3,23 @@
 
 use crate::{
     anytls::AnyTlsUpstream,
-    shadowtls::ShadowTls,
+    bootstrap::{bind_protected_udp, connect_tcp_addr, SocketProtector},
     hysteria1::Hysteria1Upstream,
     hysteria2::Hysteria2Upstream,
+    juicity::JuicityUpstream,
     masque::MasqueUpstream,
     naive::NaiveUpstream,
-    juicity::JuicityUpstream,
-    tuic::TuicUpstream,
     protocols::{
         bind_udp_matching, encode_socks5_target, parse_node_endpoint, udp_reply_payload_offset,
         BoxStream, HttpConnectUpstream, ShadowsocksUpstream, TrojanUpstream, UpstreamEndpoint,
         VlessUpstream, UDP_BUFFER_LEN,
     },
+    shadowtls::ShadowTls,
     socks4::Socks4Upstream,
     ss2022::{is_ss2022_cipher, Shadowsocks2022Upstream},
     ssh::SshUpstream,
     telemetry::{FailureKind, Telemetry},
+    tuic::TuicUpstream,
     vmess::VmessUpstream,
     wg_outbound::WireGuardOutbound,
     Reply,
@@ -200,7 +201,7 @@ impl Socks5Upstream {
         if self.bridge_udp.is_some() || self.snell_quic.is_some() {
             return true;
         }
-        self.udp_enabled && self.endpoint.direct_socket_addr().is_some()
+        self.udp_enabled && self.endpoint.is_direct()
     }
 
     fn from_node(node: &OutboundNode) -> Result<Self, ConfigError> {
@@ -282,7 +283,9 @@ impl Socks5Upstream {
     }
 
     #[cfg(feature = "direct_edition")]
-    pub(crate) fn udp_ingress(&self) -> Option<(&ShadowsocksUpstream, &tokio::sync::watch::Receiver<()>)> {
+    pub(crate) fn udp_ingress(
+        &self,
+    ) -> Option<(&ShadowsocksUpstream, &tokio::sync::watch::Receiver<()>)> {
         self.bridge_udp.as_deref().zip(self.bridge_alive.as_ref())
     }
 
@@ -393,6 +396,8 @@ impl Socks5Upstream {
 
     pub(crate) async fn exchange_udp(
         &self,
+        server_addr: SocketAddr,
+        protector: Option<&SocketProtector>,
         target: TargetAddr<'_>,
         payload: &[u8],
     ) -> Result<Vec<u8>, DialFailure> {
@@ -406,7 +411,7 @@ impl Socks5Upstream {
             socket,
             mut control,
             target_wire,
-        } = self.open_udp(target).await?;
+        } = self.open_udp(server_addr, protector, target).await?;
         Socks5UdpSession::send(&socket, &target_wire, payload).await?;
 
         let mut recv_buf = vec![0; UDP_BUFFER_LEN];
@@ -420,24 +425,27 @@ impl Socks5Upstream {
 
     pub(crate) async fn open_udp(
         &self,
+        server_addr: SocketAddr,
+        protector: Option<&SocketProtector>,
         target: TargetAddr<'_>,
     ) -> Result<Socks5UdpSession, DialFailure> {
-        let Some(server_addr) = self.endpoint.direct_socket_addr().filter(|_| self.udp_enabled)
-        else {
+        if !self.udp_enabled || !self.endpoint.is_direct() {
             return Err(DialFailure {
                 reply: Reply::CommandNotSupported,
                 kind: FailureKind::ProtocolError,
             });
-        };
+        }
         let target_wire = encode_socks5_target(target)?;
 
-        let mut ctrl_tcp = TcpStream::connect(server_addr).await.map_err(|err| {
-            let reply = crate::map_connect_error(err);
-            DialFailure {
-                reply,
-                kind: FailureKind::from_reply(reply, false),
-            }
-        })?;
+        let mut ctrl_tcp = connect_tcp_addr(server_addr, protector)
+            .await
+            .map_err(|err| {
+                let reply = crate::map_connect_error(err);
+                DialFailure {
+                    reply,
+                    kind: FailureKind::from_reply(reply, false),
+                }
+            })?;
         self.negotiate_auth(&mut ctrl_tcp).await?;
 
         let mut assoc_req = Vec::with_capacity(22);
@@ -476,8 +484,7 @@ impl Socks5Upstream {
         };
         let relay_addr = SocketAddr::new(relay_ip, bnd.port());
 
-        let sock = UdpSocket::bind(bind_udp_matching(relay_addr))
-            .await
+        let sock = bind_protected_udp(bind_udp_matching(relay_addr), protector)
             .map_err(|_| DialFailure::general())?;
         sock.connect(relay_addr)
             .await
@@ -529,12 +536,7 @@ async fn read_socks5_reply_addr<S: AsyncRead + Unpin + ?Sized>(
             Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), port))
         }
         DOMAIN => {
-            let name_len = usize::from(
-                stream
-                    .read_u8()
-                    .await
-                    .map_err(|_| DialFailure::general())?,
-            );
+            let name_len = usize::from(stream.read_u8().await.map_err(|_| DialFailure::general())?);
             let mut discard = [0u8; 257];
             stream
                 .read_exact(&mut discard[..name_len + 2])
@@ -671,12 +673,24 @@ impl fmt::Debug for RouteAction {
             Self::Direct => f.write_str("Direct"),
             Self::Reject => f.write_str("Reject"),
             Self::RejectDrop => f.write_str("RejectDrop"),
-            Self::Socks4(u) => f.debug_tuple(u.name()).field(u.upstream_endpoint()).finish(),
+            Self::Socks4(u) => f
+                .debug_tuple(u.name())
+                .field(u.upstream_endpoint())
+                .finish(),
             Self::Ssh(u) => f.debug_tuple("SSH").field(u.upstream_endpoint()).finish(),
-            Self::Socks5(u) => f.debug_tuple("Socks5").field(u.upstream_endpoint()).finish(),
-            Self::Naive(u) => f.debug_tuple("NaiveProxy").field(u.upstream_endpoint()).finish(),
+            Self::Socks5(u) => f
+                .debug_tuple("Socks5")
+                .field(u.upstream_endpoint())
+                .finish(),
+            Self::Naive(u) => f
+                .debug_tuple("NaiveProxy")
+                .field(u.upstream_endpoint())
+                .finish(),
             Self::Http(u) => f.debug_tuple("Http").field(u.upstream_endpoint()).finish(),
-            Self::Trojan(u) => f.debug_tuple("Trojan").field(u.upstream_endpoint()).finish(),
+            Self::Trojan(u) => f
+                .debug_tuple("Trojan")
+                .field(u.upstream_endpoint())
+                .finish(),
             Self::Shadowsocks(u) => f
                 .debug_tuple("Shadowsocks")
                 .field(u.upstream_endpoint())
@@ -687,15 +701,27 @@ impl fmt::Debug for RouteAction {
                 .finish(),
             Self::Vless(u) => f.debug_tuple("Vless").field(u.upstream_endpoint()).finish(),
             Self::Vmess(u) => f.debug_tuple("Vmess").field(u.upstream_endpoint()).finish(),
-            Self::Hysteria1(u) => f.debug_tuple("Hysteria1").field(u.upstream_endpoint()).finish(),
+            Self::Hysteria1(u) => f
+                .debug_tuple("Hysteria1")
+                .field(u.upstream_endpoint())
+                .finish(),
             Self::Hysteria2(u) => f
                 .debug_tuple("Hysteria2")
                 .field(u.upstream_endpoint())
                 .finish(),
             Self::Tuic(u) => f.debug_tuple("TUIC").field(u.upstream_endpoint()).finish(),
-            Self::Juicity(u) => f.debug_tuple("JUICITY").field(u.upstream_endpoint()).finish(),
-            Self::Masque(u) => f.debug_tuple("MASQUE").field(u.upstream_endpoint()).finish(),
-            Self::ShadowTls(u) => f.debug_tuple("ShadowTLS").field(u.upstream_endpoint()).finish(),
+            Self::Juicity(u) => f
+                .debug_tuple("JUICITY")
+                .field(u.upstream_endpoint())
+                .finish(),
+            Self::Masque(u) => f
+                .debug_tuple("MASQUE")
+                .field(u.upstream_endpoint())
+                .finish(),
+            Self::ShadowTls(u) => f
+                .debug_tuple("ShadowTLS")
+                .field(u.upstream_endpoint())
+                .finish(),
             Self::AnyTls(u) => f
                 .debug_tuple("AnyTLS")
                 .field(u.upstream_endpoint())
@@ -1029,7 +1055,7 @@ impl OutboundTable {
         let hops = if let Some(action) = self.nodes.get(target) {
             match action.upstream_endpoint() {
                 None => 0,
-                Some(UpstreamEndpoint::Direct(_)) => 1,
+                Some(UpstreamEndpoint::Direct(_) | UpstreamEndpoint::DirectDomain { .. }) => 1,
                 Some(UpstreamEndpoint::Detour { via, .. }) => {
                     1usize.saturating_add(self.compute_max_hops(via, memo))
                 }
@@ -1545,7 +1571,9 @@ impl OutboundTable {
         if let Some(action) = self.nodes.get(member) {
             return match action.upstream_endpoint() {
                 None => (true, Some(0)),
-                Some(UpstreamEndpoint::Direct(_)) => telemetry.node_health_and_rtt(member),
+                Some(UpstreamEndpoint::Direct(_) | UpstreamEndpoint::DirectDomain { .. }) => {
+                    telemetry.node_health_and_rtt(member)
+                }
                 Some(UpstreamEndpoint::Detour { via, .. }) => {
                     let (self_healthy, self_rtt) = telemetry.node_health_and_rtt(member);
                     let (via_healthy, via_rtt) =
@@ -1577,7 +1605,8 @@ impl OutboundTable {
                 let mut any_healthy = false;
                 let mut best_rtt: Option<u64> = None;
                 for sub in &group.members {
-                    let (h, rtt) = self.member_health_and_rtt(sub, selections, telemetry, depth + 1);
+                    let (h, rtt) =
+                        self.member_health_and_rtt(sub, selections, telemetry, depth + 1);
                     if h {
                         any_healthy = true;
                         if let Some(ms) = rtt {
@@ -1603,7 +1632,9 @@ impl OutboundTable {
         if let Some(action) = self.nodes.get(member) {
             return match action.upstream_endpoint() {
                 None => (true, Some(0)),
-                Some(UpstreamEndpoint::Direct(_)) => telemetry.node_smart_score(member),
+                Some(UpstreamEndpoint::Direct(_) | UpstreamEndpoint::DirectDomain { .. }) => {
+                    telemetry.node_smart_score(member)
+                }
                 Some(UpstreamEndpoint::Detour { via, .. }) => {
                     let (self_healthy, self_score) = telemetry.node_smart_score(member);
                     let (via_healthy, via_score) =
@@ -1713,19 +1744,27 @@ pub(crate) fn compile_node(
         OutboundSettings::Vmess { .. } => {
             Ok(RouteAction::Vmess(VmessUpstream::from_node(node, roots)?))
         }
-        OutboundSettings::Masque { .. } => Ok(RouteAction::Masque(MasqueUpstream::from_node(node, roots)?)),
+        OutboundSettings::Masque { .. } => {
+            Ok(RouteAction::Masque(MasqueUpstream::from_node(node, roots)?))
+        }
         OutboundSettings::Hysteria { .. } => Ok(RouteAction::Hysteria1(
             Hysteria1Upstream::from_node(node, roots)?,
         )),
         OutboundSettings::Hysteria2 { .. } => Ok(RouteAction::Hysteria2(
             Hysteria2Upstream::from_node(node, roots)?,
         )),
-        OutboundSettings::Tuic { .. } => Ok(RouteAction::Tuic(TuicUpstream::from_node(node, roots)?)),
-        OutboundSettings::Juicity { .. } => Ok(RouteAction::Juicity(JuicityUpstream::from_node(node, roots)?)),
+        OutboundSettings::Tuic { .. } => {
+            Ok(RouteAction::Tuic(TuicUpstream::from_node(node, roots)?))
+        }
+        OutboundSettings::Juicity { .. } => Ok(RouteAction::Juicity(JuicityUpstream::from_node(
+            node, roots,
+        )?)),
         OutboundSettings::AnyTls { .. } => {
             Ok(RouteAction::AnyTls(AnyTlsUpstream::from_node(node, roots)?))
         }
-        OutboundSettings::ShadowTls { .. } => Ok(RouteAction::ShadowTls(ShadowTls::from_node(node, roots)?)),
+        OutboundSettings::ShadowTls { .. } => {
+            Ok(RouteAction::ShadowTls(ShadowTls::from_node(node, roots)?))
+        }
         OutboundSettings::WireGuard { .. } => {
             let upstream = WireGuardOutbound::from_node(node)?;
             let config = upstream

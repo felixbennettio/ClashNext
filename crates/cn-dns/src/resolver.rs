@@ -2,9 +2,10 @@ use crate::{
     wire::{self, Action},
     DnsClassifier, DnsRoute, FakeIpAllocator,
 };
+pub use hickory_proto::rr::RecordType;
 use hickory_proto::{
     op::{Header, Message, MessageType, OpCode, Query},
-    rr::{DNSClass, Name, RData, RecordType},
+    rr::{DNSClass, Name, RData},
     serialize::binary::{BinDecodable, BinDecoder},
 };
 use rustls::{pki_types::ServerName, ClientConfig, RootCertStore};
@@ -152,14 +153,22 @@ fn parse_tls_server_name(
     }
 }
 
-fn parse_numeric_endpoint(raw: &str, default_port: u16, label: &'static str) -> io::Result<SocketAddr> {
+fn parse_numeric_endpoint(
+    raw: &str,
+    default_port: u16,
+    label: &'static str,
+) -> io::Result<SocketAddr> {
     let unbracketed = raw
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(raw);
     let addr = raw
         .parse::<SocketAddr>()
-        .or_else(|_| unbracketed.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, default_port)))
+        .or_else(|_| {
+            unbracketed
+                .parse::<IpAddr>()
+                .map(|ip| SocketAddr::new(ip, default_port))
+        })
         .map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -246,13 +255,13 @@ pub(crate) async fn exchange_endpoint(
     }
 }
 
-pub(crate) async fn query_first_ip(
+pub async fn query_ips(
     endpoint: &UpstreamEndpoint,
     domain: &str,
     record_type: RecordType,
     query_id: u16,
     deadline: Duration,
-) -> io::Result<Option<IpAddr>> {
+) -> io::Result<(Vec<IpAddr>, u32)> {
     let normalized = crate::normalize_domain(domain)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid DNS hostname"))?;
     let fqdn = format!("{normalized}.");
@@ -276,17 +285,38 @@ pub(crate) async fn query_first_ip(
     let mut decoder = BinDecoder::new(&reply_bytes);
     let msg = Message::read(&mut decoder)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid DNS response"))?;
+    let mut ips = Vec::new();
+    let mut min_ttl: Option<u32> = None;
     for answer in msg.answers() {
         if answer.dns_class() != DNSClass::IN {
             continue;
         }
-        match (record_type, answer.data()) {
-            (RecordType::A, Some(RData::A(v4))) => return Ok(Some(IpAddr::V4(v4.0))),
-            (RecordType::AAAA, Some(RData::AAAA(v6))) => return Ok(Some(IpAddr::V6(v6.0))),
-            _ => {}
+        let ip = match (record_type, answer.data()) {
+            (RecordType::A, Some(RData::A(v4))) => IpAddr::V4(v4.0),
+            (RecordType::AAAA, Some(RData::AAAA(v6))) => IpAddr::V6(v6.0),
+            _ => continue,
+        };
+        if ip.is_unspecified() || ip.is_multicast() {
+            continue;
         }
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
+        let ttl = answer.ttl();
+        min_ttl = Some(min_ttl.map_or(ttl, |cur| cur.min(ttl)));
     }
-    Ok(None)
+    Ok((ips, min_ttl.unwrap_or(60)))
+}
+
+pub(crate) async fn query_first_ip(
+    endpoint: &UpstreamEndpoint,
+    domain: &str,
+    record_type: RecordType,
+    query_id: u16,
+    deadline: Duration,
+) -> io::Result<Option<IpAddr>> {
+    let (ips, _) = query_ips(endpoint, domain, record_type, query_id, deadline).await?;
+    Ok(ips.into_iter().next())
 }
 
 pub(crate) async fn exchange(
@@ -755,11 +785,9 @@ mod tests {
         });
 
         let connector = tls_connector_from_roots(chain.root_store()).unwrap();
-        let ok_ep = UpstreamEndpoint::parse(
-            &format!("tls://{dot_addr}#dot.internal.test"),
-            &connector,
-        )
-        .unwrap();
+        let ok_ep =
+            UpstreamEndpoint::parse(&format!("tls://{dot_addr}#dot.internal.test"), &connector)
+                .unwrap();
         let ip = query_first_ip(
             &ok_ep,
             "api.example.org",
@@ -771,22 +799,18 @@ mod tests {
         .unwrap();
         assert_eq!(ip, Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))));
 
-        let bad_ep = UpstreamEndpoint::parse(
-            &format!("tls://{dot_addr}#wrong.internal.test"),
-            &connector,
+        let bad_ep =
+            UpstreamEndpoint::parse(&format!("tls://{dot_addr}#wrong.internal.test"), &connector)
+                .unwrap();
+        assert!(query_first_ip(
+            &bad_ep,
+            "api.example.org",
+            RecordType::A,
+            0x1235,
+            Duration::from_secs(3),
         )
-        .unwrap();
-        assert!(
-            query_first_ip(
-                &bad_ep,
-                "api.example.org",
-                RecordType::A,
-                0x1235,
-                Duration::from_secs(3),
-            )
-            .await
-            .is_err()
-        );
+        .await
+        .is_err());
         // Zero plaintext UDP downgrade attempts on the same port!
         assert_eq!(
             udp_trap.try_recv(&mut [0u8; 16]).unwrap_err().kind(),
@@ -817,7 +841,9 @@ mod tests {
             };
             let head = std::str::from_utf8(&raw[..head_end]).unwrap();
             assert!(head.starts_with("POST /dns-query HTTP/1.1\r\n"));
-            assert!(head.to_ascii_lowercase().contains("content-type: application/dns-message"));
+            assert!(head
+                .to_ascii_lowercase()
+                .contains("content-type: application/dns-message"));
             let clen: usize = head
                 .lines()
                 .find_map(|l| l.strip_prefix("Content-Length: "))
@@ -880,21 +906,88 @@ mod tests {
             &connector,
         )
         .unwrap();
-        assert!(
-            query_first_ip(
-                &bad_ep,
-                "doh.example.org",
-                RecordType::A,
-                0x2469,
-                Duration::from_secs(3),
-            )
-            .await
-            .is_err()
-        );
+        assert!(query_first_ip(
+            &bad_ep,
+            "doh.example.org",
+            RecordType::A,
+            0x2469,
+            Duration::from_secs(3),
+        )
+        .await
+        .is_err());
         assert_eq!(
             udp_trap.try_recv(&mut [0u8; 16]).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn query_ips_filters_invalid_records_and_tracks_minimum_ttl() {
+        let ns = socket().await;
+        let ns_addr = ns.local_addr().unwrap();
+        let serve = tokio::spawn(async move {
+            for round in 0..2 {
+                let mut buf = [0u8; 512];
+                let (n, peer) = ns.recv_from(&mut buf).await.unwrap();
+                let mut dec = BinDecoder::new(&buf[..n]);
+                let req = Message::read(&mut dec).unwrap();
+                let qname = req.queries()[0].name().clone();
+                let mut resp = Message::new();
+                resp.set_id(req.id())
+                    .set_message_type(MessageType::Response)
+                    .set_recursion_desired(true)
+                    .set_recursion_available(true)
+                    .add_query(req.queries()[0].clone());
+                if round == 0 {
+                    for (ttl, v4) in [
+                        (120, Ipv4Addr::UNSPECIFIED),
+                        (90, Ipv4Addr::new(224, 0, 0, 1)),
+                        (180, Ipv4Addr::new(203, 0, 113, 10)),
+                        (45, Ipv4Addr::new(203, 0, 113, 11)),
+                    ] {
+                        resp.add_answer(hickory_proto::rr::Record::from_rdata(
+                            qname.clone(),
+                            ttl,
+                            RData::A(hickory_proto::rr::rdata::A(v4)),
+                        ));
+                    }
+                }
+                let bytes = resp.to_vec().unwrap();
+                ns.send_to(&bytes, peer).await.unwrap();
+            }
+        });
+
+        let ep = UpstreamEndpoint::UdpTcp(ns_addr);
+        let (ips, ttl) = query_ips(
+            &ep,
+            "multi.example.org",
+            RecordType::A,
+            0x3001,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ips,
+            vec![
+                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 11)),
+            ]
+        );
+        assert_eq!(ttl, 45);
+
+        let (empty, default_ttl) = query_ips(
+            &ep,
+            "empty.example.org",
+            RecordType::A,
+            0x3002,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(default_ttl, 60);
+        serve.await.unwrap();
     }
 }

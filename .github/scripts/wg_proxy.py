@@ -71,7 +71,7 @@ def verify(binary, fixtures, *, target_host=SERVER, awg=None, expect_rejection=F
             "rules": [f"IP-CIDR,{target_host}/32,wg,no-resolve", "MATCH,REJECT"],
         }))
         with subprocess.Popen(
-            [binary, "proxy", "serve", "--profile", str(profile), "--listen", "127.0.0.1:0"],
+            [binary, "proxy", "serve", "--sandbox-loopback", "--profile", str(profile), "--listen", "127.0.0.1:0"],
             stdout=subprocess.PIPE,
             text=True,
         ) as process:

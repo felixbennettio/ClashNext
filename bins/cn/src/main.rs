@@ -218,6 +218,9 @@ struct Proxy {
     /// Enable bounded non-destructive TLS ClientHello SNI and HTTP Host sniffing on raw-IP connections.
     #[arg(long)]
     sniff: bool,
+    /// Restrict `DIRECT` routes and bootstrap DNS fallback to loopback addresses for deterministic sandboxing.
+    #[arg(long)]
+    sandbox_loopback: bool,
     /// Optional periodic background health-check interval in seconds (`0` disables periodic probing).
     #[arg(long, default_value_t = 0)]
     health_check_interval_secs: u64,
@@ -666,6 +669,9 @@ fn run() -> Result<Option<Value>, String> {
 
                     let result = async {
                         runtime.set_sniff_enabled(args.sniff);
+                        if args.sandbox_loopback {
+                            runtime.set_network_scope(cn_dataplane::NetworkScope::LoopbackSandbox);
+                        }
                         let shared_dns = if args.enable_dns {
                             let dns = SharedDns::from_config_with_roots(&ir.dns, roots)
                                 .map_err(io::Error::other)?;

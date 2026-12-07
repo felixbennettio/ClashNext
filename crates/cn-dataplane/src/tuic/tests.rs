@@ -134,16 +134,14 @@ async fn invalid_password_never_relays_and_unknown_ca_fails_closed() {
     timeout(Duration::from_secs(10), async {
         let chain = issue_localhost_chain(TEST_NAME, [21; 32], [32; 32]);
         let endpoint = peer(&chain);
-        let profile = cn_ir::clash::import_clash_yaml(&yaml(
-            endpoint.local_addr().unwrap().port(),
-            "native",
-            "bad-password",
-        ))
-        .unwrap();
+        let peer_addr = endpoint.local_addr().unwrap();
+        let profile =
+            cn_ir::clash::import_clash_yaml(&yaml(peer_addr.port(), "native", "bad-password"))
+                .unwrap();
         let node = profile.find_node("tuic-edge").unwrap();
         let untrusted = TuicUpstream::from_node(node, &RootCertStore::empty()).unwrap();
         let attempt = async {
-            assert!(untrusted.connect(TARGET).await.is_err());
+            assert!(untrusted.connect(peer_addr, None, TARGET).await.is_err());
         };
         let reject_tls = async {
             assert!(endpoint.accept().await.unwrap().await.is_err());
@@ -157,7 +155,7 @@ async fn invalid_password_never_relays_and_unknown_ca_fails_closed() {
             connection.close(1u32.into(), b"authentication failed");
         };
         let connect = async {
-            if let Ok(mut stream) = upstream.connect(TARGET).await {
+            if let Ok(mut stream) = upstream.connect(peer_addr, None, TARGET).await {
                 assert!(!matches!(stream.read_u8().await, Ok(_)));
             }
         };

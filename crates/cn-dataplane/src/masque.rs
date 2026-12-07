@@ -3,8 +3,10 @@ mod ip;
 pub(crate) use ip::{ConnectIpTunnel, MTU as CONNECT_IP_MTU};
 
 use crate::{
+    bootstrap::SocketProtector,
     outbound::{ConfigError, DialFailure, TargetAddr, TargetHost},
     protocols::{bind_udp_matching, parse_node_endpoint, UpstreamEndpoint},
+    quic_obfs::quinn_client_endpoint,
     telemetry::FailureKind,
     Reply,
 };
@@ -14,7 +16,7 @@ use h3::{client::RequestStream, ext::Protocol, ConnectionState};
 use http::{header::HeaderValue, Method, Request, Uri};
 use quinn::{crypto::rustls::QuicClientConfig, Endpoint};
 use rustls::{pki_types::ServerName, RootCertStore};
-use std::{future::poll_fn, sync::Arc, task::Poll, time::Duration};
+use std::{future::poll_fn, net::SocketAddr, sync::Arc, task::Poll, time::Duration};
 use tokio::{sync::Mutex, task::JoinHandle, time::timeout};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -150,18 +152,32 @@ impl MasqueUpstream {
         self.udp_enabled
     }
 
-    pub(crate) async fn open_udp(&self, target: TargetAddr<'_>) -> Result<MasqueUdp, DialFailure> {
+    pub(crate) async fn open_udp(
+        &self,
+        remote: SocketAddr,
+        protector: Option<&SocketProtector>,
+        target: TargetAddr<'_>,
+    ) -> Result<MasqueUdp, DialFailure> {
         if self.connect_ip {
             return Err(DialFailure::protocol());
         }
         let uri = expand_template(&self.template, target).ok_or_else(DialFailure::protocol)?;
-        let channel = timeout(HANDSHAKE_TIMEOUT, self.connect(uri, Protocol::CONNECT_UDP))
-            .await
-            .map_err(|_| timed_out())??;
+        let channel = timeout(
+            HANDSHAKE_TIMEOUT,
+            self.connect(remote, protector, uri, Protocol::CONNECT_UDP),
+        )
+        .await
+        .map_err(|_| timed_out())??;
         Ok(MasqueUdp(channel))
     }
 
-    async fn connect(&self, uri: Uri, protocol: Protocol) -> Result<MasqueChannel, DialFailure> {
+    async fn connect(
+        &self,
+        remote: SocketAddr,
+        protector: Option<&SocketProtector>,
+        uri: Uri,
+        protocol: Protocol,
+    ) -> Result<MasqueChannel, DialFailure> {
         let mut request = Request::builder()
             .method(Method::CONNECT)
             .uri(uri)
@@ -173,12 +189,8 @@ impl MasqueUpstream {
         let request = request.body(()).map_err(|_| DialFailure::protocol())?;
         // Each connection carries exactly one CONNECT request. QUIC datagrams
         // have no shared dispatcher and cannot be mistaken for another target.
-        let remote = self
-            .endpoint
-            .direct_socket_addr()
-            .ok_or_else(DialFailure::protocol)?;
-        let endpoint =
-            Endpoint::client(bind_udp_matching(remote)).map_err(|_| DialFailure::general())?;
+        let endpoint = quinn_client_endpoint(bind_udp_matching(remote), protector)
+            .map_err(|_| DialFailure::general())?;
         let connection = endpoint
             .connect_with(self.config.clone(), remote, &self.server_name)
             .map_err(|_| DialFailure::general())?

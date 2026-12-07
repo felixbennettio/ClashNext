@@ -11,6 +11,7 @@
 //! configured as a group member.
 
 mod anytls;
+pub mod bootstrap;
 #[cfg(feature = "direct_edition")]
 pub mod bridge;
 #[cfg(test)]
@@ -21,6 +22,7 @@ mod http2;
 mod hysteria1;
 mod hysteria2;
 mod hysteria_cc;
+mod juicity;
 mod masque;
 mod naive;
 pub mod outbound;
@@ -30,8 +32,8 @@ pub mod protocols;
 mod quic_obfs;
 mod reality;
 pub mod runtime;
-pub mod sniff;
 mod shadowtls;
+pub mod sniff;
 mod socks4;
 mod ss2022;
 mod ssh;
@@ -39,7 +41,6 @@ mod ssh;
 mod tail;
 pub mod telemetry;
 mod tuic;
-mod juicity;
 pub mod tun;
 mod tun_udp;
 pub mod udp;
@@ -49,6 +50,7 @@ mod vmess;
 mod wg_outbound;
 pub mod ws;
 mod xhttp;
+pub use bootstrap::{BootstrapDns, NetworkScope, SocketProtector};
 use cn_rules::RuleTable;
 use outbound::OutboundTable;
 use protocols::{BoxStream, PrefixedStream};
@@ -98,7 +100,9 @@ impl MixedServer {
     /// Bind a native loopback address with loopback-only `DIRECT`, `REJECT`, and `REJECT-DROP`.
     /// Port zero selects an ephemeral port.
     pub async fn bind(addr: SocketAddr, rules: Arc<RuleTable>, limits: Limits) -> io::Result<Self> {
-        Self::bind_with_outbounds(addr, rules, Arc::new(OutboundTable::direct_only()), limits).await
+        let runtime = ProxyRuntime::new(rules, Arc::new(OutboundTable::direct_only()));
+        runtime.set_network_scope(NetworkScope::LoopbackSandbox);
+        Self::bind_runtime(addr, runtime, limits).await
     }
 
     /// Bind a native loopback address and route matched sessions through `outbounds`.
@@ -264,8 +268,7 @@ async fn serve_client(
             let _ = upstream.shutdown().await;
         }
         Ok(Ok(Some(SessionMode::UdpAssociate { udp_relay }))) => {
-            serve_udp_association(&mut client, udp_relay, &runtime, limits.handshake_timeout)
-                .await;
+            serve_udp_association(&mut client, udp_relay, &runtime, limits.handshake_timeout).await;
         }
         _ => {}
     }
@@ -642,7 +645,10 @@ fn parse_http_proxy_buffer(header_bytes: &[u8], leftover: &[u8]) -> Option<Parse
     if raw_target.len() <= 7 || !raw_target[..7].eq_ignore_ascii_case("http://") {
         return None;
     }
-    let without_scheme = raw_target[7..].split('#').next().unwrap_or(&raw_target[7..]);
+    let without_scheme = raw_target[7..]
+        .split('#')
+        .next()
+        .unwrap_or(&raw_target[7..]);
     let (authority, origin_path) = if let Some(slash_idx) = without_scheme.find('/') {
         (
             &without_scheme[..slash_idx],
@@ -659,9 +665,7 @@ fn parse_http_proxy_buffer(header_bytes: &[u8], leftover: &[u8]) -> Option<Parse
     let (host, port) = parse_authority(authority, Some(80))?;
 
     let mut rewritten = Vec::with_capacity(header_bytes.len() + leftover.len() + 32);
-    rewritten.extend_from_slice(
-        format!("{upper_method} {origin_path} {version}\r\n").as_bytes(),
-    );
+    rewritten.extend_from_slice(format!("{upper_method} {origin_path} {version}\r\n").as_bytes());
     let mut saw_host = false;
     for line in lines {
         if line.is_empty() {
@@ -1079,7 +1083,9 @@ mod tests {
                 );
                 assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
             }
-            assert!(timeout(Duration::from_millis(50), echo.accept()).await.is_err());
+            assert!(timeout(Duration::from_millis(50), echo.accept())
+                .await
+                .is_err());
             stop.send(()).unwrap();
             task.await.unwrap().unwrap();
         })
@@ -1818,8 +1824,8 @@ rules: ['MATCH,h9']
                 "proxy requires rule mode",
             ),
             (
-                "proxies:\n  - {name: edge, type: socks5, server: example.org, port: 1080}\nrules: ['MATCH,edge']",
-                "numeric IP address",
+                "proxies:\n  - {name: edge, type: socks5, server: 999.999.999.999, port: 1080}\nrules: ['MATCH,edge']",
+                "invalid outbound server host",
             ),
             (
                 "proxies:\n  - {name: edge, type: socks4, server: 127.0.0.1, port: 1080, udp: true}\nrules: ['MATCH,edge']",
@@ -1887,7 +1893,8 @@ rules: ['MATCH,h9']
         profile.groups[0].proxies.clear();
         let err = OutboundTable::from_profile(&profile).unwrap_err();
         assert!(
-            err.to_string().contains("proxy group requires at least one member"),
+            err.to_string()
+                .contains("proxy group requires at least one member"),
             "unexpected error: {err}"
         );
     }

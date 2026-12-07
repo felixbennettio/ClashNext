@@ -32,7 +32,7 @@ def run_cn(cn, directory, port, *, ca, mode="native", password=PASSWORD):
         }],
         "route": {"final": "edge"},
     }), encoding="utf-8")
-    command = [cn, "proxy", "serve", "--listen", f"{LOOPBACK}:0", "--format", "singbox",
+    command = [cn, "proxy", "serve", "--sandbox-loopback", "--listen", f"{LOOPBACK}:0", "--format", "singbox",
                "--profile", str(profile)]
     if ca is not None:
         command.extend(["--tls-ca-cert", str(ca)])

@@ -9,7 +9,7 @@ edition = "2021"
 rust-version = "1.82"
 license = "MIT OR Apache-2.0"
 authors = ["XIAOCHEN LIU <no-reply@routeforge.zone>"]
-repository = "https://github.com/felixbennettio/ClashNext"
+repository = "https://github.com/routeforge-dev/ClashNext"
 
 [workspace.dependencies]
 anyhow = "1.0"

@@ -89,7 +89,8 @@ async fn connect_ip_checks_ipv6_mtu_source_and_route_withdrawal() {
     timeout(Duration::from_secs(12), async {
         let chain = issue_localhost_chain(HOST, [6; 32], [7; 32]);
         let peer = peer(&chain, false);
-        let port = peer.local_addr().unwrap().port();
+        let remote = peer.local_addr().unwrap();
+        let port = remote.port();
         let target: SocketAddr = "[2001:db8::53]:53".parse().unwrap();
         let local: IpAddr = "fd00::34".parse().unwrap();
         let (got_reply, responded) = oneshot::channel();
@@ -140,7 +141,7 @@ async fn connect_ip_checks_ipv6_mtu_source_and_route_withdrawal() {
             let upstream =
                 MasqueUpstream::from_node(config.find_node("edge").unwrap(), &chain.root_store())
                     .unwrap();
-            let session = upstream.connect_ip_udp(target).await.unwrap();
+            let session = upstream.connect_ip_udp(remote, None, target).await.unwrap();
             assert_eq!(
                 session
                     .send(&[0; CONNECT_IP_MTU - 47])

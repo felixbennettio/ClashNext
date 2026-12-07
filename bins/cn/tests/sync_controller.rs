@@ -88,7 +88,7 @@ fn http_controller_and_cnrb_mmap_work_end_to_end_on_cn_proxy() {
     )
     .unwrap();
     let comp = Command::new(env!("CARGO_BIN_EXE_cn"))
-        .args(["compile-rules", "--profile"])
+        .args(["rules", "compile", "--profile"])
         .arg(&rules_src.0)
         .arg("--output")
         .arg(&cnrb_file.0)
@@ -116,7 +116,13 @@ rules: []
     .unwrap();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_cn"))
-        .args(["proxy", "--http-controller", "127.0.0.1:0", "--profile"])
+        .args([
+            "proxy",
+            "serve",
+            "--http-controller",
+            "127.0.0.1:0",
+            "--profile",
+        ])
         .arg(&profile_file.0)
         .arg("--cnrb")
         .arg(&cnrb_file.0)
@@ -474,7 +480,13 @@ fn spawn_mock_http_and_socks5() -> (
         });
     });
 
-    (origin_addr, socks_addr, rejecting_addr, seen_targets, stop_tx)
+    (
+        origin_addr,
+        socks_addr,
+        rejecting_addr,
+        seen_targets,
+        stop_tx,
+    )
 }
 
 #[test]
@@ -507,9 +519,9 @@ rules:
     )
     .unwrap();
 
-    // 1. Standalone `cn delay` CLI command measures real HTTP RTT through `s1-live`
+    // 1. Standalone `cn latency` CLI command measures real HTTP RTT through `s1-live`
     let delay_cli = Command::new(env!("CARGO_BIN_EXE_cn"))
-        .args(["delay", "--profile"])
+        .args(["latency", "--profile"])
         .arg(&profile_file.0)
         .args(["--proxy", "s1-live", "--url", &probe_url])
         .output()
@@ -521,12 +533,18 @@ rules:
     );
     let delay_doc: Value = serde_json::from_slice(&delay_cli.stdout).unwrap();
     assert_eq!(delay_doc["results"]["s1-live"]["ok"], true);
-    assert!(delay_doc["results"]["s1-live"]["delay_ms"].as_u64().unwrap() >= 1);
+    assert!(
+        delay_doc["results"]["s1-live"]["delay_ms"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
 
-    // 2. Start `cn proxy --sniff --http-controller 127.0.0.1:0`
+    // 2. Start `cn proxy serve --sniff --http-controller 127.0.0.1:0`
     let mut child = Command::new(env!("CARGO_BIN_EXE_cn"))
         .args([
             "proxy",
+            "serve",
             "--sniff",
             "--http-controller",
             "127.0.0.1:0",
@@ -549,7 +567,10 @@ rules:
     let ctrl_addr: SocketAddr = ready["http_controller"].as_str().unwrap().parse().unwrap();
 
     // 3. Probe `s2-dead` (502) and `s1-live` (200) via REST `/proxies/:name/delay`
-    let encoded_url = format!("http%3A%2F%2F127.0.0.1%3A{}%2Fgenerate_204", origin_addr.port());
+    let encoded_url = format!(
+        "http%3A%2F%2F127.0.0.1%3A{}%2Fgenerate_204",
+        origin_addr.port()
+    );
     let (dead_code, dead_doc) = http_req(
         ctrl_addr,
         "GET",
@@ -629,13 +650,7 @@ rules:
     hold.read_exact(&mut ready_buf).unwrap();
     assert!(String::from_utf8_lossy(&ready_buf).ends_with("READY"));
 
-    let (ccode, cdoc) = http_req(
-        ctrl_addr,
-        "GET",
-        "/connections",
-        Some("p41-secret"),
-        None,
-    );
+    let (ccode, cdoc) = http_req(ctrl_addr, "GET", "/connections", Some("p41-secret"), None);
     assert_eq!(ccode, 200);
     let list = cdoc["connections"].as_array().unwrap();
     assert_eq!(list.len(), 1);

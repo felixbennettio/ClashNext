@@ -44,7 +44,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         #endif
         var item: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let bytes = item as? Data, !bytes.isEmpty, bytes.count <= 4 * 1024 * 1024 else { throw Failure.credential }
+              let bytes = item as? Data, !bytes.isEmpty, bytes.count <= Int(CN_MAX_PROFILE_BYTES) else { throw Failure.credential }
         return bytes
     }
 

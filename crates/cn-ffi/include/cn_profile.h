@@ -10,28 +10,28 @@ extern "C" {
 #define CN_FORMAT_SURGE 1u
 #define CN_FORMAT_SINGBOX 2u
 
-#define CN_WHY_MATCHED 0u
-#define CN_WHY_NEEDS_ADDRESS 1u
-#define CN_WHY_NO_MATCH 2u
+#define CN_MAX_PROFILE_BYTES 8388608u
 
-/* Outputs exclude built-in nodes and remain unchanged on failure. */
-uint32_t cn_profile_summary(const uint8_t *bytes, size_t len, uint32_t *nodes, uint32_t *groups, uint32_t *rules);
+/* Returns owned, NUL-terminated UTF-8 JSON for an offline inspection. Pass NULL/0
+ * for an omitted destination. A supplied destination must be 1–255 UTF-8 bytes.
+ * A NULL profile with length zero means an empty profile. NULL with a nonzero
+ * length is an ABI error and returns NULL. Oversize profiles yield input_too_large
+ * without reading profile bytes. Release each returned pointer with cn_json_free. */
+char *cn_profile_inspect_json(uint32_t format, const uint8_t *profile, size_t len,
+                              const uint8_t *destination, size_t destination_len);
 
-/* Multi-format summary (`CN_FORMAT_CLASH`, `CN_FORMAT_SURGE`, `CN_FORMAT_SINGBOX`). */
-uint32_t cn_profile_summary_format(uint32_t format, const uint8_t *bytes, size_t len, uint32_t *nodes, uint32_t *groups, uint32_t *rules);
+/* Free an unmodified JSON result exactly once. NULL is accepted. */
+void cn_json_free(char *json);
 
 /* Compiles ordered profile rules into a deterministic SHA-256 `CNRB` v1 binary file. */
 uint32_t cn_compile_cnrb_file(uint32_t format, const uint8_t *profile, size_t profile_len, const uint8_t *out_path, size_t out_path_len, uint32_t *rule_count);
 
-typedef struct {
-    uint32_t status;
-    uint32_t rule_index;
-    uint8_t target[64];
-    size_t target_len;
-} CNWhyResult;
-
-/* Evaluates a SHA-256-verified memory-mapped `CNRB` v1 file in O(log N) without DNS queries. */
-uint32_t cn_why_cnrb(const uint8_t *cnrb_path, size_t cnrb_path_len, const uint8_t *host, size_t host_len, uint16_t dst_port, int is_udp, CNWhyResult *out);
+/* Returns an owned decision JSON object from a SHA-256-verified CNRB file, or
+ * NULL on failure. Keep the file stable during the call. Path is nonempty UTF-8 up to
+ * CN_MAX_PROFILE_BYTES, destination 1–255 UTF-8 bytes, port 0 if
+ * unspecified, is_udp 0 (TCP) or 1 (UDP). Release with cn_json_free. */
+char *cn_cnrb_query_json(const uint8_t *path, size_t path_len, const uint8_t *destination,
+                         size_t destination_len, uint16_t dst_port, int32_t is_udp);
 
 /* IPv4 addresses are octets in wire order; port and MTU are host-order values. */
 typedef struct {

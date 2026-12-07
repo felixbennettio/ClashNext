@@ -9,6 +9,7 @@ direct_edition = ["cn-dataplane/direct_edition", "tokio/signal"]
 
 [dependencies]
 clap.workspace = true
+cn-client.workspace = true
 cn-dataplane.workspace = true
 cn-dns.workspace = true
 cn-ir.workspace = true

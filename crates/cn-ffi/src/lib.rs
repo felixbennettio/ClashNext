@@ -1,3 +1,5 @@
+mod inspect_ffi;
+pub use inspect_ffi::*;
 pub mod runtime_ffi;
 #[cfg(target_vendor = "apple")]
 mod session;
@@ -8,18 +10,14 @@ use cn_ir::{
     clash::import_clash_yaml, model::IrProfile, singbox::import_singbox_json,
     surge::import_surge_conf,
 };
-use cn_rules::{Decision, Query, RuleTable};
-use std::{fs, net::IpAddr, path::Path};
+use cn_rules::RuleTable;
+use std::{fs, path::Path};
 
-pub(crate) const MAX_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = cn_client::MAX_PROFILE_BYTES;
 
 pub const CN_FORMAT_CLASH: u32 = 0;
 pub const CN_FORMAT_SURGE: u32 = 1;
 pub const CN_FORMAT_SINGBOX: u32 = 2;
-
-pub const CN_WHY_MATCHED: u32 = 0;
-pub const CN_WHY_NEEDS_ADDRESS: u32 = 1;
-pub const CN_WHY_NO_MATCH: u32 = 2;
 
 pub(crate) fn parse_profile_by_format(format: u32, input: &str) -> Option<IrProfile> {
     match format {
@@ -27,66 +25,6 @@ pub(crate) fn parse_profile_by_format(format: u32, input: &str) -> Option<IrProf
         CN_FORMAT_SURGE => import_surge_conf(input).ok(),
         CN_FORMAT_SINGBOX => import_singbox_json(input).ok(),
         _ => None,
-    }
-}
-
-/// # Safety
-/// Input must be readable for `len` bytes and each output must be a valid, disjoint writable u32.
-#[no_mangle]
-pub unsafe extern "C" fn cn_profile_summary(
-    bytes: *const u8,
-    len: usize,
-    nodes: *mut u32,
-    groups: *mut u32,
-    rules: *mut u32,
-) -> u32 {
-    unsafe { cn_profile_summary_format(CN_FORMAT_CLASH, bytes, len, nodes, groups, rules) }
-}
-
-/// # Safety
-/// Input must be readable for `len` bytes and each output must be a valid, disjoint writable u32.
-#[no_mangle]
-pub unsafe extern "C" fn cn_profile_summary_format(
-    format: u32,
-    bytes: *const u8,
-    len: usize,
-    nodes: *mut u32,
-    groups: *mut u32,
-    rules: *mut u32,
-) -> u32 {
-    if bytes.is_null()
-        || len == 0
-        || len > MAX_BYTES
-        || nodes.is_null()
-        || groups.is_null()
-        || rules.is_null()
-    {
-        return 1;
-    }
-    let result = std::panic::catch_unwind(|| {
-        let input = std::str::from_utf8(unsafe { std::slice::from_raw_parts(bytes, len) }).ok()?;
-        let profile = parse_profile_by_format(format, input)?;
-        let count = profile
-            .nodes
-            .iter()
-            .filter(|n| !matches!(n.name.as_str(), "DIRECT" | "REJECT" | "REJECT-DROP"))
-            .count();
-        Some((
-            count as u32,
-            profile.groups.len() as u32,
-            profile.rules.len() as u32,
-        ))
-    });
-    match result {
-        Ok(Some((n, g, r))) => {
-            unsafe {
-                nodes.write(n);
-                groups.write(g);
-                rules.write(r);
-            }
-            0
-        }
-        _ => 2,
     }
 }
 
@@ -131,86 +69,6 @@ pub unsafe extern "C" fn cn_compile_cnrb_file(
             if !rule_count.is_null() {
                 unsafe { rule_count.write(count) };
             }
-            0
-        }
-        _ => 2,
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct CNWhyResult {
-    pub status: u32,
-    pub rule_index: u32,
-    pub target: [u8; 64],
-    pub target_len: usize,
-}
-
-/// # Safety
-/// `cnrb_path` and `host` must be readable for their lengths; `out` must be a valid writable `CNWhyResult`.
-#[no_mangle]
-pub unsafe extern "C" fn cn_why_cnrb(
-    cnrb_path: *const u8,
-    cnrb_path_len: usize,
-    host: *const u8,
-    host_len: usize,
-    dst_port: u16,
-    is_udp: std::ffi::c_int,
-    out: *mut CNWhyResult,
-) -> u32 {
-    if cnrb_path.is_null()
-        || host.is_null()
-        || out.is_null()
-        || !(1..=MAX_BYTES).contains(&cnrb_path_len)
-        || !(1..=255).contains(&host_len)
-    {
-        return 1;
-    }
-    let outcome = std::panic::catch_unwind(|| {
-        let path_str =
-            std::str::from_utf8(unsafe { std::slice::from_raw_parts(cnrb_path, cnrb_path_len) })
-                .ok()?;
-        let host_str =
-            std::str::from_utf8(unsafe { std::slice::from_raw_parts(host, host_len) }).ok()?;
-        let table = RuleTable::mmap_cnrb(Path::new(path_str), true).ok()?;
-        let literal_ip = host_str.parse::<IpAddr>().ok();
-        let query = Query {
-            domain: literal_ip.is_none().then_some(host_str),
-            destination: literal_ip,
-            dst_port: (dst_port != 0).then_some(dst_port),
-            network: Some(if is_udp != 0 { "udp" } else { "tcp" }),
-            ..Query::default()
-        };
-        let mut res = CNWhyResult {
-            status: CN_WHY_NO_MATCH,
-            rule_index: 0,
-            target: [0u8; 64],
-            target_len: 0,
-        };
-        match table.evaluate(&query) {
-            Decision::Matched { index, target, .. } => {
-                let bytes = target.as_bytes();
-                if bytes.len() > res.target.len() {
-                    return None;
-                }
-                res.status = CN_WHY_MATCHED;
-                res.rule_index = u32::try_from(index).unwrap_or(u32::MAX);
-                res.target[..bytes.len()].copy_from_slice(bytes);
-                res.target_len = bytes.len();
-            }
-            Decision::NeedsAddress { index } => {
-                res.status = CN_WHY_NEEDS_ADDRESS;
-                res.rule_index = u32::try_from(index).unwrap_or(u32::MAX);
-            }
-            Decision::NoMatch => {
-                res.status = CN_WHY_NO_MATCH;
-            }
-        }
-        Some(res)
-    });
-    match outcome {
-        Ok(Some(res)) => {
-            unsafe { out.write(res) };
             0
         }
         _ => 2,
@@ -276,41 +134,6 @@ pub unsafe extern "C" fn cn_split_route(
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_updates_outputs_on_success() {
-        let (mut n, mut g, mut r) = (99, 99, 99);
-        let data = b"rules: ['MATCH,DIRECT']";
-        assert_eq!(
-            unsafe { cn_profile_summary(data.as_ptr(), data.len(), &mut n, &mut g, &mut r) },
-            0
-        );
-        assert_eq!((n, g, r), (0, 0, 1));
-        for input in [b"{".as_slice(), b"\xff", b""] {
-            assert_ne!(
-                unsafe { cn_profile_summary(input.as_ptr(), input.len(), &mut n, &mut g, &mut r) },
-                0
-            );
-            assert_eq!((n, g, r), (0, 0, 1));
-        }
-
-        // Sing-box JSON summary via `cn_profile_summary_format`
-        let sb = br#"{"outbounds":[{"type":"direct","tag":"DIRECT"},{"type":"socks","tag":"s1","server":"127.0.0.1","server_port":1080}],"route":{"rules":[{"domain":["a.example"],"outbound":"s1"}],"final":"DIRECT"}}"#;
-        assert_eq!(
-            unsafe {
-                cn_profile_summary_format(
-                    CN_FORMAT_SINGBOX,
-                    sb.as_ptr(),
-                    sb.len(),
-                    &mut n,
-                    &mut g,
-                    &mut r,
-                )
-            },
-            0
-        );
-        assert_eq!((n, g, r), (1, 0, 2));
-    }
-
     #[cfg(not(target_os = "android"))]
     #[test]
     fn ffi_runtime_controller_handles_cnrb_mmap_l3_udp_and_memory_warning() {
@@ -319,10 +142,8 @@ mod tests {
         use cn_dns::IpFamily;
         use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 
-        let cnrb_path = std::env::temp_dir().join(format!(
-            "clashnext-ffi-test-{}.cnrb",
-            std::process::id()
-        ));
+        let cnrb_path =
+            std::env::temp_dir().join(format!("clashnext-ffi-test-{}.cnrb", std::process::id()));
         let cnrb_str = cnrb_path.to_str().unwrap();
 
         let echo_udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -350,31 +171,6 @@ mod tests {
             0
         );
         assert_eq!(compiled_count, 3);
-
-        let mut why = CNWhyResult {
-            status: 99,
-            rule_index: 99,
-            target: [0; 64],
-            target_len: 0,
-        };
-        let host = b"sub.example.org";
-        assert_eq!(
-            unsafe {
-                cn_why_cnrb(
-                    cnrb_str.as_ptr(),
-                    cnrb_str.len(),
-                    host.as_ptr(),
-                    host.len(),
-                    443,
-                    0,
-                    &mut why,
-                )
-            },
-            0
-        );
-        assert_eq!(why.status, CN_WHY_MATCHED);
-        assert_eq!(why.rule_index, 0);
-        assert_eq!(&why.target[..why.target_len], b"REJECT");
 
         let runtime_yaml = b"\
 dns:
@@ -407,9 +203,7 @@ rules: []
 
         // Select group member via FFI
         assert_eq!(
-            unsafe {
-                cn_runtime_select_group(handle, b"Main".as_ptr(), 4, b"DIRECT".as_ptr(), 6)
-            },
+            unsafe { cn_runtime_select_group(handle, b"Main".as_ptr(), 4, b"DIRECT".as_ptr(), 6) },
             0
         );
 

@@ -1,30 +1,25 @@
 # 开发路线图 / Delivery roadmap
 
-基线是 `84ee378` 的跨平台实现；下表保留可回查的验证证据。原 M1–M4 是平台优先级，不是完成度。继续共享 Rust 核心、Apple 优先、原生界面，不把六端同时开工当作交付。
+当前已验收主线基线推进至 `1246aea`（已完成 R0–R3 及阶段 4 全部 P4.1–P4.5 里程碑，累计 #1–#75 线性 PR，每次合入均通过 8 项 PR 检查与 4 项合并后主线工作流）。自研纯 Rust 内核底座（`cn-ir`、`cn-rules`、`cn-dns`、`cn-mesh`、`cn-dataplane`、`cn-updater`、`cn-sync`）已成型。
 
-## 能力边界
+## 一、当前能力边界（截至阶段 S1）
 
-| 能力 | 当前实现与证据 | 未交付或未验收 |
+| 领域 | 已实现并经跨平台 CI 验收 | 待交付或待真机/授权签核 |
 |---|---|---|
-| 配置、规则 | [cn-ir](../crates/cn-ir) 支持静态 Clash/Mihomo、Surge 子集、Sing-box JSON 子集导入及 Clash YAML ⇄ Sing-box JSON 双向无损互转（`cn convert`），支持非破坏性覆写与部分订阅 URI；[cn-rules](../crates/cn-rules) 提供确定性 SHA-256 校验的 `CNRB` v1 二进制规则编译（`cn compile-rules`）与 `memmap2` 零解析内存映射匹配（`cn why --cnrb`，10 万条规则基准已验）。 | 能导入不等于能转发。远程 Rule-Set 提供方自动拉取未完成。 |
-| 转发、组网 | [cn-dataplane](../crates/cn-dataplane) 与 `cn proxy` 提供回环 Mixed（`SOCKS5` + `SOCKS5 UDP ASSOCIATE` + `HTTP CONNECT` + 明文 HTTP 转发）同端口监听与回环 Clash 兼容 HTTP REST 控制器（常量时间 Bearer `secret` 鉴权），支持 `SOCKS5`（TCP/UDP）、`HTTP(S) CONNECT`、`Trojan`（TCP/UDP，支持 `TLS` / `WSS`）、`Shadowsocks AEAD`（TCP/UDP，`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`）、`VLESS`（TCP / `TLS` / `WS` / `HTTPUpgrade`）出站、用户态 L3 IPv4+UDP 包引擎（`udp::exchange_runtime`）、`dialer-proxy`（`detour`）无环多跳代理链、`Select`/`Fallback`/`UrlTest` 策略组、逐跳遥测与 `ArcSwap` 原子热重载；[WireGuard 独立对端](https://github.com/felixbennettio/ClashNext/actions/runs/46808036357)验证了握手与加密回显。 | VMess/Hysteria2/TUIC、gRPC/Reality 传输层、用户态 L3 TCP `smoltcp` 栈、Tailscale 控制面与外部引擎桥未交付。 |
-| DNS、同步 | 回环 UDP/TCP 与 `tls://` DoT 加密上游、共享 Fake-IP 域名反查还原与内存告警收缩钩子（`on_memory_warning`）、`NeedsAddress` 按路由隐私分流解析已通过跨平台进程测试；[cn-sync](../crates/cn-sync) 与 `cn sync` 提供 `CNS1`（`XChaCha20-Poly1305` + `Argon2id`）原子本地 CAS 存储与仅限 `https://`（或回环）的零知识同步客户端/服务端。 | 未接管系统 DNS，DoH/DoQ 与 WebDAV 目录列举未交付。 |
-| 平台 | [Apple 扩展嵌入与启动](https://github.com/felixbennettio/ClashNext/actions/runs/46804036291)及 [cn-ffi](../crates/cn-ffi) 跨平台统一控制器 ABI（多格式摘要、`CNRB` mmap 路由求值、L3 UDP 交换、`on_memory_warning`）；[Android 模拟器导入](https://github.com/felixbennettio/ClashNext/actions/runs/46781269543)；Windows/Linux 命令行。 | Apple 系统 VPN 签名设备待验；Android VpnService、桌面原生接管、鸿蒙应用、独立系统守护进程和全屏终端面板未交付。 |
+| **配置、规则与客户端契约** | [cn-ir](../crates/cn-ir) 支持 Clash/Mihomo YAML、Surge `.conf` 子集、Sing-box JSON 子集与分享链接导入及 Clash ⇄ Sing-box 双向互转（`cn profile convert`）；[cn-rules](../crates/cn-rules) 提供确定性 SHA-256 校验的 `CNRB` v1 二进制规则编译（`cn rules compile`）与 `memmap2` 零解析匹配（`cn rules explain --cnrb`，10 万条基准已验）；[cn-updater](../crates/cn-updater) 提供 Ed25519 验签、Slot A/B 10 秒健康检查与损坏自动回滚（`cn rules update` + 运行中代理热跟随）；[cn-client](../crates/cn-client) 统一 CLI 与原生端的离线检查契约（[`CLIENT-CONTRACT.md`](CLIENT-CONTRACT.md)）。 | `RULE-SET`（`rule-providers`）、`GEOIP`、`GEOSITE` 编译进 `CNRB` 列入阶段 S2.3；实时运行态契约 `v2` 与 `RouteTrace` 列入阶段 S3.1。 |
+| **自研纯 Rust 数据面与组网** | [cn-dataplane](../crates/cn-dataplane) 与 `cn proxy serve` 提供 Mixed（`SOCKS5` + `UDP ASSOCIATE` + `HTTP CONNECT` + HTTP）监听、`UserspaceTunEngine`（`smoltcp` 双栈 L3 TCP + 53 端口 DNS 劫持 + 有界 UDP NAT）、TLS SNI/HTTP Host 首包嗅探、`Select`/`Fallback`/`UrlTest`/`LoadBalance`/`SmartEwma` 策略组、主动探测（`cn latency`）、无环 8 跳 `dialer-proxy`、活跃连接表与 60s 流量环、REST/JSON 控制器；原生实现 `DIRECT`、`REJECT`、`REJECT-DROP`、`SOCKS4/4a/5`、`HTTP(S)`、`Trojan`、`Shadowsocks AEAD`、`SS-2022`（单/多用户）、`VMess AEAD`、`VLESS`（`Vision`/`REALITY`/`XUDP`/`WS`/`HTTPUpgrade`/`H2`/`gRPC`/`XHTTP` 全模式）、`Hysteria 1 & 2`（`XPlus`/`Salamander`/跳端口/`Brutal`）、`TUIC v4 & v5`、`AnyTLS v2`、`ShadowTLS v1–v3`、`MASQUE`（`CONNECT-UDP`/`CONNECT-IP`）、`Juicity`、`NaiveProxy`（填充 H2）、`SSH`、`Snell v5 QUIC`、[WireGuard / AmneziaWG 1.5 / WARP 与 Tailscale TS2021](PROTOCOL-COVERAGE.md)。`direct_edition` 提供进程外 `BridgeSupervisor` 监管显式指定的 `Mihomo`（`SSR`/`Snell`/`Mieru`）与 `Xray`。[全协议回归矩阵](PROTOCOL-REGRESSION.md) | 当前默认 `DIRECT` 仍受回环测试沙盒限制、非链式节点 `server` 需数字 IP、运行模式仅限 `Rule`，均在阶段 S2 解锁；显式 `Sing-box` 桥接与纯 Rust 原生 `Snell` 列入 S2.4；真实 WARP 与托管 Tailscale 测试网待账号授权。 |
+| **DNS、诊断与加密同步** | [cn-dns](../crates/cn-dns) 提供双栈 Fake-IP 分配与内存告警收缩（`on_memory_warning`）、回环 UDP/TCP、`tls://` DoT 与 `https://` RFC 8484 DoH 分流解析（`cn dns serve` / `cn dns query`）；`cn doctor` 提供六维 JSON 诊断；[cn-sync](../crates/cn-sync) 提供 `CNS1`（`XChaCha20-Poly1305` + `Argon2id`）原子本地 CAS 与 HTTPS 零知识同步（`cn sync`）。 | 系统级 DNS 接管随各桌面/移动平台隧道与守护服务在 S4–S5 验收。 |
+| **跨端 FFI、终端与原生客户端** | [cn-ffi](../crates/cn-ffi) 为 macOS、iOS、Android 双架构、Linux、Windows 提供统一 C ABI（JSON 离线检查、`CNRB` 编译/查询、`cn_runtime_*`、`cn_tun_*`）；`apps/apple` 免签三目标构建与离线规则试算、`apps/android` 调试包构建与模拟器导入均在 CI 持续验证。 | `cn cui` / `cn tui` 列入 S3.2；双交互原型与 Apple 统一 TUN 正式界面、Android `VpnService` 列入 S4；Windows / Linux / HarmonyOS NEXT 列入 S5；Apple 真机系统 VPN 转发待签名证书按“先 Mac、后 iPhone”实测。 |
 
-P4.5 提供 `cn doctor` 六项诊断和 `cn update-rules` 双槽签名更新。客户端阶段先固定配置标识、命中和错误分类，再交付各平台客户端和终端工具。独立 Plan A 使用同一组 Plan B 行为记录验证默认切换、回滚和发行包。
+---
 
-阶段 4 的代理出站覆盖范围、分阶段交付与互操作验收见 [P4.4 代理协议交付路线图](PROTOCOL-COVERAGE.md)。
+## 二、后续分阶段交付路线图（S1–S6）
 
-## 里程碑与退出条件
-
-| 优先级 | 交付与原任务 | 怎样算通过 |
+| 阶段 | 核心目标与交付物 | 退出验收条件 |
 |---|---|---|
-| R0 仓库基线（已完成） | 已通过 [PR #1](https://github.com/felixbennettio/ClashNext/pull/1) 线性合入 `main` 并清理 `dev/apple-core`，统一双语入口、代码目录、四类 CI 和能力说明（#1、#8）。 | 主线 8 项必需检查全绿；文档指向存在的源文件和测试；合入不是发版。 |
-| R1 首个普通代理出站（已完成） | 已通过 [PR #2](https://github.com/felixbennettio/ClashNext/pull/2) 合入 `main`：支持显式配置的静态 `SOCKS5` 上游与 TCP `CONNECT`（`cn proxy`），保持 `DIRECT` 回环限制（#2–#4、#6）。 | 独立客户端经指定上游访问受控目标，服务端确认来源与新载荷；实际目标与 `cn why` 一致，故障零直连泄漏，断开释放资源。 |
-| R2 核心路由与加密出站（已完成） | 已通过 [PR #3](https://github.com/felixbennettio/ClashNext/pull/3)–[PR #8](https://github.com/felixbennettio/ClashNext/pull/8) 合入 `main`：`Select`/`Fallback`/`UrlTest` 策略组、逐跳遥测、不断流原子热重载、Fake-IP 与按需解析联动、`tls://` DoT 加密 DNS、`CNRB` v1 `memmap2` 规则索引、Clash/Surge/Sing-box 互转、Mixed 入站、`dialer-proxy` 多跳链，以及 `HTTP(S) CONNECT` / `Trojan` / `Shadowsocks AEAD` / `VLESS` 出站。 | 改配置不中断无关连接；无效配置保留上个可用版本；私有查询不外泄；每条新协议分别具备导入和跨平台真实转发证据。 |
-| **R3 平台统一数据面与接管（进行中：已完成无签名核心栈）** | 已通过 [PR #9](https://github.com/felixbennettio/ClashNext/pull/9)、[PR #10](https://github.com/felixbennettio/ClashNext/pull/10) 及当前分支交付：`WebSocket`/`HTTPUpgrade` 传输层、`SOCKS5`/`Shadowsocks`/`Trojan` UDP 出站与用户态 L3 UDP 包引擎、`cn-ffi` 统一运行时与 `on_memory_warning` 内存压力钩子、回环 Clash 兼容 REST 控制面与 `cn-sync` 零知识加密同步；下一步推进用户态 L3 TCP 栈、QUIC 出站，以及待配置签名设备后先 Mac 后 iPhone 验收系统 VPN 与 Android VpnService（#7–#8）。 | 无签名阶段已完成 10 万级 `CNRB` 映射、Swift ABI 与跨平台 CLI/内核对端回归；真机阶段外部客户端执行关→开→关→再开双向核验。功能全部完成后再推进界面视觉设计。 |
-| R4 体验与发行 | 功能稳定后再做界面优化；直发/商店的签名、更新、权限边界分别验证（#8–#9）。 | 可安装、升级、回滚；长时间运行、内存压力和断网恢复有报告。独立审查、产物哈希和签名设备证据齐备才称完整可用。 |
-
-**界面设计顺序：** 先打通“导入 → 校验 → 选择节点 → 启停 → 解释命中”。分开显示未授权、系统 VPN 状态、对端握手、真实业务收发与错误。只有获得真实计数和时间戳后才画信号流、连接表和延迟图。原生菜单栏、快捷键、灵动岛和终端面板排在核心操作可用之后；视觉规范见[目标架构](ARCHITECTURE.md)。
-
-**协作与验证：** 从最新 `main` 切 `feat/*`、`fix/*`、`docs/*` 短分支，按功能开 PR；基线分支 `dev/apple-core` 不作为永久集成分支。每个拟自动合并的 PR 需单独启用 GitHub auto-merge，不绕过审查与必需检查。旧分支只在确认已合入、无新增提交、无开放 PR 和其他工作区占用后清理。无签名设备时继续功能开发，绝不以截图、免签构建或握手替代系统转发证据。
+| **S1 契约 v1 与 CLI 正名收口** | 新增 `cn-client` 与共享四例回放样本；CLI 统一为任务导向命令树（移除 `why`/`compile-rules`/`update-rules`/`convert`/`delay` 及裸 `dns`/`proxy`）；FFI 切换无截断 JSON 契约；刷新架构与路线图文档。 | PR 8 项检查与合并后主线 4 项工作流通过；macOS Swift ABI 与 Linux/Windows `cn` 输出逐字段一致。 |
+| **S2 自研 Plan A 内核真实日用闭环** | **S2.1** 引入 `NetworkScope::{Standard, LoopbackSandbox}` 解锁生产公网 `DIRECT` 并支持代理节点域名 Bootstrap DNS 解析；**S2.2** 支持 `Rule/Global/Direct` 动态切换并解除控制器与桥接/Tailscale 互斥；**S2.3** 支持 `RULE-SET`、`GEOIP`、`GEOSITE` 编译进确定性 `CNRB`；**S2.4** 统一 `--engine rust-native\|mihomo\|sing-box\|xray`（默认 `rust-native` 自研 Plan A 内核），补齐 `Sing-box` 兼容桥与原生 `Snell`。 | 真实订阅结构（域名节点、`GEOIP,LAN/CN`、`RULE-SET`、三模式热切、多引擎切换与异常回切）在跨平台 CI 完成转发、拒绝与进程回收验证，同时全部回环沙盒测试保持零公网访问。 |
+| **S3 实时契约 v2 与终端三件套** | **S3.1** 扩展实时运行快照契约、`cn trace`（区分配置预计与运行时已观测）及本地真实测速（入口 RTT、端到端 HTTP(S)、EWMA 稳定性、出口 IP/ASN）；**S3.2** 交付 `cn cui` 速选器与 `cn tui` 全屏实时面板。 | Ubuntu 与 Windows 伪终端（PTY/ConPTY）通过按键交互、带宽峰值定位、节点切换出口验证、窄屏缩放与终端恢复测试。 |
+| **S4 原型定型与 Apple / Android 主力客户端** | **S4.1** 基于“精密信号路由仪器”规范产出状态首页型与连接工作区型两套可操作原型；**S4.2** 清退 Apple 旧单主机 `/32` WireGuard 烟囱，全面接通 `UserspaceTunEngine`、macOS 主窗+状态栏微面板与 iOS/iPadOS 视图；**S4.3** 升级 Android Compose 完整契约界面与 `VpnService` 隧道桥接。 | 原型完成浅/深色可复现走查；Apple 免签三目标构建与 XCUITest、Android API 35 模拟器任务与权限边界检查全绿。 |
+| **S5 Windows / Linux / HarmonyOS NEXT** | **S5.1** Windows WinUI 3 主窗与托盘；**S5.2** 通过 Rust 1.82 门禁的 Linux 原生桌面端与 `systemd` 服务；**S5.3** OpenHarmony NDK 原生库交叉编译、符号核验与 ArkUI 工程规范校验。 | Windows/Ubuntu CI 产出可启动桌面程序并通过冒烟测试；HarmonyOS 明确区分开源 NDK 已验项与需真机签名项。 |
+| **S6 默认发行验收与回退演练** | 审计 `store_edition` 纯 Rust 零外部进程符号边界与 `direct_edition` 默认 `rust-native` + 显式兼容内核切换/回退演练；汇总全端契约一致性与 10 万规则 `<32 MB` 内存报告。 | 全套工作流全绿，发布默认构建实测证据、回退演练日志与待硬件/证书签核清单完备。 |

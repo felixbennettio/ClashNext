@@ -55,7 +55,7 @@ def run_cn(directory, binary, upstream, ports, password):
                      "password": password, "udp": True}],
         "rules": [*(f"DST-PORT,{port},edge" for port in sorted(set(ports))), "MATCH,REJECT"],
     }), encoding="utf-8")
-    command = [os.environ["CLASHNEXT_TEST_CN"], "proxy", "--listen", f"{LOOPBACK}:0",
+    command = [os.environ["CLASHNEXT_TEST_CN"], "proxy", "serve", "--listen", f"{LOOPBACK}:0",
                "--profile", profile, "--bridge-mihomo", binary]
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
     with subprocess.Popen(command, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,

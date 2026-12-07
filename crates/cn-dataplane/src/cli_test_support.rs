@@ -50,7 +50,7 @@ impl CliProxy {
         fs::write(&profile, config).unwrap();
         let mut command = Command::new(executable);
         command
-            .args(["proxy", "--listen", "127.0.0.1:0", "--profile"])
+            .args(["proxy", "serve", "--listen", "127.0.0.1:0", "--profile"])
             .arg(profile)
             .args(["--format", format])
             .stdin(Stdio::null())
@@ -71,7 +71,7 @@ impl CliProxy {
         let line = rx
             .await
             .unwrap()
-            .expect("cn proxy exited before readiness")
+            .expect("cn proxy serve exited before readiness")
             .unwrap();
         let ready: serde_json::Value = serde_json::from_str(&line).unwrap();
         proxy.address = ready["listening"].as_str().unwrap().parse().unwrap();

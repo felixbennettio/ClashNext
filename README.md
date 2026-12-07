@@ -15,18 +15,20 @@ ClashNext is a Rust routing project with native Apple and Android clients. Today
 With a built `cn` binary, run these commands against a local profile:
 
 ```bash
-cn why example.org --profile profile.yaml
-cn compile-rules --profile profile.yaml --output rules.cnrb
-cn why example.org --cnrb rules.cnrb
-cn convert --profile profile.yaml --from clash --to singbox --output config.json
+cn profile inspect --profile profile.yaml
+cn rules explain example.org --profile profile.yaml
+cn rules compile --profile profile.yaml --output rules.cnrb
+cn rules explain example.org --cnrb rules.cnrb
+cn profile convert --profile profile.yaml --from clash --to singbox --output config.json
 ```
 
-`why` prints the first matching static rule as JSON without resolving the name (`--cnrb` evaluates a SHA-256-verified memory-mapped `CNRB` v1 rule blob; `--format` accepts `clash`, `surge`, or `singbox`). `convert` translates static Clash, Surge, or Sing-box profiles into Clash YAML or Sing-box JSON. If an IP rule requires an address, pass `--ip`.
+`profile inspect` prints the profile ID, origin, and rule, group, and node counts. `rules explain --profile` adds a `decision` to the same JSON object. Both commands accept `--format clash`, `surge`, or `singbox` and emit contract errors as JSON on stdout with a nonzero exit status. Explanation is offline. Use `--ip` when an IP rule needs a resolved address. With `--cnrb`, the result contains just the decision from the SHA-256-verified rule table. `profile convert` writes Clash YAML or Sing-box JSON.
+
 ```bash
-cn dns --profile profile.yaml
+cn dns serve --profile profile.yaml
 ```
 
-For `dns`, supply a supported `dns` section with one numeric `nameserver` and one `direct-nameserver`. For example, with a resolver you control at `127.0.0.1:5353`:
+For `dns serve`, supply a supported `dns` section with one numeric `nameserver` and one `direct-nameserver`. For example, with a resolver you control at `127.0.0.1:5353`:
 
 ```yaml
 dns:
@@ -37,22 +39,25 @@ dns:
   direct-nameserver: ['127.0.0.1:5353']
 ```
 
+In another terminal, `cn dns query example.org --resolver 127.0.0.1:1053` looks up an address through that listener. The query uses the specified numeric resolver for A, then AAAA if needed, with a two-second timeout per lookup.
+
 The listener is loopback-only and does not change system DNS. Truncated UDP replies retry over TCP at the same upstream; `tls://ip[:port][#sni]` upstreams verify server certificates and never downgrade to plaintext.
 
 ```bash
-cn proxy --profile profile.yaml --cnrb rules.cnrb --listen 127.0.0.1:1080 --enable-dns --http-controller 127.0.0.1:9090
+cn proxy serve --profile profile.yaml --cnrb rules.cnrb --listen 127.0.0.1:1080 --enable-dns --http-controller 127.0.0.1:9090
+cn latency --profile profile.yaml --proxy MyNode --url https://example.org/
 cn sync push --input profile.yaml --target https://sync.example.org/vault --password-file pass.txt --bearer-token "$TOKEN"
 cn sync pull --output profile.yaml --target https://sync.example.org/vault --password-file pass.txt --bearer-token "$TOKEN"
 ```
 
-`proxy` binds a loopback Mixed listener (auto-detecting `SOCKS5` TCP/UDP, `HTTP CONNECT`, and plain HTTP proxy requests on the same port) and routes sessions using `profile.rules` or a memory-mapped `--cnrb` blob. Supported targets are `socks5` (TCP/UDP), `http` (plain or TLS), `trojan` (TCP/UDP over TLS or `ws`), `ss` (TCP/UDP `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`), `vless` (TCP, TLS, `ws`, or `httpupgrade`), multi-hop `dialer-proxy` (`detour`) chains, `select` / `fallback` / `url-test` policy groups, loopback `DIRECT`, and `REJECT`. `--http-controller` serves loopback Clash-compatible REST endpoints (`/version`, `/proxies`, `/rules`, `/traffic`, `/configs`, `/memory-warning`) protected by constant-time Bearer `secret` verification. `sync` encrypts and authenticates vaults locally (`XChaCha20-Poly1305` + `Argon2id`) before storing or pushing over `https://` with optional `If-Match` concurrency checks.
+`proxy serve` binds a loopback Mixed listener (auto-detecting `SOCKS5` TCP/UDP, `HTTP CONNECT`, and plain HTTP proxy requests on the same port) and routes sessions using `profile.rules` or a memory-mapped `--cnrb` blob. Supported targets are `socks5` (TCP/UDP), `http` (plain or TLS), `trojan` (TCP/UDP over TLS or `ws`), `ss` (TCP/UDP `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`), `vless` (TCP, TLS, `ws`, or `httpupgrade`), multi-hop `dialer-proxy` (`detour`) chains, `select` / `fallback` / `url-test` policy groups, loopback `DIRECT`, and `REJECT`. `--http-controller` serves loopback Clash-compatible REST endpoints (`/version`, `/proxies`, `/rules`, `/traffic`, `/configs`, `/memory-warning`) protected by constant-time Bearer `secret` verification. `sync` encrypts and authenticates vaults locally (`XChaCha20-Poly1305` + `Argon2id`) before storing or pushing over `https://` with optional `If-Match` concurrency checks.
 ## Diagnose a profile and update its rules
 
 Run `cn doctor --profile profile.yaml --cnrb rules.cnrb` to parse the profile and verify the compiled rules. Pass `--control 127.0.0.1:9091` to read Fake-IP usage from a proxy started with the same `--control` address. `--dns-name` queries the selected resolver. `--probe-url` measures a complete HTTP(S) probe through the selected `--node`. Direct-edition builds accept a trusted engine path with `--bridge-mihomo`, `--bridge-singbox` or `--bridge-xray` to read its version.
 
-Install a publisher's signed CNRB with `cn update-rules --manifest manifest.json --public-key "$PUBLIC_KEY_HEX" --state-dir rules-state`. Obtain the 32-byte Ed25519 public key separately from the publisher. For HTTPS, replace `--manifest` with `--manifest-url`. Use an app-private `rules-state` directory writable only by trusted processes. The updater verifies the signature and observes the installed slot for ten seconds before committing it.
+Install a publisher's signed CNRB with `cn rules update --manifest manifest.json --public-key "$PUBLIC_KEY_HEX" --state-dir rules-state`. Obtain the 32-byte Ed25519 public key separately from the publisher. For HTTPS, replace `--manifest` with `--manifest-url`. Use an app-private `rules-state` directory writable only by trusted processes. The updater verifies the signature and observes the installed slot for ten seconds before committing it.
 
-After the first successful install, run `cn proxy --profile profile.yaml --rule-state-dir rules-state`. Use the same directory for subsequent `update-rules` calls. The proxy polls once per second and applies a committed table to new connections after checking its CNRB digest and every target against the profile’s compiled outbounds. Established TCP streams keep their routes. A failed update leaves the last healthy table in memory. The proxy reports load errors on stderr. After an interrupted activation, the journal identifies the previous committed slot and the next updater repairs the selector. Startup requires a readable, compatible committed slot and an available updater lock.
+After the first successful install, run `cn proxy serve --profile profile.yaml --rule-state-dir rules-state`. Use the same directory for subsequent `rules update` calls. The proxy polls once per second and applies a committed table to new connections after checking its CNRB digest and every target against the profile’s compiled outbounds. Established TCP streams keep their routes. A failed update leaves the last healthy table in memory. The proxy reports load errors on stderr. After an interrupted activation, the journal identifies the previous committed slot and the next updater repairs the selector. Startup requires a readable, compatible committed slot and an available updater lock.
 
 Both controllers support diagnostics and group selection with live rules. Profile reload requests are rejected to preserve the signed rule source. Live rules are exclusive with `--cnrb` and direct-edition bridge or tail-control helpers. Reserve `--cnrb` for immutable standalone files. Updater slots are reused.
 
@@ -72,7 +77,7 @@ Both controllers support diagnostics and group selection with live rules. Profil
 
 ### CLI preview
 
-[![CLI concept with cn why commands and JSON results from YAML and CNRB rules](docs/screenshots/cli-preview.png)](docs/screenshots/cli-preview.png)
+[![CLI concept with route explanations and JSON results from YAML and CNRB rules](docs/screenshots/cli-preview.png)](docs/screenshots/cli-preview.png)
 
 ### Current platform verification
 
@@ -84,7 +89,7 @@ These are profile inspectors. Android has no VPN service yet; Windows and Linux 
 
 ## Repository and verification
 
-The [workspace](Cargo.toml) contains `cn-ir` (Clash/Surge/Sing-box import, bidirectional conversion, and overrides), `cn-rules` (ordered matching and `CNRB` v1 `memmap2` rule index), `cn-dns` (Fake-IP with memory-pressure eviction, split UDP/TCP/DoT DNS), `cn-mesh` (WireGuard), `cn-dataplane` (Mixed SOCKS5+HTTP+UDP listener, L3 IPv4+UDP packet engine, `dialer-proxy` chaining, WS/HTTPUpgrade transports, policy groups, telemetry, atomic reload, loopback HTTP REST controller, and SOCKS5/HTTP(S)/Trojan/SS-AEAD/VLESS connectors), `cn-ffi` (cross-platform runtime/CNRB/split-tunnel C ABI), `cn-sync` (`CNS1` zero-knowledge vault encryption, atomic CAS store, and HTTPS sync), and [`bins/cn`](bins/cn). Native apps live in [`apps/apple`](apps/apple) and [`apps/android`](apps/android).
+The [workspace](Cargo.toml) contains `cn-ir` (Clash/Surge/Sing-box import, bidirectional conversion, and overrides), `cn-rules` (ordered matching and `CNRB` v1 `memmap2` rule index), `cn-dns` (Fake-IP with memory-pressure eviction, split UDP/TCP/DoT/DoH DNS), `cn-mesh` (WireGuard, AmneziaWG 1.5, WARP, and Tailscale), `cn-dataplane` (Mixed SOCKS5+HTTP+UDP listener, `UserspaceTunEngine` L3 TCP/UDP stack, `dialer-proxy` chaining, policy groups, telemetry, atomic reload, loopback HTTP REST controller, native multi-generation outbound connectors, and `direct_edition` compatibility bridges), `cn-updater` (Ed25519-verified dual-slot `CNRB` rule updates with automatic rollback), `cn-client` (shared [Client Contract v1](docs/CLIENT-CONTRACT.md)), `cn-ffi` (cross-platform JSON/runtime/TUN C ABI), `cn-sync` (`CNS1` zero-knowledge vault encryption, atomic CAS store, and HTTPS sync), and [`bins/cn`](bins/cn). Native apps live in [`apps/apple`](apps/apple) and [`apps/android`](apps/android).
 
 | Workflow | What it verifies | Run history |
 |---|---|---|

@@ -36,8 +36,10 @@ impl Drop for Profile {
 }
 
 fn profile(name: &str, text: &str) -> Profile {
-    let path =
-        std::env::temp_dir().join(format!("clashnext-proxy-{}-{name}.yaml", std::process::id()));
+    let path = std::env::temp_dir().join(format!(
+        "clashnext-proxy-{}-{name}.yaml",
+        std::process::id()
+    ));
     fs::write(&path, text).unwrap();
     Profile(path)
 }
@@ -70,7 +72,7 @@ fn spawn_proxy(cfg: &Profile, extra_args: &[&str]) -> (Server, SocketAddr) {
 
 fn spawn_proxy_with_status(cfg: &Profile, extra_args: &[&str]) -> (Server, Value) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cn"));
-    cmd.args(["proxy", "--profile"])
+    cmd.args(["proxy", "serve", "--profile"])
         .arg(&cfg.0)
         .args(extra_args)
         .stdout(Stdio::piped())
@@ -83,8 +85,8 @@ fn spawn_proxy_with_status(cfg: &Profile, extra_args: &[&str]) -> (Server, Value
     });
     let line = rx
         .recv_timeout(WAIT)
-        .expect("timed out waiting for cn proxy readiness")
-        .expect("cn proxy exited before binding")
+        .expect("timed out waiting for cn proxy serve readiness")
+        .expect("cn proxy serve exited before binding")
         .unwrap();
     (server, serde_json::from_str(&line).unwrap())
 }
@@ -145,7 +147,7 @@ fn routes_match_why_and_forward_through_configured_socks5_upstream() {
         ),
     );
 
-    // 1. Verify `cn why` route explanations match the exact targets exercised below.
+    // 1. Verify `cn rules explain` route explanations match the exact targets exercised below.
     for (dest, expected) in [
         (
             "api.service.test",
@@ -162,7 +164,8 @@ fn routes_match_why_and_forward_through_configured_socks5_upstream() {
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_cn"))
             .args([
-                "why",
+                "rules",
+                "explain",
                 dest,
                 "--profile",
                 cfg.0.to_str().unwrap(),
@@ -175,15 +178,18 @@ fn routes_match_why_and_forward_through_configured_socks5_upstream() {
             .unwrap();
         assert!(
             out.status.success(),
-            "cn why failed: {}",
+            "cn rules explain failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap(), expected);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()["decision"],
+            expected
+        );
     }
 
     let (mut proxy_proc, proxy_addr) = spawn_proxy(&cfg, &[]);
 
-    // 2. Client -> cn proxy -> authenticated SOCKS5 upstream -> controlled target server.
+    // 2. Client -> cn proxy serve -> authenticated SOCKS5 upstream -> controlled target server.
     thread::scope(|scope| {
         let upstream_handle = scope.spawn(|| {
             let (mut inbound, _) = accept_until(&upstream_listener).unwrap();
@@ -248,8 +254,11 @@ fn routes_match_why_and_forward_through_configured_socks5_upstream() {
             (peer, fresh_payload)
         });
 
-        let (mut client, rep) =
-            socks5_connect(proxy_addr, &domain_wire("api.service.test"), target_addr.port());
+        let (mut client, rep) = socks5_connect(
+            proxy_addr,
+            &domain_wire("api.service.test"),
+            target_addr.port(),
+        );
         assert_eq!(rep, 0);
         client.write_all(b"probe-through-upstream").unwrap();
         client.shutdown(Shutdown::Write).unwrap();
@@ -262,7 +271,7 @@ fn routes_match_why_and_forward_through_configured_socks5_upstream() {
         assert_eq!(received, expected_payload);
     });
 
-    // 3. Verify loopback `DIRECT` control route also matches `cn why` on the same daemon.
+    // 3. Verify loopback `DIRECT` control route also matches `cn rules explain` on the same daemon.
     thread::scope(|scope| {
         let target_handle = scope.spawn(|| {
             let (mut conn, peer) = accept_until(&target_listener).unwrap();
@@ -274,8 +283,7 @@ fn routes_match_why_and_forward_through_configured_socks5_upstream() {
             peer
         });
 
-        let (mut client, rep) =
-            socks5_connect(proxy_addr, &[1, 127, 0, 0, 1], target_addr.port());
+        let (mut client, rep) = socks5_connect(proxy_addr, &[1, 127, 0, 0, 1], target_addr.port());
         assert_eq!(rep, 0);
         client.write_all(b"direct-control").unwrap();
         client.shutdown(Shutdown::Write).unwrap();
@@ -322,7 +330,9 @@ fn auth_failure_rule_rejection_and_upstream_drop_never_steal_direct_path() {
 
     // Keep the port reserved so a concurrent listener cannot claim it.
     let closed_up = tokio::net::TcpSocket::new_v4().unwrap();
-    closed_up.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+    closed_up
+        .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .unwrap();
     let closed_port = closed_up.local_addr().unwrap().port();
 
     let cfg = profile(
@@ -378,14 +388,12 @@ fn auth_failure_rule_rejection_and_upstream_drop_never_steal_direct_path() {
         assert_eq!(c_rej.read(&mut [0u8; 1]).unwrap(), 0);
 
         // Non-loopback DIRECT remains forbidden -> NotAllowed (2)
-        let (mut c_ext, rep_ext) =
-            socks5_connect(proxy_addr, &[1, 198, 51, 100, 7], trap_port);
+        let (mut c_ext, rep_ext) = socks5_connect(proxy_addr, &[1, 198, 51, 100, 7], trap_port);
         assert_eq!(rep_ext, 2);
         assert_eq!(c_ext.read(&mut [0u8; 1]).unwrap(), 0);
 
         // Offline upstream targeting reachable 127.0.0.1:trap_port -> ConnectionRefused (5), never direct!
-        let (mut c_off, rep_off) =
-            socks5_connect(proxy_addr, &[1, 127, 0, 0, 1], trap_port);
+        let (mut c_off, rep_off) = socks5_connect(proxy_addr, &[1, 127, 0, 0, 1], trap_port);
         assert_eq!(rep_off, 5);
         assert_eq!(c_off.read(&mut [0u8; 1]).unwrap(), 0);
 
@@ -465,7 +473,7 @@ fn invalid_listeners_and_unsupported_outbounds_fail_before_readiness() {
     for (name, yaml, extra, expected_reason) in cases {
         let cfg = profile(name, yaml);
         let mut child = Command::new(env!("CARGO_BIN_EXE_cn"))
-            .args(["proxy", "--profile"])
+            .args(["proxy", "serve", "--profile"])
             .arg(&cfg.0)
             .args(&extra)
             .stdout(Stdio::piped())
@@ -477,13 +485,19 @@ fn invalid_listeners_and_unsupported_outbounds_fail_before_readiness() {
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                panic!("cn proxy did not reject invalid case `{name}` before timeout");
+                panic!("cn proxy serve did not reject invalid case `{name}` before timeout");
             }
             thread::sleep(Duration::from_millis(10));
         }
         let out = child.wait_with_output().unwrap();
-        assert!(!out.status.success(), "case `{name}` unexpectedly succeeded");
-        assert!(out.stdout.is_empty(), "case `{name}` wrote readiness output");
+        assert!(
+            !out.status.success(),
+            "case `{name}` unexpectedly succeeded"
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "case `{name}` wrote readiness output"
+        );
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             stderr.contains(expected_reason),
@@ -564,7 +578,7 @@ fn live_group_selection_failover_stats_and_hot_reload_work_end_to_end() {
     );
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cn"));
-    cmd.args(["proxy", "--profile"])
+    cmd.args(["proxy", "serve", "--profile"])
         .arg(&cfg.0)
         .args(["--control", "127.0.0.1:0"])
         .stdout(Stdio::piped())
@@ -712,7 +726,10 @@ fn fake_ip_domain_recovery_and_needs_address_dot_resolution_work_without_domesti
             let mut dec = BinDecoder::new(&qbuf);
             let req = Message::read(&mut dec).unwrap();
             let queried_name = req.queries()[0].name().to_ascii();
-            assert_eq!(queried_name.trim_end_matches('.'), "cidr-routed.remote.test");
+            assert_eq!(
+                queried_name.trim_end_matches('.'),
+                "cidr-routed.remote.test"
+            );
             let mut resp = Message::new();
             resp.set_id(req.id())
                 .set_message_type(MessageType::Response)
@@ -765,7 +782,7 @@ fn fake_ip_domain_recovery_and_needs_address_dot_resolution_work_without_domesti
     );
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cn"));
-    cmd.args(["proxy", "--profile"])
+    cmd.args(["proxy", "serve", "--profile"])
         .arg(&cfg.0)
         .arg("--enable-dns")
         .arg("--tls-ca-cert")
@@ -819,8 +836,7 @@ fn fake_ip_domain_recovery_and_needs_address_dot_resolution_work_without_domesti
     assert_eq!(echoed1, "fakeip.remote.test");
 
     // Part B: Connect to `cidr-routed.remote.test` -> hits `IP-CIDR,203.0.113.0/24,secure-socks` (`NeedsAddress`) -> resolves via DoT without touching domestic resolver!
-    let (mut c2, rep2) =
-        socks5_connect(proxy_addr, &domain_wire("cidr-routed.remote.test"), 443);
+    let (mut c2, rep2) = socks5_connect(proxy_addr, &domain_wire("cidr-routed.remote.test"), 443);
     assert_eq!(rep2, 0);
     let mut echoed2 = String::new();
     c2.read_to_string(&mut echoed2).unwrap();
@@ -901,7 +917,9 @@ fn cli_process_forwards_http_connect_trojan_and_shadowsocks_aead_without_direct_
                     head.extend_from_slice(&tmp[..n]);
                 }
                 let req_str = String::from_utf8(head).unwrap();
-                assert!(req_str.starts_with(&format!("CONNECT http.cli.test:{trap_port} HTTP/1.1\r\n")));
+                assert!(
+                    req_str.starts_with(&format!("CONNECT http.cli.test:{trap_port} HTTP/1.1\r\n"))
+                );
                 assert!(req_str.contains("Proxy-Authorization: Basic b3A6cHc=\r\n"));
                 conn.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
                 let mut body = Vec::new();
@@ -978,7 +996,7 @@ fn cli_process_forwards_http_connect_trojan_and_shadowsocks_aead_without_direct_
     );
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cn"));
-    cmd.args(["proxy", "--profile"])
+    cmd.args(["proxy", "serve", "--profile"])
         .arg(&cfg.0)
         .arg("--tls-ca-cert")
         .arg(&ca_file)
@@ -995,9 +1013,21 @@ fn cli_process_forwards_http_connect_trojan_and_shadowsocks_aead_without_direct_
     let proxy_addr: SocketAddr = ready["listening"].as_str().unwrap().parse().unwrap();
 
     for (domain, msg, expected) in [
-        ("http.cli.test", b"alpha".as_slice(), b"HTTP:alpha".as_slice()),
-        ("trojan.cli.test", b"beta".as_slice(), b"TRJ:beta".as_slice()),
-        ("ss.cli.test", b"gamma".as_slice(), b"SS256:gamma".as_slice()),
+        (
+            "http.cli.test",
+            b"alpha".as_slice(),
+            b"HTTP:alpha".as_slice(),
+        ),
+        (
+            "trojan.cli.test",
+            b"beta".as_slice(),
+            b"TRJ:beta".as_slice(),
+        ),
+        (
+            "ss.cli.test",
+            b"gamma".as_slice(),
+            b"SS256:gamma".as_slice(),
+        ),
     ] {
         let (mut c, rep) = socks5_connect(proxy_addr, &domain_wire(domain), trap_port);
         assert_eq!(rep, 0, "unexpected reply for {domain}");
@@ -1126,7 +1156,10 @@ fn mixed_inbound_and_chained_vless_tls_outbound_forward_end_to_end() {
                     buf.extend_from_slice(&tmp[..n]);
                 }
                 let head = String::from_utf8(buf).unwrap();
-                assert!(head.starts_with("GET /health?via=mixed HTTP/1.1\r\n"), "{head}");
+                assert!(
+                    head.starts_with("GET /health?via=mixed HTTP/1.1\r\n"),
+                    "{head}"
+                );
                 assert!(!head.to_ascii_lowercase().contains("proxy-authorization"));
                 tokio::io::AsyncWriteExt::write_all(
                     &mut conn,
@@ -1182,6 +1215,7 @@ fn mixed_inbound_and_chained_vless_tls_outbound_forward_end_to_end() {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cn"));
     cmd.args([
         "proxy",
+        "serve",
         "--format",
         "singbox",
         "--control",
@@ -1264,8 +1298,7 @@ fn wss_vless_and_socks5_udp_associate_forward_across_cli_boundary() {
     use tokio_rustls::TlsAcceptor;
 
     let chain = issue_localhost_chain("wss.cli.test", [61u8; 32], [62u8; 32]);
-    let ca_file =
-        std::env::temp_dir().join(format!("clashnext-wss-ca-{}.der", std::process::id()));
+    let ca_file = std::env::temp_dir().join(format!("clashnext-wss-ca-{}.der", std::process::id()));
     fs::write(&ca_file, &chain.ca_der).unwrap();
     let _ca_guard = Profile(ca_file.clone());
 
@@ -1358,17 +1391,16 @@ rules:
         ),
     );
 
-    let (mut daemon, proxy_addr) = spawn_proxy(
-        &cfg,
-        &["--tls-ca-cert", ca_file.to_str().unwrap()],
-    );
+    let (mut daemon, proxy_addr) = spawn_proxy(&cfg, &["--tls-ca-cert", ca_file.to_str().unwrap()]);
 
     // 1. Exercise VLESS over WSS via HTTP CONNECT
     let mut hc = TcpStream::connect_timeout(&proxy_addr, WAIT).unwrap();
     hc.set_read_timeout(Some(WAIT)).unwrap();
     hc.set_write_timeout(Some(WAIT)).unwrap();
-    hc.write_all(b"CONNECT wss-target.cli.test:443 HTTP/1.1\r\nHost: wss-target.cli.test:443\r\n\r\n")
-        .unwrap();
+    hc.write_all(
+        b"CONNECT wss-target.cli.test:443 HTTP/1.1\r\nHost: wss-target.cli.test:443\r\n\r\n",
+    )
+    .unwrap();
     let mut established = [0u8; 39];
     hc.read_exact(&mut established).unwrap();
     assert_eq!(&established, b"HTTP/1.1 200 Connection Established\r\n\r\n");
@@ -1387,9 +1419,7 @@ rules:
     let mut greet = [0u8; 2];
     s5_ctrl.read_exact(&mut greet).unwrap();
     assert_eq!(greet, [5, 0]);
-    s5_ctrl
-        .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
-        .unwrap();
+    s5_ctrl.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
     let mut assoc = [0u8; 10];
     s5_ctrl.read_exact(&mut assoc).unwrap();
     assert_eq!(&assoc[..4], &[5, 0, 0, 1]);
@@ -1419,8 +1449,16 @@ rules:
 #[test]
 fn socks4_and_socks4a_relay_tcp_and_propagate_rejection() {
     let cases: [(&str, &[u8], &[u8]); 2] = [
-        ("socks4", b"\x01\xcb\x00\x71\x14", b"\x04\x01\x01\xbb\xcb\x00\x71\x14alice\0"),
-        ("socks4a", b"\x03\x09echo.test", b"\x04\x01\x01\xbb\x00\x00\x00\x01alice\0echo.test\0"),
+        (
+            "socks4",
+            b"\x01\xcb\x00\x71\x14",
+            b"\x04\x01\x01\xbb\xcb\x00\x71\x14alice\0",
+        ),
+        (
+            "socks4a",
+            b"\x03\x09echo.test",
+            b"\x04\x01\x01\xbb\x00\x00\x00\x01alice\0echo.test\0",
+        ),
     ];
     for (kind, target, request) in cases {
         let peer = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

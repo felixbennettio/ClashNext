@@ -85,14 +85,14 @@ def main():
             input_path, output_path = directory / "in.json", directory / "out.json"
             input_path.write_text(json.dumps(profile), encoding="utf-8")
             cn = os.environ["CLASHNEXT_TEST_CN"]
-            subprocess.run([cn, "convert", "--from", "singbox", "--to", "singbox", "--profile",
+            subprocess.run([cn, "profile", "convert", "--from", "singbox", "--to", "singbox", "--profile",
                             str(input_path), "--output", str(output_path)], check=True, timeout=TIMEOUT)
             converted = json.loads(output_path.read_text(encoding="utf-8"))
             outbound = next(item for item in converted["outbounds"] if item["tag"] == "edge")
             assert outbound == edge
             assert all(i["listen"] == LOOPBACK for i in converted["inbounds"])
             assert converted["route"]["final"] == "edge"
-            command = [cn, "proxy", "--listen", f"{LOOPBACK}:0", "--format", "singbox",
+            command = [cn, "proxy", "serve", "--listen", f"{LOOPBACK}:0", "--format", "singbox",
                        "--profile", str(output_path)]
             trusted = command + ["--tls-ca-cert", str(ca)]
             with run(trusted, helpers["cn_port"]) as listener:

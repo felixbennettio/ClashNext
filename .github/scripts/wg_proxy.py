@@ -71,7 +71,7 @@ def verify(binary, fixtures, *, target_host=SERVER, awg=None, expect_rejection=F
             "rules": [f"IP-CIDR,{target_host}/32,wg,no-resolve", "MATCH,REJECT"],
         }))
         with subprocess.Popen(
-            [binary, "proxy", "--profile", str(profile), "--listen", "127.0.0.1:0"],
+            [binary, "proxy", "serve", "--profile", str(profile), "--listen", "127.0.0.1:0"],
             stdout=subprocess.PIPE,
             text=True,
         ) as process:
@@ -133,7 +133,7 @@ def verify(binary, fixtures, *, target_host=SERVER, awg=None, expect_rejection=F
                     process.kill()
                     process.wait()
     peer = "AmneziaWG v0.2.19" if awg else "WireGuard kernel"
-    print(f"cn proxy routed TCP and UDP through the {peer} peer", flush=True)
+    print(f"cn proxy serve routed TCP and UDP through the {peer} peer", flush=True)
 
 
 if __name__ == "__main__":

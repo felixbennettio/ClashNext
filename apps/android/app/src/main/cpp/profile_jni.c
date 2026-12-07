@@ -1,34 +1,28 @@
 #include <jni.h>
+#include <string.h>
 
 #include "cn_profile.h"
 
-JNIEXPORT jint JNICALL
-Java_zone_routeforge_clashnext_android_NativeProfile_summarize(
-    JNIEnv *env, jobject instance, jbyteArray profile, jint length, jlongArray counts
+JNIEXPORT jbyteArray JNICALL
+Java_zone_routeforge_clashnext_android_NativeProfile_inspect(
+    JNIEnv *env, jobject instance, jbyteArray profile, jint length
 ) {
     (void)instance;
-    if (profile == NULL || counts == NULL || length <= 0 ||
-        length > (*env)->GetArrayLength(env, profile) ||
-        (*env)->GetArrayLength(env, counts) != 3) {
-        return -1;
+    if (profile == NULL || length < 0 || (uint32_t)length > CN_MAX_PROFILE_BYTES ||
+        length > (*env)->GetArrayLength(env, profile)) {
+        return NULL;
     }
-
     jbyte *bytes = (*env)->GetByteArrayElements(env, profile, NULL);
-    if (bytes == NULL) {
-        return -1;
-    }
-
-    uint32_t nodes = 0;
-    uint32_t groups = 0;
-    uint32_t rules = 0;
-    uint32_t status = cn_profile_summary(
-        (const uint8_t *)bytes, (size_t)length, &nodes, &groups, &rules
-    );
+    if (bytes == NULL) return NULL;
+    char *json = cn_profile_inspect_json(CN_FORMAT_CLASH, (const uint8_t *)bytes,
+                                         (size_t)length, NULL, 0);
     (*env)->ReleaseByteArrayElements(env, profile, bytes, JNI_ABORT);
-
-    if (status == 0) {
-        const jlong summary[] = {nodes, groups, rules};
-        (*env)->SetLongArrayRegion(env, counts, 0, 3, summary);
+    if (json == NULL) return NULL;
+    size_t size = strlen(json);
+    jbyteArray result = size <= INT32_MAX ? (*env)->NewByteArray(env, (jsize)size) : NULL;
+    if (result != NULL) {
+        (*env)->SetByteArrayRegion(env, result, 0, (jsize)size, (const jbyte *)json);
     }
-    return (jint)status;
+    cn_json_free(json);
+    return result;
 }

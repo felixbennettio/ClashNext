@@ -48,29 +48,70 @@ struct Cli {
 enum Command {
     /// Inspect profile integrity, DNS, TLS, outbounds, and the running controller.
     Doctor(doctor::Args),
+    /// Explain, compile, or update routing rules.
+    #[command(subcommand)]
+    Rules(RulesAction),
+    /// Inspect or convert a static profile.
+    #[command(subcommand)]
+    Profile(ProfileAction),
+    /// Measure HTTP/HTTPS latency through one or all proxy outbounds in a profile.
+    Latency(Delay),
+    /// Serve profile DNS or query a resolver.
+    #[command(subcommand)]
+    Dns(DnsAction),
+    /// Run a local routing proxy.
+    #[command(subcommand)]
+    Proxy(ProxyAction),
+    /// Zero-knowledge `CNS1` encrypted vault push, pull, and loopback sync server.
+    #[command(subcommand)]
+    Sync(SyncAction),
+}
+
+#[derive(Subcommand)]
+enum RulesAction {
+    /// Explain a destination without issuing DNS queries.
+    Explain(Explain),
+    /// Compile a profile into a SHA-256-verified `CNRB` v1 rule table.
+    Compile(CompileRules),
     /// Verify and install a signed rule update.
-    UpdateRules(update_rules::Args),
-    /// Explain the first rule matching a destination, without issuing DNS queries.
-    Why(Why),
-    /// Compile profile rules into a deterministic, SHA-256-verified `CNRB` v1 binary blob.
-    CompileRules(CompileRules),
+    Update(update_rules::Args),
+}
+
+#[derive(Subcommand)]
+enum ProfileAction {
+    /// Inspect a profile and print its client contract JSON.
+    Inspect {
+        #[arg(long)]
+        profile: PathBuf,
+        #[arg(long, default_value = "clash")]
+        format: String,
+    },
     /// Convert a static Clash, Surge, or Sing-box profile into Clash YAML or Sing-box JSON.
     Convert(Convert),
-    /// Measure HTTP/HTTPS latency (`ms`) through one or all proxy outbounds in a profile.
-    Delay(Delay),
+}
+
+#[derive(Subcommand)]
+enum DnsAction {
+    /// Find the first address for a name through an explicit numeric resolver.
+    Query {
+        name: String,
+        #[arg(long, value_name = "IP:PORT")]
+        resolver: SocketAddr,
+    },
     /// Serve profile-defined DNS over UDP and TCP on loopback until interrupted.
-    Dns {
+    Serve {
         #[arg(long)]
         profile: PathBuf,
         /// Optional additional DER root CA certificate for `tls://` / `https://` upstreams.
         #[arg(long)]
         tls_ca_cert: Option<PathBuf>,
     },
-    /// Serve profile-defined Mixed (SOCKS5 + HTTP CONNECT + HTTP) routing on loopback until interrupted.
-    Proxy(Proxy),
-    /// Zero-knowledge `CNS1` encrypted vault push, pull, and loopback sync server.
-    #[command(subcommand)]
-    Sync(SyncAction),
+}
+
+#[derive(Subcommand)]
+enum ProxyAction {
+    /// Serve profile-defined Mixed (SOCKS5 + HTTP CONNECT + HTTP) routing on loopback.
+    Serve(Proxy),
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -87,15 +128,15 @@ enum OutputFormat {
 }
 
 #[derive(clap::Args)]
-struct Why {
+struct Explain {
     destination: String,
     #[arg(long, required_unless_present = "cnrb", conflicts_with = "cnrb")]
     profile: Option<PathBuf>,
     /// Evaluate directly against a memory-mapped `CNRB` v1 binary rule blob.
     #[arg(long, conflicts_with = "profile")]
     cnrb: Option<PathBuf>,
-    #[arg(long, value_enum, default_value = "clash")]
-    format: Format,
+    #[arg(long, default_value = "clash")]
+    format: String,
     #[arg(long)]
     ip: Option<IpAddr>,
     #[arg(long)]
@@ -155,7 +196,7 @@ struct Proxy {
     /// Optional memory-mapped `CNRB` v1 binary rule blob overriding `profile.rules`.
     #[arg(long)]
     cnrb: Option<PathBuf>,
-    /// Follow committed signed CNRB updates in this app-private update-rules state directory.
+    /// Follow committed signed CNRB updates in this app-private rules update state directory.
     #[arg(long, conflicts_with = "cnrb")]
     #[cfg_attr(feature = "direct_edition", arg(conflicts_with_all = ["bridge_mihomo", "bridge_xray", "tail_control"]))]
     rule_state_dir: Option<PathBuf>,
@@ -263,20 +304,23 @@ fn load_root_store(ca_der_path: Option<&Path>) -> Result<RootCertStore, String> 
     Ok(roots)
 }
 
-fn explain_table(args: &Why, table: &RuleTable) -> Result<Value, String> {
+fn rule_query(args: &Explain) -> Result<Query<'_>, String> {
     let literal = args.destination.parse::<IpAddr>().ok();
     if literal.is_some() && args.ip.is_some() && literal != args.ip {
         return Err("conflicting destination addresses".into());
     }
-    let q = Query {
+    Ok(Query {
         domain: literal.is_none().then_some(args.destination.as_str()),
         destination: literal.or(args.ip),
         dst_port: args.port,
         process_name: args.process.as_deref(),
         network: args.network.as_deref(),
         ..Query::default()
-    };
-    Ok(match table.evaluate(&q) {
+    })
+}
+
+fn explain_table(q: &Query<'_>, table: &RuleTable) -> Value {
+    match table.evaluate(q) {
         Decision::Matched {
             index,
             kind,
@@ -284,27 +328,24 @@ fn explain_table(args: &Why, table: &RuleTable) -> Result<Value, String> {
         } => json!({"status":"matched","rule_index":index,"kind":kind,"target":target}),
         Decision::NeedsAddress { index } => json!({"status":"needs_address","rule_index":index}),
         Decision::NoMatch => json!({"status":"no_match"}),
-    })
+    }
 }
 
-fn explain(args: &Why, text: &str) -> Result<Value, String> {
-    let p = load_ir(args.format, text)?;
-    use cn_ir::model::RoutingMode;
-    if p.mode != RoutingMode::Rule {
-        return Err("why requires rule mode".into());
-    }
-    let table = RuleTable::compile(&p.rules).map_err(|e| e.to_string())?;
-    explain_table(args, &table)
+const MAX_PROFILE_BYTES: u64 = cn_client::MAX_PROFILE_BYTES as u64;
+
+// Keep one extra byte so the shared contract can classify oversized input.
+fn profile_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let file = File::open(path).map_err(|_| "cannot open profile")?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PROFILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "cannot read profile")?;
+    Ok(bytes)
 }
 
 fn read_profile(path: &Path) -> Result<String, String> {
-    const MAX: u64 = 8 * 1024 * 1024;
-    let file = File::open(path).map_err(|_| "cannot open profile")?;
-    let mut bytes = Vec::new();
-    file.take(MAX + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "cannot read profile")?;
-    if bytes.len() as u64 > MAX {
+    let bytes = profile_bytes(path)?;
+    if bytes.len() as u64 > MAX_PROFILE_BYTES {
         return Err("profile exceeds 8 MiB".into());
     }
     String::from_utf8(bytes).map_err(|_| "profile is not UTF-8".into())
@@ -338,7 +379,9 @@ async fn handle_control_client(
                             Ok(()) => json!({"ok": true}),
                             Err(e) => json!({"ok": false, "error": e.to_string()}),
                         },
-                        _ => json!({"ok": false, "error": "select requires string group and member"}),
+                        _ => {
+                            json!({"ok": false, "error": "select requires string group and member"})
+                        }
                     }
                 }
                 Some("reload") => {
@@ -385,20 +428,25 @@ async fn serve_control(
 fn run() -> Result<Option<Value>, String> {
     match Cli::parse().command {
         Command::Doctor(args) => doctor::run(args).map(Some),
-        Command::UpdateRules(args) => update_rules::run(args).map(Some),
-        Command::Why(args) => {
+        Command::Rules(RulesAction::Update(args)) => update_rules::run(args).map(Some),
+        Command::Rules(RulesAction::Explain(args)) => {
+            let query = rule_query(&args)?;
             if let Some(cnrb_path) = &args.cnrb {
                 let table = RuleTable::mmap_cnrb(cnrb_path, true).map_err(|e| e.to_string())?;
-                explain_table(&args, &table).map(Some)
+                Ok(Some(explain_table(&query, &table)))
             } else {
                 let profile_path = args.profile.as_deref().ok_or("missing --profile")?;
-                explain(&args, &read_profile(profile_path)?).map(Some)
+                Ok(Some(cn_client::inspect(
+                    &args.format,
+                    &profile_bytes(profile_path)?,
+                    Some(&query),
+                )))
             }
         }
-        Command::CompileRules(args) => {
+        Command::Rules(RulesAction::Compile(args)) => {
             let p = load_ir(args.format, &read_profile(&args.profile)?)?;
             if p.mode != cn_ir::model::RoutingMode::Rule {
-                return Err("compile-rules requires rule mode".into());
+                return Err("rules compile requires rule mode".into());
             }
             let table = RuleTable::compile(&p.rules).map_err(|e| e.to_string())?;
             let bytes = table.as_cnrb_bytes();
@@ -411,7 +459,10 @@ fn run() -> Result<Option<Value>, String> {
                 "sha256": hdr.sha256_hex(),
             })))
         }
-        Command::Convert(args) => {
+        Command::Profile(ProfileAction::Inspect { profile, format }) => Ok(Some(
+            cn_client::inspect(&format, &profile_bytes(&profile)?, None),
+        )),
+        Command::Profile(ProfileAction::Convert(args)) => {
             let ir = load_ir(args.from, &read_profile(&args.profile)?)?;
             let rendered = match args.to {
                 OutputFormat::Clash => export_clash_yaml(&ir).map_err(|e| e.to_string())?,
@@ -438,10 +489,11 @@ fn run() -> Result<Option<Value>, String> {
                 Ok(None)
             }
         }
-        Command::Delay(args) => {
+        Command::Latency(args) => {
             let ir = load_ir(args.format, &read_profile(&args.profile)?)?;
             let roots = load_root_store(args.tls_ca_cert.as_deref())?;
-            let runtime = ProxyRuntime::from_profile_with_roots(&ir, roots).map_err(|e| e.to_string())?;
+            let runtime =
+                ProxyRuntime::from_profile_with_roots(&ir, roots).map_err(|e| e.to_string())?;
             let timeout_dur = Duration::from_millis(args.timeout_ms.clamp(50, 30_000));
             let targets: Vec<String> = match &args.proxy {
                 Some(name) => vec![name.clone()],
@@ -467,14 +519,37 @@ fn run() -> Result<Option<Value>, String> {
                 });
             Ok(Some(json!({ "results": results })))
         }
-        Command::Dns {
+        Command::Dns(DnsAction::Query { name, resolver }) => {
+            // All routes point at the selected resolver, including domestic and MagicDNS names.
+            let endpoint = resolver.to_string();
+            let config = cn_ir::model::DnsConfig {
+                enable: true,
+                listen: "127.0.0.1:0".into(),
+                proxy_nameservers: vec![endpoint.clone()],
+                direct_nameservers: vec![endpoint.clone()],
+                magic_nameserver: Some(endpoint),
+                ipv6: true,
+                ..Default::default()
+            };
+            let dns = SharedDns::from_config(&config).map_err(|e| e.to_string())?;
+            let address = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?
+                .block_on(dns.resolve_ip_for_routing(&name))
+                .map_err(|e| e.to_string())?;
+            Ok(Some(
+                json!({"name":name,"resolver":resolver,"address":address}),
+            ))
+        }
+        Command::Dns(DnsAction::Serve {
             profile,
             tls_ca_cert,
-        } => {
+        }) => {
             let ir = import_clash_yaml(&read_profile(&profile)?).map_err(|e| e.to_string())?;
             let roots = load_root_store(tls_ca_cert.as_deref())?;
-            let dns = ConfiguredDns::from_config_with_roots(&ir.dns, roots)
-                .map_err(|e| e.to_string())?;
+            let dns =
+                ConfiguredDns::from_config_with_roots(&ir.dns, roots).map_err(|e| e.to_string())?;
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -488,7 +563,7 @@ fn run() -> Result<Option<Value>, String> {
                 .map_err(|e| e.to_string())?;
             Ok(None)
         }
-        Command::Proxy(args) => {
+        Command::Proxy(ProxyAction::Serve(args)) => {
             let ir = load_ir(args.format, &read_profile(&args.profile)?)?;
             let listen = args
                 .listen
@@ -887,7 +962,11 @@ fn main() -> ExitCode {
     match run() {
         Ok(Some(value)) => {
             println!("{value}");
-            ExitCode::SUCCESS
+            if value["status"] == "error" && value.get("schema_version").is_some() {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
         }
         Ok(None) => ExitCode::SUCCESS,
         Err(e) => {
@@ -902,21 +981,35 @@ mod tests {
     use super::*;
     #[test]
     fn explains_without_resolving_or_exposing_credentials() {
-        let Command::Why(mut args) =
-            Cli::try_parse_from(["cn", "why", "test.example", "--profile", "input.yaml"])
-                .unwrap()
-                .command
+        let Command::Rules(RulesAction::Explain(mut args)) = Cli::try_parse_from([
+            "cn",
+            "rules",
+            "explain",
+            "test.example",
+            "--profile",
+            "input.yaml",
+        ])
+        .unwrap()
+        .command
         else {
-            panic!("expected why")
+            panic!("expected rules explain")
         };
         let input = "secret: test-fixture\nrules: ['IP-CIDR,10.0.0.0/8,DIRECT','MATCH,REJECT']";
         assert_eq!(
-            explain(&args, input).unwrap(),
+            cn_client::inspect(
+                &args.format,
+                input.as_bytes(),
+                Some(&rule_query(&args).unwrap())
+            )["decision"],
             json!({"status":"needs_address","rule_index":0})
         );
         args.ip = Some("192.0.2.1".parse().unwrap());
         assert_eq!(
-            explain(&args, input).unwrap(),
+            cn_client::inspect(
+                &args.format,
+                input.as_bytes(),
+                Some(&rule_query(&args).unwrap())
+            )["decision"],
             json!({"status":"matched","rule_index":1,"kind":"MATCH","target":"REJECT"})
         );
     }

@@ -10,9 +10,9 @@ ClashNext 使用 Rust 共享路由核心，并为 Apple 和 Android 提供原生
 
 运行 `cn doctor --profile profile.yaml --cnrb rules.cnrb` 解析配置并校验规则文件。若代理启动时指定了 `--control 127.0.0.1:9091`，给 `doctor` 传入相同地址即可读取 Fake-IP 池使用量。`--dns-name` 向分流选定的解析器查询，`--probe-url` 通过 `--node` 指定的出站测量完整 HTTP(S) 请求耗时。直连版可通过 `--bridge-mihomo`、`--bridge-singbox` 或 `--bridge-xray` 读取指定可信程序的版本。
 
-使用 `cn update-rules --manifest manifest.json --public-key "$PUBLIC_KEY_HEX" --state-dir rules-state` 安装签名规则。通过独立渠道获取发布者的 32 字节 Ed25519 公钥。远程 HTTPS 清单使用 `--manifest-url`。请使用仅允许可信进程写入的应用私有目录 `rules-state`。更新器验证签名，随后对已安装的规则槽进行十秒的磁盘健康检查，再提交更新。
+使用 `cn rules update --manifest manifest.json --public-key "$PUBLIC_KEY_HEX" --state-dir rules-state` 安装签名规则。通过独立渠道获取发布者的 32 字节 Ed25519 公钥。远程 HTTPS 清单使用 `--manifest-url`。请使用仅允许可信进程写入的应用私有目录 `rules-state`。更新器验证签名，随后对已安装的规则槽进行十秒的磁盘健康检查，再提交更新。
 
-首次安装成功后，运行 `cn proxy --profile profile.yaml --rule-state-dir rules-state`。后续 `update-rules` 命令继续使用同一目录。代理每秒轮询一次，校验已提交规则的 CNRB 摘要，并逐条检查目标是否存在于配置编译出的出站表中。通过检查后，新连接使用新规则，已建立的 TCP 连接继续沿原路径传输。更新失败时，代理保留内存中最后一份可用规则，并将加载错误写入标准错误。若激活中断，事务日志指向上一次已提交的规则槽，下次运行更新器时会修复活动槽标记。启动代理时必须有可读且与配置兼容的已提交规则，且能获取更新锁。
+首次安装成功后，运行 `cn proxy serve --profile profile.yaml --rule-state-dir rules-state`。后续 `rules update` 命令继续使用同一目录。代理每秒轮询一次，校验已提交规则的 CNRB 摘要，并逐条检查目标是否存在于配置编译出的出站表中。通过检查后，新连接使用新规则，已建立的 TCP 连接继续沿原路径传输。更新失败时，代理保留内存中最后一份可用规则，并将加载错误写入标准错误。若激活中断，事务日志指向上一次已提交的规则槽，下次运行更新器时会修复活动槽标记。启动代理时必须有可读且与配置兼容的已提交规则，且能获取更新锁。
 
 热更新模式支持通过控制器查看状态和选择策略组。为保留签名规则来源，运行时拒绝配置重载请求。`--rule-state-dir` 与 `--cnrb` 以及直连版的桥接或 `--tail-control` 辅助程序互斥。`--cnrb` 适用于独立的只读规则文件；更新器会循环使用两个规则槽。
 
@@ -25,18 +25,20 @@ ClashNext 使用 Rust 共享路由核心，并为 Apple 和 Android 提供原生
 有 `cn` 可执行文件后，可用本地配置运行以下命令：
 
 ```bash
-cn why example.org --profile profile.yaml
-cn compile-rules --profile profile.yaml --output rules.cnrb
-cn why example.org --cnrb rules.cnrb
-cn convert --profile profile.yaml --from clash --to singbox --output config.json
+cn profile inspect --profile profile.yaml
+cn rules explain example.org --profile profile.yaml
+cn rules compile --profile profile.yaml --output rules.cnrb
+cn rules explain example.org --cnrb rules.cnrb
+cn profile convert --profile profile.yaml --from clash --to singbox --output config.json
 ```
 
-`why` 按顺序匹配静态规则并以 JSON 返回结果（`--cnrb` 直接映射并做 SHA-256 完整性校验后求值，`--format` 支持 `clash`、`surge`、`singbox`），不会为域名自行发起 DNS 查询；`convert` 支持静态 Clash/Surge/Sing-box 配置向 Clash YAML 或 Sing-box JSON 转换。遇到需要地址的 IP 规则时可传 `--ip`。
+`profile inspect` 以 JSON 输出配置标识、来源及规则、策略组和节点数量。`rules explain --profile` 在同一对象内增加 `decision` 字段。两条命令均支持 `--format clash`、`surge` 或 `singbox`。契约错误以 JSON 写入标准输出，退出码非零。规则解释在本地进行，遇到需要地址的 IP 规则时可传 `--ip`。使用 `--cnrb` 时，结果只包含通过 SHA-256 校验的规则表命中信息。`profile convert` 可输出 Clash YAML 或 Sing-box JSON。
+
 ```bash
-cn dns --profile profile.yaml
+cn dns serve --profile profile.yaml
 ```
 
-`dns` 需要受支持的 `dns` 配置，`nameserver` 与 `direct-nameserver` 各指定一个数字 IP 上游。以下示例假定你已有一个监听 `127.0.0.1:5353` 的解析器：
+`dns serve` 需要受支持的 `dns` 配置，`nameserver` 与 `direct-nameserver` 各指定一个数字 IP 上游。以下示例假定你已有一个监听 `127.0.0.1:5353` 的解析器：
 
 ```yaml
 dns:
@@ -47,15 +49,18 @@ dns:
   direct-nameserver: ['127.0.0.1:5353']
 ```
 
+在另一终端运行 `cn dns query example.org --resolver 127.0.0.1:1053` 即可向该监听器查询地址。查询使用指定的数字 IP 解析器，先查询 A 记录，必要时再查询 AAAA 记录，每次查询限时两秒。
+
 命令只监听回环地址，不改设备 DNS。UDP 应答截断时向同一上游通过 TCP 重试；`tls://ip[:port][#sni]` 加密上游严格校验服务端证书且绝不降级为明文。
 
 ```bash
-cn proxy --profile profile.yaml --cnrb rules.cnrb --listen 127.0.0.1:1080 --enable-dns --http-controller 127.0.0.1:9090
+cn proxy serve --profile profile.yaml --cnrb rules.cnrb --listen 127.0.0.1:1080 --enable-dns --http-controller 127.0.0.1:9090
+cn latency --profile profile.yaml --proxy MyNode --url https://example.org/
 cn sync push --input profile.yaml --target https://sync.example.org/vault --password-file pass.txt --bearer-token "$TOKEN"
 cn sync pull --output profile.yaml --target https://sync.example.org/vault --password-file pass.txt --bearer-token "$TOKEN"
 ```
 
-`proxy` 仅监听回环地址，同端口自动识别 `SOCKS5`（TCP/UDP）、`HTTP CONNECT` 与明文 HTTP 代理请求，并使用配置规则或 `--cnrb` 内存映射规则路由流量。当前支持 `socks5`（TCP/UDP）、`http`（明文或 TLS）、`trojan`（TLS 或 `ws` 下的 TCP/UDP）、`ss`（TCP/UDP `aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`）、`vless`（TCP、TLS、`ws` 或 `httpupgrade`）节点、`dialer-proxy`（`detour`）无环多跳代理链、`select` / `fallback` / `url-test` 策略组、回环 `DIRECT` 与 `REJECT`。`--http-controller` 在回环地址提供常量时间 Bearer `secret` 鉴权的 Clash 兼容 REST 接口（`/version`、`/proxies`、`/rules`、`/traffic`、`/configs`、`/memory-warning`）；`sync` 在本地完成 `XChaCha20-Poly1305` + `Argon2id` 零知识加解密并通过原子本地存储或 `https://`（支持 `If-Match` 并发校验）同步。
+`proxy serve` 仅监听回环地址，同端口自动识别 `SOCKS5`（TCP/UDP）、`HTTP CONNECT` 与明文 HTTP 代理请求，并使用配置规则或 `--cnrb` 内存映射规则路由流量。当前支持 `socks5`（TCP/UDP）、`http`（明文或 TLS）、`trojan`（TLS 或 `ws` 下的 TCP/UDP）、`ss`（TCP/UDP `aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`）、`vless`（TCP、TLS、`ws` 或 `httpupgrade`）节点、`dialer-proxy`（`detour`）无环多跳代理链、`select` / `fallback` / `url-test` 策略组、回环 `DIRECT` 与 `REJECT`。`--http-controller` 在回环地址提供常量时间 Bearer `secret` 鉴权的 Clash 兼容 REST 接口（`/version`、`/proxies`、`/rules`、`/traffic`、`/configs`、`/memory-warning`）；`sync` 在本地完成 `XChaCha20-Poly1305` + `Argon2id` 零知识加解密并通过原子本地存储或 `https://`（支持 `If-Match` 并发校验）同步。
 ## 各平台概念预览
 
 ### iOS 与 Android 预览
@@ -72,7 +77,7 @@ cn sync pull --output profile.yaml --target https://sync.example.org/vault --pas
 
 ### CLI 预览
 
-[![CLI 概念图，展示 cn why 从 YAML 配置和 CNRB 索引读取规则并输出 JSON](docs/screenshots/cli-preview.png)](docs/screenshots/cli-preview.png)
+[![CLI 概念图，展示命令行从 YAML 配置和 CNRB 索引读取规则并输出 JSON](docs/screenshots/cli-preview.png)](docs/screenshots/cli-preview.png)
 
 ### 现有客户端验证
 
@@ -84,7 +89,7 @@ cn sync pull --output profile.yaml --target https://sync.example.org/vault --pas
 
 ## 代码仓库与验证
 
-[Rust 工作区](Cargo.toml)包括 `cn-ir`（Clash/Surge/Sing-box 导入、双向互转及覆写）、`cn-rules`（有序规则匹配与 `CNRB` v1 `memmap2` 索引）、`cn-dns`（支持内存压力回收的 Fake-IP 与 UDP/TCP/DoT 分流解析）、`cn-mesh`（WireGuard）、`cn-dataplane`（回环 Mixed TCP/UDP 监听、用户态 L3 UDP 包引擎、`dialer-proxy` 多跳链、WS/HTTPUpgrade 传输层、策略组、遥测、热重载、HTTP REST 控制器及 SOCKS5/HTTP(S)/Trojan/SS-AEAD/VLESS 出站）、`cn-ffi`（跨平台运行时/CNRB/隧道 C ABI）、`cn-sync`（`CNS1` 零知识加密、原子 CAS 存储与 HTTPS 同步）和 [`bins/cn`](bins/cn)。原生工程位于 [`apps/apple`](apps/apple) 与 [`apps/android`](apps/android)。
+[Rust 工作区](Cargo.toml)包括 `cn-ir`（Clash/Surge/Sing-box 导入、双向互转及覆写）、`cn-rules`（有序规则匹配与 `CNRB` v1 `memmap2` 索引）、`cn-dns`（支持内存压力回收的 Fake-IP 与 UDP/TCP/DoT/DoH 分流解析）、`cn-mesh`（WireGuard、AmneziaWG 1.5、WARP 与 Tailscale）、`cn-dataplane`（回环 Mixed TCP/UDP 监听、`UserspaceTunEngine` 用户态 L3 TCP/UDP 栈、`dialer-proxy` 多跳链、策略组、遥测、热重载、HTTP REST 控制器、全代际原生出站与 `direct_edition` 进程外兼容桥）、`cn-updater`（Ed25519 验签双槽规则热更新与自动回滚）、`cn-client`（跨端共享[客户端契约 v1](docs/CLIENT-CONTRACT.md)）、`cn-ffi`（跨平台 JSON/运行时/TUN C ABI）、`cn-sync`（`CNS1` 零知识加密、原子 CAS 存储与 HTTPS 同步）和 [`bins/cn`](bins/cn)。原生工程位于 [`apps/apple`](apps/apple) 与 [`apps/android`](apps/android)。
 
 | 工作流 | 验证内容 | 运行记录 |
 |---|---|---|

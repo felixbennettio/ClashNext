@@ -309,7 +309,7 @@ def run_case(binary, directory, mode, certificates, security):
             }
             profile_path = directory / "cn.json"
             profile_path.write_text(json.dumps(profile), encoding="utf-8")
-            command = [os.environ["CLASHNEXT_TEST_CN"], "proxy", "--listen", f"{LOOPBACK}:0",
+            command = [os.environ["CLASHNEXT_TEST_CN"], "proxy", "serve", "--listen", f"{LOOPBACK}:0",
                        "--format", "singbox", "--profile", str(profile_path)]
             with run(command + ["--tls-ca-cert", str(ca)], cn_port) as port:
                 exercise_tcp(port, tcp_echo)

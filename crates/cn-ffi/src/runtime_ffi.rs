@@ -65,8 +65,7 @@ pub unsafe extern "C" fn cn_runtime_open(
         return ptr::null_mut();
     }
     catch_unwind(|| {
-        let text =
-            str::from_utf8(unsafe { slice::from_raw_parts(profile, profile_len) }).ok()?;
+        let text = str::from_utf8(unsafe { slice::from_raw_parts(profile, profile_len) }).ok()?;
         let cnrb_opt = unsafe { opt_utf8_path(cnrb_path, cnrb_path_len) }.ok()?;
         let ir = parse_profile_by_format(format, text)?;
 
@@ -180,7 +179,9 @@ pub unsafe extern "C" fn cn_runtime_reload(
             return 2;
         };
         let res = match cnrb_opt {
-            Some(path) => h.proxy_runtime.reload_profile_and_cnrb_mmap(&ir, path, true),
+            Some(path) => h
+                .proxy_runtime
+                .reload_profile_and_cnrb_mmap(&ir, path, true),
             None => h.proxy_runtime.reload_profile(&ir),
         };
         if res.is_ok() {

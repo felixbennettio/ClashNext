@@ -92,7 +92,7 @@ def run_cn(binary, directory, peer_port, token, ca, *, udp_mode=None):
         }],
         "rules": ["MATCH,edge"],
     }), encoding="utf-8")
-    command = [str(binary), "proxy", "--profile", str(profile), "--listen", f"{LOOPBACK}:0"]
+    command = [str(binary), "proxy", "serve", "--profile", str(profile), "--listen", f"{LOOPBACK}:0"]
     if ca is not None:
         command.extend(("--tls-ca-cert", str(ca)))
     return helpers["run"](command, helpers["cn_port"])

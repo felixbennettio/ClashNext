@@ -25,7 +25,7 @@ def run_cn(directory, method, port, server_key, user_key):
         }],
         "route": {"final": "edge"},
     }), encoding="utf-8")
-    return helpers["run"]([os.environ["CLASHNEXT_TEST_CN"], "proxy", "--listen", f"{LOOPBACK}:0",
+    return helpers["run"]([os.environ["CLASHNEXT_TEST_CN"], "proxy", "serve", "--listen", f"{LOOPBACK}:0",
                            "--format", "singbox", "--profile", str(profile)], helpers["cn_port"])
 
 

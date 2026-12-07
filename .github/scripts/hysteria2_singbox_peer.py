@@ -66,7 +66,7 @@ def run_cn(binary, directory, port, ca, *, password=PASSWORD, sni=SNI, obfs=None
         node.update({"ports": ",".join(map(str, ports)), "hop-interval": 5})
     profile = directory / "client.yaml"
     profile.write_text(json.dumps({"proxies": [node], "rules": ["MATCH,edge"]}), encoding="utf-8")
-    command = [str(binary), "proxy", "--profile", str(profile), "--listen", f"{LOOPBACK}:0"]
+    command = [str(binary), "proxy", "serve", "--profile", str(profile), "--listen", f"{LOOPBACK}:0"]
     if ca is not None:
         command.extend(["--tls-ca-cert", str(ca)])
     return run(command, helpers["cn_port"])

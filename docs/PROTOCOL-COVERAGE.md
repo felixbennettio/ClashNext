@@ -38,7 +38,7 @@ Juicity v0 使用经验证的 QUIC TLS 1.3 与 h3 ALPN。原生出站支持 TCP 
 
 NaiveProxy 原生出站在两个版本中均可用。支持 Sing-box 1.13 格式的 `type: naive`、用户名／密码和可选 `tls.server_name`。直连上游使用数字 IP，TLS 验证证书链、服务器名称和 `h2` ALPN。每个 TCP 目标使用单独的 HTTP/2 CONNECT 连接，协商填充类型 1（兼容旧版 `Padding` 响应头），双向各前八条记录带填充。Ubuntu 和 Windows CI 配置了独立 Sing-box v1.12.13 入站，检查配置往返、跨填充边界的收发、错误密码、证书名称不匹配和不受信证书时目标不可达。尚未覆盖 QUIC／HTTP/3、UDP-over-TCP、HTTP/1.1、无填充、其他填充模式、连接复用、Chromium TLS／HTTP 指纹、Clash／Surge 配置、官方 Caddy 对端和多跳互操作。
 
-直装版外部桥接支持 SSR TCP 和显式开启的 UDP。用 `cargo build -p cn --features direct_edition` 构建 CLI 后，通过 `cn proxy --profile profile.yaml --bridge-mihomo /path/to/mihomo` 显式选择 Mihomo v1.19.15。每个进入已编译策略的 SSR 节点使用独立进程和认证回环 SOCKS5。启用 UDP 时，同一子进程使用独立随机密钥的回环 AES-128-GCM 入口。配置经标准输入投递。出站要求数字 IP，保留 `cipher`、`protocol`、`obfs` 及其参数。SSR 上游 detour、自定义 socket 参数和桥接配置热重载待后续覆盖。
+直装版外部桥接支持 SSR TCP 和显式开启的 UDP。用 `cargo build -p cn --features direct_edition` 构建 CLI 后，通过 `cn proxy serve --profile profile.yaml --bridge-mihomo /path/to/mihomo` 显式选择 Mihomo v1.19.15。每个进入已编译策略的 SSR 节点使用独立进程和认证回环 SOCKS5。启用 UDP 时，同一子进程使用独立随机密钥的回环 AES-128-GCM 入口。配置经标准输入投递。出站要求数字 IP，保留 `cipher`、`protocol`、`obfs` 及其参数。SSR 上游 detour、自定义 socket 参数和桥接配置热重载待后续覆盖。
 
 SSR 桌面 CI 配置如下。新增用例的转发结果以 Ubuntu 和 Windows 两项工作流为准。
 
@@ -69,6 +69,6 @@ Hysteria 1 原生出站支持协议 v3 的 TCP 流和 UDP 数据报，使用经�
 
 Desktop CLI 的 TUIC v4 回环验收要求 `native`（QUIC 数据报）和 `quic`（QUIC 单向流）均完成 SOCKS5 UDP 往返，并丢弃源端口不符的响应。官方 TUIC 0.8.5 发行版用于两平台的 TCP、IPv6 UDP 和 Ubuntu 的 IPv4 UDP。该版 UDP 中继绑定 IPv6 通配地址，在 Windows 上发送到 IPv4 目标会返回 `WSAEFAULT`。Windows 的 IPv4 用例另启 Mihomo v1.19.15 官方发行版，以 `token` 入站接收原生 `cn` 的流量，并将目标限制到 `127.0.0.1`。脚本复用现有下载器校验发行包大小和 SHA-256。验收时核对两种模式各自的对端、目标地址和来源过滤日志。[TUIC v4 用例](../.github/scripts/tuic4_peer.py) · [Mihomo 发行包固定值](../.github/scripts/ssr_mihomo_peer.py)
 
-在各子阶段内按协议或依赖拆分 PR，合并后核对 `main` 的四条 GitHub Actions 工作流。验收从 `cn proxy` 或统一 TUN 走实际路由，按协议能力检查 TCP、UDP、IPv4/IPv6、认证失败以及配置转换。CI 记录区分字节向量、仓库内对端与独立实现。运行时遵守回环 DIRECT 限制、证书验证和失败后无直连降级的约束。
+在各子阶段内按协议或依赖拆分 PR，合并后核对 `main` 的四条 GitHub Actions 工作流。验收从 `cn proxy serve` 或统一 TUN 走实际路由，按协议能力检查 TCP、UDP、IPv4/IPv6、认证失败以及配置转换。CI 记录区分字节向量、仓库内对端与独立实现。运行时遵守回环 DIRECT 限制、证书验证和失败后无直连降级的约束。
 
 外部引擎桥随 P4.4f 交付。P4.5 交付签名规则更新、回滚和 `cn doctor`，并在 `cn doctor` 中加入桥接诊断。签名 Apple 系统转发按 Mac、iPhone 的顺序验收。

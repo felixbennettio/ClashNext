@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/cn-ir", "crates/cn-rules", "crates/cn-dns", "crates/cn-sync", "crates/cn-ffi", "crates/cn-dataplane", "crates/cn-mesh", "crates/cn-updater", "bins/cn"]
+members = ["crates/cn-ir", "crates/cn-rules", "crates/cn-dns", "crates/cn-sync", "crates/cn-ffi", "crates/cn-dataplane", "crates/cn-mesh", "crates/cn-updater", "crates/cn-client", "bins/cn"]
 exclude = ["third_party/rustls-shadowtls", "third_party/tokio-rustls-reality"]
 
 [workspace.package]
@@ -64,6 +64,7 @@ ratatui = "0.29"
 crossterm = "0.28"
 
 # Internal workspace crates
+cn-client = { path = "crates/cn-client" }
 cn-ir = { path = "crates/cn-ir" }
 cn-rules = { path = "crates/cn-rules" }
 cn-dns = { path = "crates/cn-dns" }

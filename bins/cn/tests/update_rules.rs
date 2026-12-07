@@ -63,7 +63,7 @@ impl Fixture {
 
     fn command(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_cn"));
-        cmd.arg("update-rules")
+        cmd.args(["rules", "update"])
             .arg("--state-dir")
             .arg(&self.state)
             .arg("--public-key")

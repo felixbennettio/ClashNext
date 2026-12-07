@@ -100,7 +100,7 @@ def run_cn(directory, peer_port, options, ca=None):
         }],
         "rules": ["MATCH,edge"],
     }), encoding="utf-8")
-    command = [os.environ["CLASHNEXT_TEST_CN"], "proxy", "--listen", f"{LOOPBACK}:0",
+    command = [os.environ["CLASHNEXT_TEST_CN"], "proxy", "serve", "--listen", f"{LOOPBACK}:0",
                "--profile", str(path)]
     if ca is not None:
         command.extend(("--tls-ca-cert", str(ca)))

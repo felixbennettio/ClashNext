@@ -80,7 +80,15 @@ rules:
     .unwrap();
 
     let conv1 = Command::new(env!("CARGO_BIN_EXE_cn"))
-        .args(["convert", "--from", "clash", "--to", "singbox", "--profile"])
+        .args([
+            "profile",
+            "convert",
+            "--from",
+            "clash",
+            "--to",
+            "singbox",
+            "--profile",
+        ])
         .arg(&clash_src.0)
         .arg("--output")
         .arg(&sb_out.0)
@@ -97,7 +105,15 @@ rules:
     assert_eq!(summary["rules"], 4);
 
     let conv2 = Command::new(env!("CARGO_BIN_EXE_cn"))
-        .args(["convert", "--from", "singbox", "--to", "clash", "--profile"])
+        .args([
+            "profile",
+            "convert",
+            "--from",
+            "singbox",
+            "--to",
+            "clash",
+            "--profile",
+        ])
         .arg(&sb_out.0)
         .output()
         .unwrap();
@@ -132,7 +148,7 @@ rules:
             ("clash", &clash_roundtrip.0),
         ] {
             let out = Command::new(env!("CARGO_BIN_EXE_cn"))
-                .args(["why", "--format", fmt, "--profile"])
+                .args(["rules", "explain", "--format", fmt, "--profile"])
                 .arg(path)
                 .args(&extra)
                 .output()
@@ -142,7 +158,10 @@ rules:
                 "{}",
                 String::from_utf8_lossy(&out.stderr)
             );
-            assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap(), expected);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stdout).unwrap()["decision"],
+                expected
+            );
         }
     }
 
@@ -160,7 +179,15 @@ FINAL, DIRECT
     )
     .unwrap();
     let surge_conv = Command::new(env!("CARGO_BIN_EXE_cn"))
-        .args(["convert", "--from", "surge", "--to", "singbox", "--profile"])
+        .args([
+            "profile",
+            "convert",
+            "--from",
+            "surge",
+            "--to",
+            "singbox",
+            "--profile",
+        ])
         .arg(&surge_src.0)
         .output()
         .unwrap();
@@ -208,7 +235,15 @@ fn proxy_serves_singbox_json_profile_over_loopback() {
     .unwrap();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_cn"))
-        .args(["proxy", "--format", "singbox", "--listen", "127.0.0.1:0", "--profile"])
+        .args([
+            "proxy",
+            "serve",
+            "--format",
+            "singbox",
+            "--listen",
+            "127.0.0.1:0",
+            "--profile",
+        ])
         .arg(&sb_cfg.0)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -261,7 +296,15 @@ fn convert_fails_closed_without_echoing_credentials() {
     )
     .unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_cn"))
-        .args(["convert", "--from", "singbox", "--to", "clash", "--profile"])
+        .args([
+            "profile",
+            "convert",
+            "--from",
+            "singbox",
+            "--to",
+            "clash",
+            "--profile",
+        ])
         .arg(&bad.0)
         .output()
         .unwrap();

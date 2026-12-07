@@ -8,6 +8,8 @@ license.workspace = true
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+cn-client.workspace = true
+serde_json.workspace = true
 cn-ir.workspace = true
 cn-rules.workspace = true
 cn-dataplane.workspace = true

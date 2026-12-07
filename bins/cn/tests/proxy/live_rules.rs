@@ -27,7 +27,7 @@ fn update(root: &Path, targets: &[&str]) -> Command {
     )
     .unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cn"));
-    cmd.args(["update-rules", "--manifest"])
+    cmd.args(["rules", "update", "--manifest"])
         .arg(manifest)
         .arg("--public-key")
         .arg(hex::encode(key.public_key().as_ref()))

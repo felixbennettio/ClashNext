@@ -135,7 +135,7 @@ def exercise(binary, mode):
         listener.bind(str(work / "control.sock"))
         listener.listen(1)
         listener.settimeout(TIMEOUT)
-        cli = subprocess.Popen([binary, "proxy", "--profile", "proxy.json", "--listen", f"{LO}:0",
+        cli = subprocess.Popen([binary, "proxy", "serve", "--profile", "proxy.json", "--listen", f"{LO}:0",
                                 "--enable-dns", "--tail-control", SCRIPTS / "controlled_tail_helper.py"],
                                cwd=work, stdout=subprocess.PIPE)
         stack.callback(stop, cli)

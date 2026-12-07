@@ -1,30 +1,55 @@
 import CNProfile
 import Foundation
 
-struct ProfileSummary: Sendable {
-    let nodes: UInt32
-    let groups: UInt32
-    let rules: UInt32
+struct OfflineReport: Decodable, Sendable {
+    struct Counts: Decodable, Sendable { let nodes, groups, rules: Int }
+    struct Decision: Decodable, Sendable {
+        let status: String
+        let rule_index: Int?
+        let kind, target: String?
+    }
+    struct Failure: Decodable, Sendable { let category: String }
+    let schema_version: Int
+    let status, origin: String
+    let profile_id: String?
+    let counts: Counts?
+    let decision: Decision?
+    let error: Failure?
+}
+
+struct InspectedProfile: Sendable {
+    let bytes: Data
+    let report: OfflineReport
 }
 
 enum ProfileInspectionError: Error {
     case unreadable
     case tooLarge
     case rejected
+    case permissionDenied
+    case invalidResponse
+
+    static func classify(_ error: Error) -> Self {
+        if let known = error as? Self { return known }
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain && ns.code == NSFileReadNoPermissionError {
+            return .permissionDenied
+        }
+        return .unreadable
+    }
 }
 
 enum ProfileInspector {
-    static let maximumSizeMiB = 4
-    private static let maximumBytes = maximumSizeMiB * 1_024 * 1_024
+    private static let maximumBytes = Int(CN_MAX_PROFILE_BYTES)
+    static let maximumSizeMiB = maximumBytes / (1_024 * 1_024)
 
-    static func inspect(_ url: URL) async -> Result<ProfileSummary, ProfileInspectionError> {
-        await Task.detached(priority: .userInitiated) { () -> Result<ProfileSummary, ProfileInspectionError> in
+    static func inspect(_ url: URL) async -> Result<InspectedProfile, ProfileInspectionError> {
+        await Task.detached(priority: .userInitiated) { () -> Result<InspectedProfile, ProfileInspectionError> in
             do {
-                return summarize(try readProfile(at: url))
-            } catch let error as ProfileInspectionError {
-                return .failure(error)
+                let bytes = try readProfile(at: url)
+                return .success(try evaluate(bytes, destination: nil))
             } catch {
-                return .failure(.unreadable)
+                return .failure(.classify(error))
             }
         }.value
     }
@@ -78,19 +103,26 @@ enum ProfileInspector {
         }
     }
 
-    private static func summarize(_ data: Data) -> Result<ProfileSummary, ProfileInspectionError> {
-        data.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
-            guard !buffer.isEmpty, let bytes = buffer.bindMemory(to: UInt8.self).baseAddress else {
-                return .failure(.rejected)
+    static func evaluate(_ data: Data, destination: String?) throws -> InspectedProfile {
+        let json = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            guard let destination else {
+                return cn_profile_inspect_json(CN_FORMAT_CLASH, bytes.baseAddress, bytes.count, nil, 0)
             }
-
-            var nodes: UInt32 = 0
-            var groups: UInt32 = 0
-            var rules: UInt32 = 0
-            let status = cn_profile_summary(bytes, buffer.count, &nodes, &groups, &rules)
-            guard status == 0 else { return .failure(.rejected) }
-
-            return .success(ProfileSummary(nodes: nodes, groups: groups, rules: rules))
+            // One excess byte is enough for Rust to detect an overlong query.
+            var host = Array(destination.utf8.prefix(256))
+            let length = host.count
+            host.append(0) // Non-null even for an explicitly empty destination.
+            return host.withUnsafeBufferPointer {
+                cn_profile_inspect_json(CN_FORMAT_CLASH, bytes.baseAddress, bytes.count, $0.baseAddress, length)
+            }
         }
+        guard let json else { throw ProfileInspectionError.invalidResponse }
+        defer { cn_json_free(json) }
+        let report = try JSONDecoder().decode(OfflineReport.self, from: Data(bytes: json, count: strlen(json)))
+        guard report.schema_version == 1, report.origin == "offline_profile" else {
+            throw ProfileInspectionError.invalidResponse
+        }
+        return InspectedProfile(bytes: data, report: report)
     }
 }

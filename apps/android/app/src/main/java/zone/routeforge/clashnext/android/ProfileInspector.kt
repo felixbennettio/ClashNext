@@ -13,8 +13,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONException
+import org.json.JSONObject
 
-internal const val MAX_PROFILE_MIB = 4
+internal const val MAX_PROFILE_MIB = 8
 private const val MAX_PROFILE_BYTES = MAX_PROFILE_MIB * 1024 * 1024
 private const val READ_CHUNK_BYTES = 64 * 1024
 
@@ -69,7 +71,7 @@ private suspend fun inspectProfile(
                 total += count
             }
             if (total == bytes.size) {
-                // Probe for overflow so a document of exactly 4 MiB can still be parsed.
+                // Probe once to distinguish an exactly full buffer from oversize input.
                 ensureActive()
                 if (input.read() != -1) return@withContext InspectionState.TooLarge
             }
@@ -85,13 +87,21 @@ private suspend fun inspectProfile(
 
     if (length == 0) return@withContext InspectionState.Empty
     ensureActive()
-    val counts = LongArray(3)
     try {
-        when (NativeProfile.summarize(bytes, length, counts)) {
-            0 -> InspectionState.Parsed(counts[0], counts[1], counts[2])
-            2 -> InspectionState.Rejected
+        val json = NativeProfile.inspect(bytes, length) ?: return@withContext InspectionState.NativeUnavailable
+        val report = JSONObject(json.toString(Charsets.UTF_8))
+        if (report.getInt("schema_version") != 1 || report.getString("origin") != "offline_profile") {
+            return@withContext InspectionState.NativeUnavailable
+        }
+        when (report.getString("status")) {
+            "ok" -> report.getJSONObject("counts").run {
+                InspectionState.Parsed(getLong("nodes"), getLong("groups"), getLong("rules"))
+            }
+            "error" -> InspectionState.Rejected
             else -> InspectionState.NativeUnavailable
         }
+    } catch (_: JSONException) {
+        InspectionState.NativeUnavailable
     } catch (_: LinkageError) {
         InspectionState.NativeUnavailable
     }
@@ -102,6 +112,5 @@ private object NativeProfile {
         System.loadLibrary("cn_profile_jni")
     }
 
-    // The JNI bridge returns the Rust status and writes counts in nodes, groups, rules order.
-    external fun summarize(profile: ByteArray, length: Int, counts: LongArray): Int
+    external fun inspect(profile: ByteArray, length: Int): ByteArray?
 }

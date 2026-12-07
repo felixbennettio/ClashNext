@@ -1,0 +1,12 @@
+{
+  "origin": "controlled_fixture",
+  "coverage": "offline_rule_evaluation",
+  "profile_format": "clash",
+  "profile_utf8": "mode: rule\nproxy-groups:\n  - name: route-group-with-a-name-longer-than-sixty-four-bytes-for-client-replay\n    type: select\n    proxies: [DIRECT]\nrules:\n  - DOMAIN,service.example.test,route-group-with-a-name-longer-than-sixty-four-bytes-for-client-replay\n  - IP-CIDR,192.0.2.0/24,REJECT\n",
+  "cases": [
+    {"destination":"service.example.test","expected":{"status":"matched","rule_index":0,"kind":"DOMAIN","target":"route-group-with-a-name-longer-than-sixty-four-bytes-for-client-replay"}},
+    {"destination":"other.example.test","expected":{"status":"needs_address","rule_index":1}},
+    {"destination":"192.0.2.37","expected":{"status":"matched","rule_index":1,"kind":"IP-CIDR","target":"REJECT"}},
+    {"destination":"198.51.100.14","expected":{"status":"no_match"}}
+  ]
+}

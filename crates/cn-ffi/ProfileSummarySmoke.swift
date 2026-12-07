@@ -1,4 +1,5 @@
 import CNProfile
+import CryptoKit
 import Foundation
 
 func splitRoute(_ profile: String, _ name: String, _ route: inout CNSplitRoute) -> UInt32 {
@@ -65,33 +66,84 @@ for _ in 0..<2 {
     precondition(cn_session_stop(&session) == 0)
 }
 
-func summary(_ bytes: [UInt8], _ nodes: inout UInt32, _ groups: inout UInt32, _ rules: inout UInt32) -> UInt32 {
-    bytes.withUnsafeBufferPointer { buffer in
-        cn_profile_summary(buffer.baseAddress, buffer.count, &nodes, &groups, &rules)
+func readJSON(_ owned: UnsafeMutablePointer<CChar>?) -> [String: Any] {
+    guard let owned else { fatalError("Missing ABI response") }
+    defer { cn_json_free(owned) }
+    return try! JSONSerialization.jsonObject(with: Data(bytes: owned, count: strlen(owned))) as! [String: Any]
+}
+
+func inspect(_ profile: [UInt8], _ host: String? = nil, format: UInt32 = CN_FORMAT_CLASH) -> [String: Any] {
+    profile.withUnsafeBufferPointer { bytes in
+        guard let host else {
+            return readJSON(cn_profile_inspect_json(format, bytes.baseAddress, bytes.count, nil, 0))
+        }
+        return (Array(host.utf8) + [0]).withUnsafeBufferPointer { destination in
+            readJSON(cn_profile_inspect_json(format, bytes.baseAddress, bytes.count,
+                                             destination.baseAddress, destination.count - 1))
+        }
     }
 }
 
-var nodes: UInt32 = 99
-var groups: UInt32 = 99
-var rules: UInt32 = 99
-let valid = Array("proxies: [{type: http, name: edge, server: example.org, port: 443}]\nproxy-groups: [{name: Main, type: select, proxies: [edge]}]\nrules: ['DOMAIN,example.org,Main', 'MATCH,DIRECT']".utf8)
-precondition(summary(valid, &nodes, &groups, &rules) == 0)
-precondition(nodes == 1 && groups == 1 && rules == 2)
-for invalid in [[UInt8](), [0xff], Array("rules: ['MATCH,missing']".utf8)] {
-    precondition(summary(invalid, &nodes, &groups, &rules) != 0)
-    precondition(nodes == 1 && groups == 1 && rules == 2)
-}
+let fixturePath = CommandLine.arguments.dropFirst().first ?? "fixtures/client-contract/cases.json"
+let fixture = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: fixturePath))) as! [String: Any]
+let source = Array((fixture["profile_utf8"] as! String).utf8)
+let expectedID = SHA256.hash(data: Data(source)).map { String(format: "%02x", $0) }.joined()
+let summary = inspect(source)
+precondition(summary["profile_id"] as? String == expectedID && summary["decision"] is NSNull)
+precondition(summary["counts"] as? [String: Int] == ["nodes": 0, "groups": 1, "rules": 2])
 
-// Multi-format Sing-box JSON summary, CNRB mmap why, and unified runtime controller smoke checks
+// Query both the imported profile and its independently loadable compiled table.
+let fixtureURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+defer { try? FileManager.default.removeItem(at: fixtureURL) }
+let fixturePathBytes = Array(fixtureURL.path.utf8)
+precondition(source.withUnsafeBufferPointer { bytes in
+    fixturePathBytes.withUnsafeBufferPointer { path in
+        cn_compile_cnrb_file(CN_FORMAT_CLASH, bytes.baseAddress, bytes.count, path.baseAddress, path.count, nil)
+    }
+} == 0)
+var sawLongTarget = false
+for item in fixture["cases"] as! [[String: Any]] {
+    let host = item["destination"] as! String
+    let expected = item["expected"] as! [String: Any]
+    let report = inspect(source, host)
+    precondition(report["profile_id"] as? String == expectedID && report["status"] as? String == "ok")
+    precondition(report["schema_version"] as? Int == 1 && report["origin"] as? String == "offline_profile")
+    precondition(report["error"] is NSNull && (report["decision"] as! NSDictionary).isEqual(to: expected))
+    let compiled = fixturePathBytes.withUnsafeBufferPointer { path in
+        Array(host.utf8).withUnsafeBufferPointer { h in
+            readJSON(cn_cnrb_query_json(path.baseAddress, path.count, h.baseAddress, h.count, 0, 0))
+        }
+    }
+    precondition((compiled as NSDictionary).isEqual(to: expected))
+    if let target = expected["target"] as? String, target.utf8.count > 64 { sawLongTarget = true }
+}
+precondition(sawLongTarget)
+for (bytes, category) in [([UInt8](), "empty_profile"), ([0xff], "invalid_encoding"),
+                          (Array("rules: ['MATCH,missing']".utf8), "invalid_profile")] {
+    let report = inspect(bytes)
+    precondition(report["status"] as? String == "error" && report["counts"] is NSNull)
+    precondition(report["error"] as? [String: String] == ["category": category])
+}
+for host in ["", "bad host", String(repeating: "x", count: 256)] {
+    precondition(inspect(source, host)["error"] as? [String: String] == ["category": "invalid_query"])
+}
+precondition(cn_profile_inspect_json(CN_FORMAT_CLASH, nil, 1, nil, 0) == nil)
+precondition(cn_profile_inspect_json(CN_FORMAT_CLASH, nil, 0, nil, 1) == nil)
+cn_json_free(nil)
+let maxProfile = Int(CN_MAX_PROFILE_BYTES)
+var atLimit = Array("rules: ['MATCH,DIRECT']\n#".utf8)
+atLimit += Array(repeating: 0x78, count: maxProfile - atLimit.count)
+precondition(inspect(atLimit)["status"] as? String == "ok")
+atLimit.append(0x78)
+let oversized = inspect(atLimit)
+precondition(oversized["profile_id"] is NSNull && oversized["error"] as? [String: String] == ["category": "input_too_large"])
+precondition(inspect(source, format: UInt32.max)["error"] as? [String: String] == ["category": "unsupported_format"])
+
+// Multi-format profile and runtime controller smoke checks.
 let singboxJson = Array("""
 {"outbounds":[{"type":"direct","tag":"DIRECT"},{"type":"block","tag":"REJECT"},{"type":"socks","tag":"s1","server":"127.0.0.1","server_port":1080},{"type":"selector","tag":"Main","outbounds":["s1","DIRECT"]}],"route":{"rules":[{"domain_suffix":["corp.example"],"outbound":"Main"}],"final":"REJECT"}}
 """.utf8)
-precondition(
-    singboxJson.withUnsafeBufferPointer { buf in
-        cn_profile_summary_format(UInt32(CN_FORMAT_SINGBOX), buf.baseAddress, buf.count, &nodes, &groups, &rules)
-    } == 0
-)
-precondition(nodes == 1 && groups == 1 && rules == 2)
+precondition(inspect(singboxJson, format: CN_FORMAT_SINGBOX)["counts"] as? [String: Int] == ["nodes": 1, "groups": 1, "rules": 2])
 
 let cnrbPath = NSTemporaryDirectory() + "clashnext-smoke-\(ProcessInfo.processInfo.processIdentifier).cnrb"
 let cnrbPathBytes = Array(cnrbPath.utf8)
@@ -105,20 +157,6 @@ precondition(
 )
 precondition(compiledRules == 2)
 
-var whyOut = CNWhyResult()
-let queryHost = Array("api.corp.example".utf8)
-precondition(
-    cnrbPathBytes.withUnsafeBufferPointer { pathBuf in
-        queryHost.withUnsafeBufferPointer { hostBuf in
-            cn_why_cnrb(pathBuf.baseAddress, pathBuf.count, hostBuf.baseAddress, hostBuf.count, 443, 0, &whyOut)
-        }
-    } == 0
-)
-precondition(whyOut.status == UInt32(CN_WHY_MATCHED) && whyOut.rule_index == 0 && whyOut.target_len == 4)
-let matchedTarget = withUnsafeBytes(of: whyOut.target) { raw in
-    String(decoding: raw.prefix(whyOut.target_len), as: UTF8.self)
-}
-precondition(matchedTarget == "Main")
 
 var boundPort: UInt16 = 0
 var runtimeHandle: OpaquePointer? = singboxJson.withUnsafeBufferPointer { pBuf in

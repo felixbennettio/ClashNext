@@ -72,7 +72,7 @@ fn profile_controls_listener_synthesis_and_three_upstreams() {
     let cfg=profile("routes", &format!("dns:\n  enable: true\n  listen: 127.0.0.1:0\n  ipv6: false\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.19.7.0/24\n  fake-ip-filter: ['+.bypass.test']\n  nameserver: ['udp://{}']\n  direct-nameserver: ['{}']\n  x-clashnext-domestic-suffixes: [lan]\n  x-clashnext-magic-domain: mesh.test\n  x-clashnext-magic-nameserver: '{}'\n",up.local_addr().unwrap(),domestic.local_addr().unwrap(),magic.local_addr().unwrap()));
     let mut server = Server(
         Command::new(env!("CARGO_BIN_EXE_cn"))
-            .args(["dns", "--profile"])
+            .args(["dns", "serve", "--profile"])
             .arg(&cfg.0)
             .stdout(Stdio::piped())
             .spawn()
@@ -99,6 +99,19 @@ fn profile_controls_listener_synthesis_and_three_upstreams() {
     assert_eq!(&buf[..2], &[0x42, 0x19]);
     assert_eq!(&buf[6..8], &[0, 1]);
     assert_eq!(&buf[n - 4..n], &[198, 19, 7, 1]);
+    let lookup = Command::new(env!("CARGO_BIN_EXE_cn"))
+        .args(["dns", "query", "public.test", "--resolver"])
+        .arg(addr.to_string())
+        .output()
+        .unwrap();
+    assert!(
+        lookup.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lookup.stderr)
+    );
+    let answer: serde_json::Value = serde_json::from_slice(&lookup.stdout).unwrap();
+    assert_eq!(answer["resolver"], addr.to_string());
+    assert_eq!(answer["address"], "198.19.7.1");
     client.send(&query("public.test", 28)).unwrap();
     client.recv(&mut buf).unwrap();
     assert_eq!(&buf[6..8], &[0, 0]);
@@ -202,7 +215,7 @@ fn invalid_listeners_and_encrypted_transports_fail_before_readiness() {
     ] {
         let cfg=profile("invalid", &format!("dns:\n  listen: '{listen}'\n  nameserver: ['{up}']\n  direct-nameserver: ['127.0.0.1:53']\n"));
         let mut child = Command::new(env!("CARGO_BIN_EXE_cn"))
-            .args(["dns", "--profile"])
+            .args(["dns", "serve", "--profile"])
             .arg(&cfg.0)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -213,7 +226,9 @@ fn invalid_listeners_and_encrypted_transports_fail_before_readiness() {
             if std::time::Instant::now() >= deadline {
                 let _ = child.kill();
                 child.wait().unwrap();
-                panic!("cn dns did not reject listen={listen}, nameserver={up} before timeout");
+                panic!(
+                    "cn dns serve did not reject listen={listen}, nameserver={up} before timeout"
+                );
             }
             thread::sleep(Duration::from_millis(10));
         }
@@ -299,7 +314,7 @@ fn dot_tls_upstream_serves_encrypted_queries_in_cli_process() {
     );
     let mut server = Server(
         Command::new(env!("CARGO_BIN_EXE_cn"))
-            .args(["dns", "--profile"])
+            .args(["dns", "serve", "--profile"])
             .arg(&cfg.0)
             .arg("--tls-ca-cert")
             .arg(&ca_file)
@@ -342,8 +357,7 @@ fn doh_https_upstream_serves_encrypted_queries_in_cli_process() {
     use tokio_rustls::TlsAcceptor;
 
     let chain = issue_localhost_chain("doh.cli.test", [53u8; 32], [63u8; 32]);
-    let ca_file =
-        std::env::temp_dir().join(format!("clashnext-doh-ca-{}.der", std::process::id()));
+    let ca_file = std::env::temp_dir().join(format!("clashnext-doh-ca-{}.der", std::process::id()));
     fs::write(&ca_file, &chain.ca_der).unwrap();
     struct CaGuard(PathBuf);
     impl Drop for CaGuard {
@@ -430,7 +444,7 @@ fn doh_https_upstream_serves_encrypted_queries_in_cli_process() {
     );
     let mut server = Server(
         Command::new(env!("CARGO_BIN_EXE_cn"))
-            .args(["dns", "--profile"])
+            .args(["dns", "serve", "--profile"])
             .arg(&cfg.0)
             .arg("--tls-ca-cert")
             .arg(&ca_file)

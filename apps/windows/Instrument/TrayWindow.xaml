@@ -1,0 +1,6 @@
+<Window x:Class="ClashNext.Instrument.TrayWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="ClashNext · Quick controls">
+  <Grid x:Name="Surface" Background="{ThemeResource CanvasBrush}" Padding="12"><Border Style="{StaticResource Module}"><StackPanel Spacing="8">
+    <TextBlock Text="ClashNext" FontSize="22" FontWeight="SemiBold"/><TextBlock x:Name="Reading" Style="{StaticResource Reading}"/>
+    <Button x:Name="RuntimeButton" Click="Toggle"/><Button x:Name="ProxyButton" Click="SystemToggle"/><Button Content="Open console" Click="OpenConsole"/>
+  </StackPanel></Border></Grid>
+</Window>

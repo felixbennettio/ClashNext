@@ -1,0 +1,83 @@
+name: Windows Client
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-client:
+    name: Windows / WinUI 3
+    runs-on: windows-2022
+    timeout-minutes: 65
+    defaults:
+      run:
+        working-directory: apps/windows
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.408'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build native runtime and publish x64 WinUI client
+        run: |
+          cargo +stable generate-lockfile
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +stable build --locked --release -p cn --bin cn
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $stage = "$env:RUNNER_TEMP/publish"
+          $verify = "$env:RUNNER_TEMP/verify"
+          dotnet publish Instrument -p:Platform=x64 -c Release -r win-x64 --self-contained -o $stage
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet publish Guard -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o "$env:RUNNER_TEMP/guard"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet publish Verify -c Release -r win-x64 --self-contained -o $verify
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($dest in @($stage, $verify)) {
+            Copy-Item "$env:GITHUB_WORKSPACE/target/release/cn.exe", "$env:RUNNER_TEMP/guard/ProxyGuard.exe" $dest
+          }
+          Copy-Item ci/local.yaml $verify
+          Copy-Item "$env:GITHUB_WORKSPACE/Cargo.lock" "$stage/Cargo.lock"
+      - name: Exercise runtime supervision, forwarding, mode, group and trace
+        run: '& "$env:RUNNER_TEMP/verify/Verify.exe" (Resolve-Path ci/local.yaml)'
+      - name: Exercise real WinINet in a disposable user profile
+        run: ./ci/isolated-user.ps1 -Tools "$env:RUNNER_TEMP/verify"
+      - name: Launch WinUI and capture live console and flyout
+        run: |
+          $screens = "$env:RUNNER_TEMP/screens"
+          foreach ($theme in 'light', 'dark') {
+            $start = [Diagnostics.ProcessStartInfo]::new("$env:RUNNER_TEMP/publish/ClashNext.exe")
+            $start.UseShellExecute = $false
+            foreach ($arg in @('--ci-capture', (Resolve-Path ci/local.yaml).Path, $theme, $env:GITHUB_SHA, $screens)) { $start.ArgumentList.Add($arg) }
+            $app = [Diagnostics.Process]::Start($start)
+            if (!$app.WaitForExit(90000)) { $app.Kill($true); throw 'WinUI startup or capture timed out' }
+            if ($app.ExitCode) { throw 'WinUI smoke failed' }
+            foreach ($view in 'console', 'flyout') {
+              $meta = @(Get-ChildItem "$screens/$view-$theme-*-$env:GITHUB_SHA.json")
+              if ($meta.Count -ne 1) { throw 'Missing capture metadata' }
+              $record = Get-Content $meta[0] -Raw | ConvertFrom-Json
+              if ($record.theme -ne $theme -or $record.commit -ne $env:GITHUB_SHA -or !(Test-Path ($meta[0].FullName -replace '\.json$', '.png'))) { throw 'Invalid capture metadata' }
+            }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-ui-${{ github.sha }}
+          path: ${{ runner.temp }}/screens
+          if-no-files-found: error
+      - name: Repack twice, sign and verify SHA256 catalog
+        run: |
+          python -I ci/package.py "$env:RUNNER_TEMP/publish" "$env:RUNNER_TEMP/dist" $env:GITHUB_SHA
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./ci/sign.ps1 -Directory "$env:RUNNER_TEMP/dist"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-signed-${{ github.sha }}
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error

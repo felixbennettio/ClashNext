@@ -66,7 +66,7 @@ fn reports_observed_pool_and_probe_refusal() {
         assert_eq!(op["op"], "diagnostics");
         writeln!(
             stream,
-            "{{\"schema\":1,\"ok\":true,\"fake_pool\":[2,8,1,4],\"active_connections\":3}}"
+            "{{\"schema\":1,\"ok\":true,\"engine\":\"rust-native\",\"fake_pool\":[2,8,1,4],\"active_connections\":3}}"
         )
         .unwrap();
     });
@@ -88,6 +88,7 @@ fn reports_observed_pool_and_probe_refusal() {
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     let checks = &report["checks"];
     assert_eq!(checks["controller"]["active_connections"], 3);
+    assert_eq!(checks["controller"]["engine"], "rust-native");
     assert_eq!(checks["fake_ip"]["status"], "observed");
     assert_eq!(checks["fake_ip"]["ipv4_used"], 2);
     assert_eq!(checks["fake_ip"]["ipv6_capacity"], 4);
@@ -95,4 +96,57 @@ fn reports_observed_pool_and_probe_refusal() {
         checks["outbounds"]["results"][0]["reason"],
         "policy_rejected"
     );
+}
+
+#[test]
+fn validates_engine_flags_across_edition_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("profile.yaml");
+    fs::write(&profile, "rules: ['MATCH,DIRECT']\n").unwrap();
+
+    let ok = Command::new(env!("CARGO_BIN_EXE_cn"))
+        .args(["doctor", "--profile"])
+        .arg(&profile)
+        .args(["--engine", "rust-native"])
+        .output()
+        .unwrap();
+    assert!(ok.status.success(), "{:?}", ok.stderr);
+
+    let retired = Command::new(env!("CARGO_BIN_EXE_cn"))
+        .args(["doctor", "--profile"])
+        .arg(&profile)
+        .args(["--bridge-mihomo", "/bin/false"])
+        .output()
+        .unwrap();
+    assert!(!retired.status.success());
+
+    #[cfg(not(feature = "direct_edition"))]
+    for extra in [
+        &["--engine", "mihomo"][..],
+        &["--engine", "sing-box"][..],
+        &["--engine", "xray"][..],
+        &["--engine-bin", "/bin/false"][..],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_cn"))
+            .args(["doctor", "--profile"])
+            .arg(&profile)
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{extra:?}");
+    }
+
+    #[cfg(feature = "direct_edition")]
+    for extra in [
+        &["--engine", "sing-box"][..],
+        &["--engine", "rust-native", "--engine-bin", "/bin/false"][..],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_cn"))
+            .args(["doctor", "--profile"])
+            .arg(&profile)
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{extra:?}");
+    }
 }

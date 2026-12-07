@@ -1,12 +1,12 @@
 //! Opt-in, process-isolated compatibility outbounds.
 
-pub(crate) mod snell_quic;
+mod singbox;
 mod xray;
 
 use crate::{
     outbound::{ConfigError, DialFailure, OutboundTable, Socks5Upstream},
     protocols::{ShadowsocksUpstream, SS_MAX_UDP_PAYLOAD},
-    runtime::{ProxyRuntime, RuntimeError},
+    runtime::{EngineBackend, ProxyRuntime, RuntimeError},
 };
 use cn_ir::model::{IrProfile, OutboundNode, OutboundSettings};
 use cn_rules::{RuleCatalog, RuleTable};
@@ -50,6 +50,7 @@ pub struct BridgeSupervisor {
 #[derive(Clone, Copy)]
 enum Engine {
     Mihomo,
+    SingBox,
     Xray,
 }
 
@@ -57,6 +58,7 @@ struct PendingWorker {
     // Keep the address reserved through rule validation and until just before spawn.
     reservation: TcpListener,
     ss_reservation: Option<(TcpListener, UdpSocket)>,
+    state_dir: Option<tempfile::TempDir>,
     config: Zeroizing<Vec<u8>>,
     ingress: Socks5Upstream,
     alive: watch::Sender<()>,
@@ -92,6 +94,50 @@ impl BridgeSupervisor {
             all_outbounds,
             roots,
             Engine::Mihomo,
+            None,
+        )
+        .await
+    }
+
+    /// Starts one Sing-box worker per routed Sing-box-capable outbound.
+    pub async fn start_singbox(
+        profile: &IrProfile,
+        executable: &Path,
+        cnrb_path: Option<&Path>,
+        all_outbounds: bool,
+        roots: RootCertStore,
+        custom_ca_der: Option<&[u8]>,
+    ) -> Result<(Arc<ProxyRuntime>, Self), RuntimeError> {
+        Self::start_singbox_with_catalog(
+            profile,
+            executable,
+            cnrb_path,
+            None,
+            all_outbounds,
+            roots,
+            custom_ca_der,
+        )
+        .await
+    }
+
+    pub async fn start_singbox_with_catalog(
+        profile: &IrProfile,
+        executable: &Path,
+        cnrb_path: Option<&Path>,
+        catalog: Option<&RuleCatalog>,
+        all_outbounds: bool,
+        roots: RootCertStore,
+        custom_ca_der: Option<&[u8]>,
+    ) -> Result<(Arc<ProxyRuntime>, Self), RuntimeError> {
+        Self::start(
+            profile,
+            executable,
+            cnrb_path,
+            catalog,
+            all_outbounds,
+            roots,
+            Engine::SingBox,
+            custom_ca_der,
         )
         .await
     }
@@ -122,10 +168,44 @@ impl BridgeSupervisor {
             all_outbounds,
             cn_dns::resolver::webpki_root_store(),
             Engine::Xray,
+            None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_engine(
+        backend: EngineBackend,
+        profile: &IrProfile,
+        executable: &Path,
+        cnrb_path: Option<&Path>,
+        catalog: Option<&RuleCatalog>,
+        all_outbounds: bool,
+        roots: RootCertStore,
+        custom_ca_der: Option<&[u8]>,
+    ) -> Result<(Arc<ProxyRuntime>, Self), RuntimeError> {
+        let engine = match backend {
+            EngineBackend::RustNative => {
+                return Err(bridge_error("rust-native does not use an external worker").into())
+            }
+            EngineBackend::Mihomo => Engine::Mihomo,
+            EngineBackend::SingBox => Engine::SingBox,
+            EngineBackend::Xray => Engine::Xray,
+        };
+        Self::start(
+            profile,
+            executable,
+            cnrb_path,
+            catalog,
+            all_outbounds,
+            roots,
+            engine,
+            custom_ca_der,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn start(
         profile: &IrProfile,
         executable: &Path,
@@ -134,6 +214,7 @@ impl BridgeSupervisor {
         all_outbounds: bool,
         roots: RootCertStore,
         engine: Engine,
+        custom_ca_der: Option<&[u8]>,
     ) -> Result<(Arc<ProxyRuntime>, Self), RuntimeError> {
         if profile.allow_lan {
             return Err(
@@ -161,9 +242,18 @@ impl BridgeSupervisor {
             &roots,
             all_outbounds || cnrb_path.is_some(),
             engine,
+            custom_ca_der,
         )?;
-        if pending.is_empty() && matches!(engine, Engine::Mihomo) {
-            return Err(bridge_error("profile has no routed Mihomo bridge nodes").into());
+        if pending.is_empty() {
+            match engine {
+                Engine::Mihomo => {
+                    return Err(bridge_error("profile has no routed Mihomo bridge nodes").into())
+                }
+                Engine::SingBox => {
+                    return Err(bridge_error("profile has no routed Sing-box bridge nodes").into())
+                }
+                Engine::Xray => {}
+            }
         }
 
         let (stop, _) = watch::channel(false);
@@ -184,6 +274,11 @@ impl BridgeSupervisor {
         let runtime = ProxyRuntime::new_with_roots(Arc::new(rules), Arc::new(outbounds), roots);
         runtime.set_bootstrap_dns(bootstrap);
         runtime.set_routing_mode(profile.mode);
+        runtime.set_engine_backend(match engine {
+            Engine::Mihomo => EngineBackend::Mihomo,
+            Engine::SingBox => EngineBackend::SingBox,
+            Engine::Xray => EngineBackend::Xray,
+        });
         runtime.lock_supervised_outbounds();
         Ok((runtime, supervisor))
     }
@@ -197,6 +292,7 @@ impl BridgeSupervisor {
         let PendingWorker {
             reservation,
             ss_reservation,
+            state_dir,
             config,
             ingress,
             alive,
@@ -218,6 +314,8 @@ impl BridgeSupervisor {
                 command.env("SystemRoot", root);
             }
         }
+        let mut reservation = Some(reservation);
+        let mut ss_reservation = ss_reservation;
         let state = match engine {
             Engine::Mihomo => {
                 let state = tempfile::Builder::new()
@@ -228,42 +326,63 @@ impl BridgeSupervisor {
                     .arg("-d")
                     .arg(state.path())
                     .args(["-f", "-"])
+                    .stdin(Stdio::piped())
                     .stdout(Stdio::null());
                 Some(state)
+            }
+            Engine::SingBox => {
+                let dir =
+                    state_dir.ok_or_else(|| bridge_error("missing Sing-box state directory"))?;
+                let config_path = dir.path().join("config.json");
+                singbox::write_private_file(&config_path, &config)
+                    .map_err(|_| bridge_error("cannot write Sing-box configuration"))?;
+                command
+                    .arg("run")
+                    .arg("-D")
+                    .arg(dir.path())
+                    .arg("-c")
+                    .arg(&config_path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null());
+                // Sing-box reads config.json immediately on startup; release port reservations
+                // right before spawn and verify ownership via the authenticated SOCKS5 probe.
+                drop(reservation.take());
+                drop(ss_reservation.take());
+                Some(dir)
             }
             Engine::Xray => {
                 command
                     .args(["run", "-format", "json", "-c", "stdin:"])
+                    .stdin(Stdio::piped())
                     .stdout(Stdio::piped());
                 None
             }
         };
-        command
-            .stdin(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+        command.stderr(Stdio::null()).kill_on_drop(true);
         let mut child = command
             .spawn()
             .map_err(|_| bridge_error("cannot start bridge executable"))?;
         let ready = timeout(START_TIMEOUT, async {
-            if matches!(engine, Engine::Xray) {
-                xray::check_banner(&mut child).await?;
-            }
-            let mut stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| bridge_error("cannot open bridge configuration pipe"))?;
-            stdin
-                .write_all(&config)
-                .await
-                .map_err(|_| bridge_error("cannot deliver bridge configuration"))?;
-            // Both workers read the entire configuration through EOF. Hold the
-            // reservations until the last possible moment before they bind.
-            drop(reservation);
-            drop(ss_reservation);
-            drop(stdin);
-            if matches!(engine, Engine::Xray) {
-                xray::wait_for_bind(&mut child).await?;
+            if !matches!(engine, Engine::SingBox) {
+                if matches!(engine, Engine::Xray) {
+                    xray::check_banner(&mut child).await?;
+                }
+                let mut stdin = child
+                    .stdin
+                    .take()
+                    .ok_or_else(|| bridge_error("cannot open bridge configuration pipe"))?;
+                stdin
+                    .write_all(&config)
+                    .await
+                    .map_err(|_| bridge_error("cannot deliver bridge configuration"))?;
+                // Both workers read the entire configuration through EOF. Hold the
+                // reservations until the last possible moment before they bind.
+                drop(reservation.take());
+                drop(ss_reservation.take());
+                drop(stdin);
+                if matches!(engine, Engine::Xray) {
+                    xray::wait_for_bind(&mut child).await?;
+                }
             }
             wait_for_ingress(&mut child, address, &ingress, ss_address).await
         })
@@ -314,6 +433,7 @@ fn prepare_workers(
     roots: &RootCertStore,
     all_outbounds: bool,
     engine: Engine,
+    custom_ca_der: Option<&[u8]>,
 ) -> Result<(OutboundTable, Vec<PendingWorker>), ConfigError> {
     let mut pending = Vec::new();
     let table = OutboundTable::with_bridge_routes(profile, roots, all_outbounds, |node| {
@@ -324,6 +444,7 @@ fn prepare_workers(
                     | OutboundSettings::Snell { .. }
                     | OutboundSettings::Mieru { .. }
             ),
+            Engine::SingBox => singbox::is_selected(node),
             Engine::Xray => matches!(node.settings, OutboundSettings::Vless { .. }),
         };
         if !selected {
@@ -337,6 +458,7 @@ fn prepare_workers(
         }
         let worker = match engine {
             Engine::Mihomo => PendingWorker::new(node)?,
+            Engine::SingBox => singbox::prepare(profile, node, custom_ca_der)?,
             Engine::Xray => xray::prepare(node)?,
         };
         let ingress = worker.ingress.clone();
@@ -365,7 +487,7 @@ impl PendingWorker {
                 .server
                 .parse()
                 .map_err(|_| ConfigError::new(path, "invalid Snell server IP"))?;
-            worker.ingress.snell_quic = Some(Arc::new(snell_quic::Upstream::new(
+            worker.ingress.snell_quic = Some(Arc::new(crate::snell::quic::Upstream::new(
                 SocketAddr::new(ip, node.port),
                 psk,
                 worker.alive.subscribe(),
@@ -417,6 +539,7 @@ impl PendingWorker {
         Ok(Self {
             reservation,
             ss_reservation,
+            state_dir: None,
             config: Zeroizing::new(config),
             ingress: Socks5Upstream::bridged(
                 addr,
@@ -886,12 +1009,14 @@ mod tests {
         };
         profile.nodes.push(unused);
         let roots = RootCertStore::empty();
-        assert!(OutboundTable::from_profile_with_roots(&profile, &roots).is_err());
-        let (table, pending) = prepare_workers(&profile, &roots, false, Engine::Mihomo).unwrap();
+        assert!(OutboundTable::from_profile_with_roots(&profile, &roots).is_ok());
+        assert!(OutboundTable::from_all_outbounds_with_roots(&profile, &roots).is_err());
+        let (table, pending) =
+            prepare_workers(&profile, &roots, false, Engine::Mihomo, None).unwrap();
         assert_eq!(pending.len(), 1);
         assert!(table.proxy_node_names().any(|name| name == "edge"));
         assert!(!pending[0].ingress.supports_udp());
-        assert!(prepare_workers(&profile, &roots, true, Engine::Mihomo).is_err());
+        assert!(prepare_workers(&profile, &roots, true, Engine::Mihomo, None).is_err());
     }
 
     #[test]

@@ -686,6 +686,7 @@ fn snell_round_trips_versions_obfs_and_opt_in_udp() {
         let profile = import_clash_yaml(&format!("{SNELL_CLASH}{options}")).unwrap();
         let node = profile.find_node("edge").unwrap();
         assert_eq!(node.udp, udp);
+        assert_eq!(node.engine_tier(), EngineTier::RustNative);
         assert_eq!(
             node.settings,
             OutboundSettings::Snell {

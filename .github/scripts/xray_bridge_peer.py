@@ -31,7 +31,7 @@ def client(directory, binary, upstream, routed_port, user):
     }), encoding="utf-8")
     command = [os.environ["CLASHNEXT_TEST_CN"], "proxy", "serve", "--sandbox-loopback", "--profile", str(profile),
                "--listen", f"{LOOPBACK}:0", "--http-controller", f"{LOOPBACK}:0",
-               "--control", f"{LOOPBACK}:0", "--bridge-xray", str(binary)]
+               "--control", f"{LOOPBACK}:0", "--engine", "xray", "--engine-bin", str(binary)]
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
     with subprocess.Popen(command, stdout=subprocess.PIPE, text=True,
                           stdin=subprocess.DEVNULL, creationflags=flags) as process:
@@ -97,19 +97,27 @@ def main():
             with client(directory, binary, upstream, routed_port, xray["USER"]) as (port, http_port, ctrl_port, pid):
                 report = json.loads(subprocess.check_output([
                     os.environ["CLASHNEXT_TEST_CN"], "doctor", "--profile", str(directory / "bridge.json"),
-                    "--bridge-xray", str(binary),
+                    "--control", f"{LOOPBACK}:{ctrl_port}",
+                    "--engine", "xray", "--engine-bin", str(binary),
                 ], timeout=TIMEOUT))
                 assert report["checks"]["outbounds"]["engines"] == [
-                    {"engine": "Xray", "status": "observed", "version": "25.10.15"}
+                    {"engine": "xray", "status": "observed", "version": "25.10.15"}
                 ]
+                assert report["checks"]["controller"]["engine"] == "xray"
                 print("Doctor observed pinned Xray 25.10.15", flush=True)
-                assert http_ctrl(http_port, "GET", "/configs") == (200, {"mode": "rule", "allow-lan": False})
+                assert http_ctrl(http_port, "GET", "/configs") == (
+                    200, {"mode": "rule", "allow-lan": False, "engine": "xray"}
+                )
                 assert http_ctrl(http_port, "PUT", "/configs", b'{"payload":"rules: [MATCH,DIRECT]"}')[0] == 400
                 with socket.create_connection((LOOPBACK, ctrl_port), timeout=TIMEOUT) as ctrl_sock:
                     ctrl_sock.sendall(b'{"op":"stats"}\n')
                     with ctrl_sock.makefile("r", encoding="utf-8") as reader:
                         stats_line = json.loads(reader.readline())
-                    assert stats_line["ok"] is True and stats_line["mode"] == "rule"
+                    assert (
+                        stats_line["ok"] is True
+                        and stats_line["mode"] == "rule"
+                        and stats_line["engine"] == "xray"
+                    )
                 xray["exercise_tcp"](port, routed)
                 xray["exercise_tcp"](port, direct)
                 bridge["kill_bridge"](binary, pid)

@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use cn_dataplane::{
     controller::{ControllerConfig, HttpControllerServer},
     runtime::ProxyRuntime,
-    Limits, Socks5Server,
+    EngineBackend, Limits, Socks5Server,
 };
 use cn_dns::{
     configured::{ConfiguredDns, SharedDns},
@@ -125,6 +125,36 @@ enum Format {
 enum OutputFormat {
     Clash,
     Singbox,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliEngine {
+    #[default]
+    #[value(name = "rust-native")]
+    RustNative,
+    #[cfg(feature = "direct_edition")]
+    #[value(name = "mihomo")]
+    Mihomo,
+    #[cfg(feature = "direct_edition")]
+    #[value(name = "sing-box")]
+    SingBox,
+    #[cfg(feature = "direct_edition")]
+    #[value(name = "xray")]
+    Xray,
+}
+
+impl From<CliEngine> for EngineBackend {
+    fn from(value: CliEngine) -> Self {
+        match value {
+            CliEngine::RustNative => Self::RustNative,
+            #[cfg(feature = "direct_edition")]
+            CliEngine::Mihomo => Self::Mihomo,
+            #[cfg(feature = "direct_edition")]
+            CliEngine::SingBox => Self::SingBox,
+            #[cfg(feature = "direct_edition")]
+            CliEngine::Xray => Self::Xray,
+        }
+    }
 }
 
 #[derive(clap::Args)]
@@ -256,17 +286,16 @@ struct Proxy {
     /// Optional additional DER root CA certificate for `tls://` / `https://` upstreams.
     #[arg(long)]
     tls_ca_cert: Option<PathBuf>,
-    /// Explicit Mihomo path for SSR, Snell, and Mieru. Snell v4/v5 requires a capable engine (e.g. v1.19.34).
+    /// Outbound execution backend.
+    #[arg(long, value_enum, default_value_t = CliEngine::RustNative)]
+    engine: CliEngine,
+    /// Path to a trusted external engine executable when `--engine` is not `rust-native`.
     #[cfg(feature = "direct_edition")]
-    #[arg(long)]
-    bridge_mihomo: Option<PathBuf>,
-    /// Path to a trusted Xray v25.10.15 executable for TCP-only VLESS (system TLS roots).
-    #[cfg(feature = "direct_edition")]
-    #[arg(long, value_name = "EXECUTABLE", conflicts_with_all = ["bridge_mihomo", "tail_control", "tls_ca_cert"])]
-    bridge_xray: Option<PathBuf>,
+    #[arg(long, value_name = "EXECUTABLE", conflicts_with = "tail_control")]
+    engine_bin: Option<PathBuf>,
     /// Absolute path to a trusted TS2021 control helper. Rust forwards through direct peer endpoints.
     #[cfg(feature = "direct_edition")]
-    #[arg(long, conflicts_with = "bridge_mihomo")]
+    #[arg(long, conflicts_with = "engine_bin")]
     tail_control: Option<PathBuf>,
 }
 #[derive(Subcommand)]
@@ -319,18 +348,26 @@ fn load_ir(format: Format, text: &str) -> Result<IrProfile, String> {
     .map_err(|e| e.to_string())
 }
 
-fn load_root_store(ca_der_path: Option<&Path>) -> Result<RootCertStore, String> {
+fn load_root_store_and_der(
+    ca_der_path: Option<&Path>,
+) -> Result<(RootCertStore, Option<Vec<u8>>), String> {
     let mut roots = webpki_root_store();
+    let mut raw_der = None;
     if let Some(path) = ca_der_path {
         let bytes = fs::read(path).map_err(|_| "cannot read TLS CA certificate".to_string())?;
         if bytes.is_empty() || bytes.len() > 1024 * 1024 {
             return Err("invalid TLS CA certificate size".into());
         }
         roots
-            .add(CertificateDer::from(bytes))
+            .add(CertificateDer::from(bytes.clone()))
             .map_err(|_| "invalid DER TLS CA certificate".to_string())?;
+        raw_der = Some(bytes);
     }
-    Ok(roots)
+    Ok((roots, raw_der))
+}
+
+fn load_root_store(ca_der_path: Option<&Path>) -> Result<RootCertStore, String> {
+    load_root_store_and_der(ca_der_path).map(|(roots, _)| roots)
 }
 
 fn rule_query(args: &Explain) -> Result<Query<'_>, String> {
@@ -411,6 +448,7 @@ async fn handle_control_client(
                 Some("stats") => json!({
                     "ok": true,
                     "mode": runtime.routing_mode(),
+                    "engine": runtime.engine_backend(),
                     "stats": runtime.snapshot(),
                 }),
                 Some("set_mode") => {
@@ -643,7 +681,32 @@ fn run() -> Result<Option<Value>, String> {
                     return Err("HTTP controller requires a loopback address".into());
                 }
             }
-            let roots = load_root_store(args.tls_ca_cert.as_deref())?;
+            #[cfg(feature = "direct_edition")]
+            let engine_backend = EngineBackend::from(args.engine);
+            #[cfg(feature = "direct_edition")]
+            {
+                match (engine_backend, &args.engine_bin) {
+                    (EngineBackend::RustNative, Some(_)) => {
+                        return Err("--engine-bin requires a non-native --engine".into());
+                    }
+                    (EngineBackend::RustNative, None) => {}
+                    (_, None) => {
+                        return Err("--engine requires --engine-bin <EXECUTABLE>".into());
+                    }
+                    (EngineBackend::Xray, Some(_)) if args.tls_ca_cert.is_some() => {
+                        return Err("--tls-ca-cert is not supported with --engine xray".into());
+                    }
+                    (_, Some(_)) => {}
+                }
+                if engine_backend != EngineBackend::RustNative && args.tail_control.is_some() {
+                    return Err("--tail-control requires --engine rust-native".into());
+                }
+            }
+            #[cfg(not(feature = "direct_edition"))]
+            let _ = EngineBackend::from(args.engine);
+            let (roots, custom_ca_der) = load_root_store_and_der(args.tls_ca_cert.as_deref())?;
+            #[cfg(not(feature = "direct_edition"))]
+            let _ = &custom_ca_der;
             let effective_secret = args
                 .controller_secret
                 .clone()
@@ -701,9 +764,8 @@ fn run() -> Result<Option<Value>, String> {
                         }
                     };
                     #[cfg(feature = "direct_edition")]
-                    let has_supervised = args.bridge_mihomo.is_some()
-                        || args.bridge_xray.is_some()
-                        || args.tail_control.is_some();
+                    let has_supervised =
+                        engine_backend != EngineBackend::RustNative || args.tail_control.is_some();
                     #[cfg(feature = "direct_edition")]
                     let mut stop = has_supervised.then(bridge_shutdown).transpose()?;
                     #[cfg(feature = "direct_edition")]
@@ -725,27 +787,17 @@ fn run() -> Result<Option<Value>, String> {
                         None
                     };
                     #[cfg(feature = "direct_edition")]
-                    let (runtime, bridge) = if let Some(path) = &args.bridge_mihomo {
+                    let (runtime, bridge) = if let Some(path) = &args.engine_bin {
                         let (runtime, bridge) =
-                            cn_dataplane::bridge::BridgeSupervisor::start_mihomo_with_catalog(
+                            cn_dataplane::bridge::BridgeSupervisor::start_engine(
+                                engine_backend,
                                 &ir,
                                 path,
                                 args.cnrb.as_deref(),
                                 supervised_catalog.as_ref(),
                                 all_outbounds,
                                 roots.clone(),
-                            )
-                            .await
-                            .map_err(io::Error::other)?;
-                        (runtime, Some(bridge))
-                    } else if let Some(path) = &args.bridge_xray {
-                        let (runtime, bridge) =
-                            cn_dataplane::bridge::BridgeSupervisor::start_xray_with_catalog(
-                                &ir,
-                                path,
-                                args.cnrb.as_deref(),
-                                supervised_catalog.as_ref(),
-                                all_outbounds,
+                                custom_ca_der.as_deref(),
                             )
                             .await
                             .map_err(io::Error::other)?;
@@ -1133,5 +1185,40 @@ mod tests {
             )["decision"],
             json!({"status":"matched","rule_index":1,"kind":"MATCH","target":"REJECT"})
         );
+    }
+
+    #[test]
+    fn proxy_serve_defaults_to_rust_native_engine() {
+        let Command::Proxy(ProxyAction::Serve(args)) =
+            Cli::try_parse_from(["cn", "proxy", "serve", "--profile", "input.yaml"])
+                .unwrap()
+                .command
+        else {
+            panic!("expected proxy serve")
+        };
+        assert_eq!(EngineBackend::from(args.engine), EngineBackend::RustNative);
+        #[cfg(not(feature = "direct_edition"))]
+        {
+            assert!(Cli::try_parse_from([
+                "cn",
+                "proxy",
+                "serve",
+                "--profile",
+                "input.yaml",
+                "--engine",
+                "mihomo",
+            ])
+            .is_err());
+            assert!(Cli::try_parse_from([
+                "cn",
+                "proxy",
+                "serve",
+                "--profile",
+                "input.yaml",
+                "--engine-bin",
+                "/bin/false",
+            ])
+            .is_err());
+        }
     }
 }

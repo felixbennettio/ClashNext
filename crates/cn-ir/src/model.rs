@@ -465,7 +465,7 @@ pub(crate) fn default_up_mbps() -> u32 {
 pub(crate) fn default_down_mbps() -> u32 {
     200
 }
-pub(crate) fn default_hop_interval() -> u32 {
+pub fn default_hop_interval() -> u32 {
     30
 }
 fn default_tuic_version() -> u8 {
@@ -481,7 +481,7 @@ fn default_shadowtls_version() -> u8 {
     3
 }
 
-pub(crate) const SHADOWTLS_PLUGIN: &str = "shadow-tls";
+pub const SHADOWTLS_PLUGIN: &str = "shadow-tls";
 
 pub(crate) fn is_shadowtls_dns_name(name: &str) -> bool {
     let name = name.strip_suffix('.').unwrap_or(name);
@@ -683,6 +683,26 @@ impl OutboundNode {
                 EngineTier::RustNative
             }
             OutboundSettings::Shadowsocks { plugin: None, .. } => EngineTier::RustNative,
+            OutboundSettings::Snell {
+                psk,
+                version: version @ 1..=5,
+                obfs,
+                obfs_host,
+                reuse,
+                quic,
+            } if !psk.trim().is_empty()
+                && !(*reuse && *version < 4)
+                && !(*quic && (*version != 5 || !self.udp || self.dialer_proxy.is_some()))
+                && !(self.udp && *version < 3)
+                && self.tls.is_none()
+                && matches!(obfs.as_deref(), None | Some("http" | "tls"))
+                && !(obfs.is_none() && obfs_host.is_some())
+                && obfs_host.as_deref().map_or(true, |h| {
+                    !h.is_empty() && !h.chars().any(|c| c.is_whitespace() || c.is_control())
+                }) =>
+            {
+                EngineTier::RustNative
+            }
             OutboundSettings::ShadowTls { version: 1..=3, .. } if !self.udp => {
                 EngineTier::RustNative
             }

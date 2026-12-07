@@ -8,7 +8,7 @@ ClashNext 使用 Rust 共享路由核心，并为 Apple 和 Android 提供原生
 
 ## 配置诊断与签名规则更新
 
-运行 `cn doctor --profile profile.yaml --cnrb rules.cnrb` 解析配置并校验规则文件。若代理启动时指定了 `--control 127.0.0.1:9091`，给 `doctor` 传入相同地址即可读取 Fake-IP 池使用量。`--dns-name` 向分流选定的解析器查询，`--probe-url` 通过 `--node` 指定的出站测量完整 HTTP(S) 请求耗时。直连版可通过 `--bridge-mihomo`、`--bridge-singbox` 或 `--bridge-xray` 读取指定可信程序的版本。
+运行 `cn doctor --profile profile.yaml --cnrb rules.cnrb` 解析配置并校验规则文件。若代理启动时指定了 `--control 127.0.0.1:9091`，给 `doctor` 传入相同地址即可读取 Fake-IP 池使用量与当前激活的执行引擎。`--dns-name` 向分流选定的解析器查询，`--probe-url` 通过 `--node` 指定的出站测量完整 HTTP(S) 请求耗时。直连版默认使用 `--engine rust-native`，并支持在 `cn proxy serve` 与 `cn doctor` 中通过 `--engine <mihomo|sing-box|xray> --engine-bin /path/to/engine` 显式指定可信外部引擎程序。
 
 使用 `cn rules update --manifest manifest.json --public-key "$PUBLIC_KEY_HEX" --state-dir rules-state` 安装签名规则。通过独立渠道获取发布者的 32 字节 Ed25519 公钥。远程 HTTPS 清单使用 `--manifest-url`。请使用仅允许可信进程写入的应用私有目录 `rules-state`。更新器验证签名，随后对已安装的规则槽进行十秒的磁盘健康检查，再提交更新。
 

@@ -239,7 +239,7 @@ def run_cn(directory, binary, upstream_port, ssr_port, variant, *, udp=False):
         "rules": [f"DST-PORT,{ssr_port},edge", f"IP-CIDR,{LOOPBACK}/32,DIRECT,no-resolve", "MATCH,REJECT"],
     }), encoding="utf-8")
     command = [os.environ["CLASHNEXT_TEST_CN"], "proxy", "serve", "--sandbox-loopback", "--listen", f"{LOOPBACK}:0",
-               "--profile", str(profile), "--bridge-mihomo", str(binary)]
+               "--profile", str(profile), "--engine", "mihomo", "--engine-bin", str(binary)]
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           text=True, encoding="utf-8", creationflags=flags) as proxy:

@@ -292,20 +292,20 @@ def quic_stream_case(directory, mihomo, server):
 
 
 def main():
-    print(f"Mihomo {MIHOMO} -> OpenSnell {OPENSNELL}", flush=True)
+    print(f"rust-native + Mihomo {MIHOMO} -> OpenSnell {OPENSNELL}", flush=True)
     with tempfile.TemporaryDirectory(prefix="clashnext-snell45-") as temp:
         directory = Path(temp).resolve()
-        mihomo = ssr["fetch_mihomo"](directory, version=MIHOMO, releases=MIHOMO_ASSETS)
         release = release_server(directory)
         for udp in (False, True):
             server = udp_server(directory) if udp else release
             for version in (4, 5):
                 for wrong_psk in (False, True):
-                    run_case(directory, mihomo, server, version, udp, wrong_psk)
+                    run_case(directory, None, server, version, udp, wrong_psk)
         for wrong_psk in (False, True):
-            quic_case(directory, mihomo, release, wrong_psk)
-        quic_stream_case(directory, mihomo, release)
-
+            quic_case(directory, None, release, wrong_psk)
+        quic_stream_case(directory, None, release)
+        mihomo = ssr["fetch_mihomo"](directory, version=MIHOMO, releases=MIHOMO_ASSETS)
+        run_case(directory, mihomo, release, 5, False, False)
 
 if __name__ == "__main__":
     main()

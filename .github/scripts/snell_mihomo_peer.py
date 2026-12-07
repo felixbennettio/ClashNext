@@ -129,7 +129,12 @@ def run_cn(directory, binary, peer_port, target_port, version, udp, wrong_psk, *
         "rules": [f"DST-PORT,{target_port},edge", "MATCH,REJECT"],
     }), encoding="utf-8")
     command = [os.environ["CLASHNEXT_TEST_CN"], "proxy", "serve", "--sandbox-loopback", "--listen", f"{LOOPBACK}:0",
-               "--profile", str(profile), "--bridge-mihomo", str(binary)]
+               "--profile", str(profile)]
+    if binary is None:
+        with ssr["helpers"]["run"](command, ssr["cn_port"]) as port:
+            yield port
+        return
+    command.extend(["--engine", "mihomo", "--engine-bin", str(binary)])
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           text=True, encoding="utf-8", creationflags=flags) as proxy:
@@ -174,7 +179,8 @@ def blocked(port, echo, peer, udp):
 def run_case(directory, binary, version, udp, wrong_psk):
     transport = "UDP" if udp else "TCP"
     check = "wrong PSK / no fallback" if wrong_psk else "echo"
-    print(f"Snell v{version} {transport} {check} through Mihomo {ssr['VERSION']}", flush=True)
+    engine_label = "rust-native" if binary is None else f"Mihomo {ssr['VERSION']}"
+    print(f"Snell v{version} {transport} {check} through {engine_label}", flush=True)
     with (socket.socket() as listener,
           socket.socket(type=socket.SOCK_DGRAM if udp else socket.SOCK_STREAM) as echo,
           ThreadPoolExecutor(max_workers=1) as worker):
@@ -196,11 +202,12 @@ def run_case(directory, binary, version, udp, wrong_psk):
 def main():
     with tempfile.TemporaryDirectory(prefix="clashnext-snell-") as temp:
         directory = Path(temp).resolve()
-        binary = ssr["fetch_mihomo"](directory)
         for version, udp in ((1, False), (2, False), (3, False), (3, True)):
             for wrong_psk in (False, True):
-                run_case(directory, binary, version, udp, wrong_psk)
-    print("Snell loopback bridge cases passed", flush=True)
+                run_case(directory, None, version, udp, wrong_psk)
+        binary = ssr["fetch_mihomo"](directory)
+        run_case(directory, binary, 3, True, False)
+    print("Snell loopback native and Mihomo engine cases passed", flush=True)
 
 
 if __name__ == "__main__":

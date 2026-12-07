@@ -494,6 +494,7 @@ async fn dispatch_request(
             Some(json!({
                 "mode": routing_mode_str(runtime.routing_mode()),
                 "allow-lan": false,
+                "engine": runtime.engine_backend(),
             })),
         ),
         ("PATCH", "/configs") => handle_patch_configs(&req.body, runtime),
@@ -829,7 +830,10 @@ rules:
 
         let (code, cfg) = http_call(addr, "GET", "/configs", Some("mode-secret"), None).await;
         assert_eq!(code, 200);
-        assert_eq!(cfg, json!({"mode": "rule", "allow-lan": false}));
+        assert_eq!(
+            cfg,
+            json!({"mode": "rule", "allow-lan": false, "engine": "rust-native"})
+        );
 
         for (raw, expected, expected_str) in [
             ("Global", RoutingMode::Global, "global"),
@@ -848,7 +852,10 @@ rules:
             assert_eq!(runtime.routing_mode(), expected);
             let (code, cfg) = http_call(addr, "GET", "/configs", Some("mode-secret"), None).await;
             assert_eq!(code, 200);
-            assert_eq!(cfg, json!({"mode": expected_str, "allow-lan": false}));
+            assert_eq!(
+                cfg,
+                json!({"mode": expected_str, "allow-lan": false, "engine": "rust-native"})
+            );
         }
 
         // Missing or invalid mode on PATCH /configs -> 400 Bad Request

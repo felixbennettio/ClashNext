@@ -33,6 +33,7 @@ mod quic_obfs;
 mod reality;
 pub mod runtime;
 mod shadowtls;
+mod snell;
 pub mod sniff;
 mod socks4;
 mod ss2022;
@@ -54,6 +55,7 @@ pub use bootstrap::{BootstrapDns, NetworkScope, SocketProtector};
 use cn_rules::RuleTable;
 use outbound::OutboundTable;
 use protocols::{BoxStream, PrefixedStream};
+pub use runtime::EngineBackend;
 use runtime::ProxyRuntime;
 use std::{
     future::Future,
@@ -280,10 +282,8 @@ async fn serve_udp_association(
     runtime: &ProxyRuntime,
     packet_timeout: Duration,
 ) {
-    #[cfg(feature = "direct_edition")]
     let udp_relay = Arc::new(udp_relay);
-    #[cfg(feature = "direct_edition")]
-    let mut quic = bridge::snell_quic::Association::default();
+    let mut quic = snell::quic::Association::default();
     let mut ctrl_buf = [0u8; 1];
     let mut pkt = vec![0u8; 65_535];
     loop {
@@ -312,7 +312,6 @@ async fn serve_udp_association(
                         frame.extend_from_slice(&reply_payload);
                         let _ = udp_relay.send_to(&frame, peer).await;
                     }
-                    #[cfg(feature = "direct_edition")]
                     Ok(runtime::UdpDispatch::SnellQuic(route)) => {
                         quic.forward(&udp_relay, peer, header_wire, route, payload).await;
                     }

@@ -26,18 +26,13 @@ pub(crate) struct Args {
     node: Option<String>,
     #[arg(long)]
     tls_ca_cert: Option<PathBuf>,
-    /// Check a trusted Mihomo executable's reported version.
+    /// Outbound execution backend to inspect.
+    #[arg(long, value_enum, default_value_t = CliEngine::RustNative)]
+    engine: CliEngine,
+    /// Path to a trusted external engine executable to probe when `--engine` is not `rust-native`.
     #[cfg(feature = "direct_edition")]
-    #[arg(long)]
-    bridge_mihomo: Option<PathBuf>,
-    /// Check a trusted sing-box executable's reported version.
-    #[cfg(feature = "direct_edition")]
-    #[arg(long)]
-    bridge_singbox: Option<PathBuf>,
-    /// Check a trusted Xray executable's reported version.
-    #[cfg(feature = "direct_edition")]
-    #[arg(long)]
-    bridge_xray: Option<PathBuf>,
+    #[arg(long, value_name = "EXECUTABLE")]
+    engine_bin: Option<PathBuf>,
 }
 
 pub(crate) fn live(runtime: &ProxyRuntime) -> Value {
@@ -46,6 +41,7 @@ pub(crate) fn live(runtime: &ProxyRuntime) -> Value {
         "ok": true,
         "schema": 1,
         "mode": runtime.routing_mode(),
+        "engine": runtime.engine_backend(),
         "fake_pool": pool,
         "active_connections": runtime.snapshot().active_connections,
     })
@@ -177,10 +173,20 @@ async fn engine_version(name: &str, path: &Path, flag: &str) -> Value {
         {
             return Err("unexpected_engine");
         }
-        if name == "sing-box" && fields.next() != Some("version") {
-            return Err("invalid_response");
-        }
-        let version = fields.next().unwrap_or_default().trim_start_matches('v');
+        let raw_token = if name == "sing-box" {
+            if fields.next() != Some("version") {
+                return Err("invalid_response");
+            }
+            fields.next().unwrap_or_default()
+        } else {
+            let tok = fields.next().unwrap_or_default();
+            if name == "mihomo" && tok.eq_ignore_ascii_case("meta") {
+                fields.next().unwrap_or_default()
+            } else {
+                tok
+            }
+        };
+        let version = raw_token.trim_start_matches('v');
         let parts: Vec<_> = version.split('.').collect();
         if parts.len() != 3
             || !parts
@@ -199,6 +205,19 @@ async fn engine_version(name: &str, path: &Path, flag: &str) -> Value {
 }
 
 async fn inspect(args: Args) -> Result<Value, String> {
+    #[cfg(feature = "direct_edition")]
+    match (args.engine, &args.engine_bin) {
+        (CliEngine::RustNative, Some(_)) => {
+            return Err("--engine-bin requires a non-native --engine".into());
+        }
+        (CliEngine::RustNative, None) => {}
+        (_, None) => {
+            return Err("--engine requires --engine-bin <EXECUTABLE>".into());
+        }
+        (_, Some(_)) => {}
+    }
+    #[cfg(not(feature = "direct_edition"))]
+    let _ = args.engine;
     let profile = read_profile(&args.profile)?;
     let ir = load_ir(args.format, &profile).map_err(|_| "invalid profile".to_string())?;
     let fingerprint = digest(&SHA256, profile.as_bytes())
@@ -217,7 +236,11 @@ async fn inspect(args: Args) -> Result<Value, String> {
                 {
                     fake = json!({"status":"observed", "source":"running_controller", "ipv4_used":v[0], "ipv4_capacity":v[1], "ipv6_used":v[2], "ipv6_capacity":v[3]});
                 }
-                json!({"status":"connected","active_connections":data["active_connections"].as_u64()})
+                let mut ctrl = json!({"status":"connected","active_connections":data["active_connections"].as_u64()});
+                if let Some(engine) = data.get("engine").and_then(Value::as_str) {
+                    ctrl["engine"] = json!(engine);
+                }
+                ctrl
             }
             Err(reason) => json!({"status":"unavailable","reason":reason}),
         }
@@ -265,18 +288,11 @@ async fn inspect(args: Args) -> Result<Value, String> {
         }
     }
     #[cfg(feature = "direct_edition")]
-    let engines = {
-        let mut reports = Vec::new();
-        for (name, path, flag) in [
-            ("mihomo", &args.bridge_mihomo, "-v"),
-            ("sing-box", &args.bridge_singbox, "version"),
-            ("Xray", &args.bridge_xray, "version"),
-        ] {
-            if let Some(path) = path {
-                reports.push(engine_version(name, path, flag).await);
-            }
-        }
-        reports
+    let engines = match (args.engine, args.engine_bin.as_deref()) {
+        (CliEngine::RustNative, _) | (_, None) => Vec::new(),
+        (CliEngine::Mihomo, Some(path)) => vec![engine_version("mihomo", path, "-v").await],
+        (CliEngine::SingBox, Some(path)) => vec![engine_version("sing-box", path, "version").await],
+        (CliEngine::Xray, Some(path)) => vec![engine_version("xray", path, "version").await],
     };
     #[cfg(not(feature = "direct_edition"))]
     let engines: Vec<Value> = Vec::new();

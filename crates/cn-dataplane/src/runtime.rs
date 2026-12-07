@@ -2727,9 +2727,9 @@ rules:
                 .await
                 .unwrap();
             held_stream.write_all(b"1").await.unwrap();
-            let mut reply3 = [0u8; 3];
-            held_stream.read_exact(&mut reply3).await.unwrap();
-            assert_eq!(&reply3, b"S1:1");
+            let mut reply4 = [0u8; 4];
+            held_stream.read_exact(&mut reply4).await.unwrap();
+            assert_eq!(&reply4, b"S1:1");
             assert_eq!(s1_seen.read().as_slice(), &["global.fake.test:8443"]);
             let conns = runtime.active_connections();
             assert_eq!(conns[0].rule, "GLOBAL");
@@ -2749,8 +2749,8 @@ rules:
                 .await
                 .unwrap();
             s2_stream.write_all(b"2").await.unwrap();
-            s2_stream.read_exact(&mut reply3).await.unwrap();
-            assert_eq!(&reply3, b"S2:2");
+            s2_stream.read_exact(&mut reply4).await.unwrap();
+            assert_eq!(&reply4, b"S2:2");
             assert_eq!(s2_seen.read().as_slice(), &["two.example:8080"]);
             drop(s2_stream);
             drop(s2_guard);
@@ -2798,8 +2798,8 @@ rules:
             assert_eq!(udp_out, b"UDPD:ping");
 
             held_stream.write_all(b"3").await.unwrap();
-            held_stream.read_exact(&mut reply3).await.unwrap();
-            assert_eq!(&reply3, b"S1:3");
+            held_stream.read_exact(&mut reply4).await.unwrap();
+            assert_eq!(&reply4, b"S1:3");
 
             // 4. Switch to Rule mode -> REJECT-DROP and MATCH,REJECT take effect for new traffic,
             // while `held_stream` still runs uninterrupted!
@@ -2820,12 +2820,13 @@ rules:
                     &mut r_guard,
                 )
                 .await
-                .unwrap_err();
+                .err()
+                .expect("expected NotAllowed in Rule mode");
             assert_eq!(err, Reply::NotAllowed);
 
             held_stream.write_all(b"4").await.unwrap();
-            held_stream.read_exact(&mut reply3).await.unwrap();
-            assert_eq!(&reply3, b"S1:4");
+            held_stream.read_exact(&mut reply4).await.unwrap();
+            assert_eq!(&reply4, b"S1:4");
 
             // 5. Supervised outbound lock rejects profile reload while permitting live mode/group changes.
             runtime.lock_supervised_outbounds();

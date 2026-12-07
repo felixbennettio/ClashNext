@@ -1,0 +1,34 @@
+<Window x:Class="ClashNext.Instrument.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="ClashNext · Signal console">
+  <Grid x:Name="Surface" Background="{ThemeResource CanvasBrush}">
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+      <StackPanel x:Name="Panel" Padding="24" Spacing="10" MaxWidth="1100" HorizontalAlignment="Stretch">
+        <Grid><StackPanel><TextBlock Text="ClashNext" FontSize="30" FontWeight="SemiBold" Foreground="{ThemeResource InkBrush}"/><TextBlock Text="Local runtime console" Style="{StaticResource Caption}"/></StackPanel><Button Content="Hide to tray" HorizontalAlignment="Right" VerticalAlignment="Center" Click="ShowTray"/></Grid>
+        <Border Style="{StaticResource Module}"><StackPanel Spacing="8">
+          <TextBlock Text="Local proxy" FontSize="18" FontWeight="SemiBold"/>
+          <TextBlock x:Name="Profile" Style="{StaticResource Reading}" Text="No profile selected"/>
+          <StackPanel Orientation="Horizontal" Spacing="8">
+            <Grid Width="8"><Ellipse x:Name="Healthy" Height="8" Fill="{ThemeResource HealthyBrush}"/><Ellipse x:Name="Stale" Height="8" Fill="{ThemeResource StaleBrush}"/><Ellipse x:Name="Stopped" Height="8" Fill="{ThemeResource StoppedBrush}"/></Grid>
+            <TextBlock x:Name="Status" Text="Stopped"/>
+          </StackPanel>
+          <StackPanel Orientation="Horizontal" Spacing="8"><Button x:Name="Pick" Content="Choose profile…" Click="Choose"/><Button x:Name="Run" Content="Start local proxy" Click="ToggleRuntime"/></StackPanel>
+        </StackPanel></Border>
+        <Border Style="{StaticResource Module}"><StackPanel Spacing="6"><TextBlock Text="Signal flow" Foreground="{ThemeResource AccentBrush}" FontWeight="SemiBold"/>
+          <Grid ColumnSpacing="12"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
+            <StackPanel><TextBlock Text="Inbound sessions" Style="{StaticResource Caption}"/><TextBlock x:Name="Inbound" Style="{StaticResource Reading}"/></StackPanel>
+            <StackPanel Grid.Column="1"><TextBlock Text="Rule core" Style="{StaticResource Caption}"/><TextBlock x:Name="Rules" Style="{StaticResource Reading}"/></StackPanel>
+            <StackPanel Grid.Column="2"><TextBlock Text="Active outbound chain" Style="{StaticResource Caption}"/><TextBlock x:Name="Chain" Style="{StaticResource Reading}"/></StackPanel>
+          </Grid><TextBlock x:Name="Traffic" Style="{StaticResource Reading}"/>
+          <TextBlock x:Name="Totals" Style="{StaticResource Caption}" FontFamily="Consolas"/>
+        </StackPanel></Border>
+        <Border Style="{StaticResource Module}"><StackPanel x:Name="RoutingControls" Spacing="6"><TextBlock Text="Routing" FontWeight="SemiBold"/>
+          <StackPanel Orientation="Horizontal" Spacing="8"><ComboBox x:Name="Modes" Header="Mode" MinWidth="100"/><Button Content="Set mode" VerticalAlignment="Bottom" Click="ChangeMode"/></StackPanel>
+          <StackPanel Orientation="Horizontal" Spacing="8"><ComboBox x:Name="Groups" Header="Group" MinWidth="120" MaxWidth="190" SelectionChanged="GroupChanged"/><ComboBox x:Name="Members" Header="Member" MinWidth="120" MaxWidth="190"/><Button Content="Select" VerticalAlignment="Bottom" Click="SelectMember"/></StackPanel>
+          <TextBlock x:Name="Metrics" Style="{StaticResource Reading}"/>
+        </StackPanel></Border>
+        <Border Style="{StaticResource Module}"><StackPanel Spacing="6"><TextBlock Text="Per-user system proxy" FontWeight="SemiBold"/><TextBlock x:Name="Integration" TextWrapping="Wrap"/><Button x:Name="SystemControl" Click="ToggleSystem"/></StackPanel></Border>
+        <Border Style="{StaticResource Module}"><StackPanel x:Name="TraceControls" Spacing="6"><TextBlock Text="Route trace" FontWeight="SemiBold"/><StackPanel Orientation="Horizontal" Spacing="8"><TextBox x:Name="Target" PlaceholderText="Hostname or IP" AutomationProperties.Name="Trace target" Width="210" MaxLength="255"/><Button Content="Trace" Click="TraceTarget"/></StackPanel><TextBlock x:Name="Route" Text="Awaiting target" Style="{StaticResource Reading}"/></StackPanel></Border>
+        <TextBlock x:Name="Notice" TextWrapping="Wrap"/>
+      </StackPanel>
+    </ScrollViewer>
+  </Grid>
+</Window>

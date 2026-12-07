@@ -1,0 +1,23 @@
+using System;
+using System.IO;
+using ClashNext.Windows;
+using Microsoft.UI.Xaml;
+
+namespace ClashNext.Instrument;
+
+public partial class App : Application
+{
+    private MainWindow? main;
+    private FileStream? instance;
+    public App() => InitializeComponent();
+    protected override void OnLaunched(LaunchActivatedEventArgs args)
+    {
+        if (Environment.GetCommandLineArgs() is not [_, "--ci-capture", _, _, _, _])
+        {
+            Directory.CreateDirectory(GuardClient.StateDirectory);
+            try { instance = File.Open(Path.Combine(GuardClient.StateDirectory, "console"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException) { Exit(); return; }
+        }
+        main = new MainWindow(); main.Activate();
+    }
+}

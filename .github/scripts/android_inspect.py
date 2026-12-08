@@ -2,6 +2,7 @@
 import base64
 import io
 import re
+import select
 import socket
 import subprocess
 import time
@@ -110,16 +111,22 @@ def roundtrip():
         server.listen(1)
         server.settimeout(25)
         port = str(server.getsockname()[1])
-        with subprocess.Popen(['adb', '-e', 'shell', 'am', 'instrument', '-w', '-r', '-e', 'port', port,
-                               PACKAGE + '.test/' + NAMESPACE + '.TrafficInstrumentation'],
-                              stdout=subprocess.PIPE, text=True) as client:
+        # An unprotected socket under the debug app UID follows the active VPN.
+        with subprocess.Popen(['adb', '-e', 'shell', '-T', 'run-as', PACKAGE, 'toybox', 'nc', '10.0.2.2', port],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as client:
             try:
+                client.stdin.write(b'cn-tun\n')
+                client.stdin.flush()
                 peer, _ = server.accept()
                 with peer, peer.makefile('rb') as reader:
                     peer.settimeout(20)
                     if reader.readline(128) != b'cn-tun\n':
                         raise RuntimeError('Missing outbound packet payload')
                     peer.sendall(b'cn-tun\n')
+                    if not select.select([client.stdout], [], [], 20)[0] or client.stdout.readline(128) != b'cn-tun\n':
+                        raise RuntimeError('Device did not receive the echoed payload')
+                    client.stdin.write(b'received\n')
+                    client.stdin.flush()
                     if reader.readline(128) != b'received\n':
                         raise RuntimeError('Missing device acknowledgement')
                     tap(app('10.0.2.2:' + port, scroll=True))
@@ -127,8 +134,8 @@ def roundtrip():
                     app('Action · direct')
                     peer.sendall(b'done\n')
                 out, _ = client.communicate(timeout=15)
-                if 'INSTRUMENTATION_RESULT: traffic=roundtrip' not in out or 'INSTRUMENTATION_CODE: -1' not in out:
-                    raise RuntimeError('Traffic instrumentation failed: ' + out)
+                if client.returncode or out != b'done\n':
+                    raise RuntimeError(f'Traffic probe failed: {client.returncode}, {out!r}')
             finally:
                 if client.poll() is None:
                     client.kill()

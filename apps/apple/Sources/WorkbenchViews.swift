@@ -14,10 +14,16 @@ struct ClashNextRootView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
 
-    @State private var showingProfileImporter = false
-    @State private var showingDiffImporter = false
+    private enum ImportPurpose { case profile, comparison }
+    @State private var importPurpose: ImportPurpose = .profile
+    @State private var showingImporter = false
     @State private var showingDiagnosticsExporter = false
     @State private var exportDocument = RedactedDiagnosticsDocument(data: Data())
+
+    private func presentImporter(for purpose: ImportPurpose) {
+        importPurpose = purpose
+        showingImporter = true
+    }
 
     var body: some View {
         let palette = InstrumentPalette(isDark: colorScheme == .dark)
@@ -25,37 +31,29 @@ struct ClashNextRootView: View {
             #if os(macOS)
             DesktopWorkbenchView(
                 store: store,
-                onOpenProfile: { showingProfileImporter = true },
-                onOpenDiffFile: { showingDiffImporter = true },
+                onOpenProfile: { presentImporter(for: .profile) },
+                onOpenDiffFile: { presentImporter(for: .comparison) },
                 onExportDiagnostics: triggerDiagnosticsExport
             )
             #else
             CompactPhoneInstrumentView(
                 store: store,
-                onOpenProfile: { showingProfileImporter = true },
-                onOpenDiffFile: { showingDiffImporter = true },
+                onOpenProfile: { presentImporter(for: .profile) },
+                onOpenDiffFile: { presentImporter(for: .comparison) },
                 onExportDiagnostics: triggerDiagnosticsExport
             )
             #endif
         }
         .background(palette.canvas.ignoresSafeArea())
         .fileImporter(
-            isPresented: $showingProfileImporter,
+            isPresented: $showingImporter,
             allowedContentTypes: ProfileInspector.supportedContentTypes
         ) { result in
-            switch result {
-            case .success(let url):
+            guard case .success(let url) = result else { return }
+            switch importPurpose {
+            case .profile:
                 Task { await store.importProfileFile(at: url) }
-            case .failure(let error):
-                let ns = error as NSError
-                if ns.domain == NSCocoaErrorDomain && ns.code == NSUserCancelledError { return }
-            }
-        }
-        .fileImporter(
-            isPresented: $showingDiffImporter,
-            allowedContentTypes: ProfileInspector.supportedContentTypes
-        ) { result in
-            if case .success(let url) = result {
+            case .comparison:
                 Task { await store.compareAgainstFile(at: url) }
             }
         }

@@ -87,5 +87,6 @@ if __name__ == '__main__':
     except Exception:
         # This disposable emulator contains only the published synthetic fixtures.
         print([(node.get('package'), fixture.label(node)) for node in fixture.tree() if fixture.label(node)], file=sys.stderr)
+        print(fixture.adb('logcat', '-d', '-s', 'ClashNextVPN'), file=sys.stderr)
         print(fixture.adb('logcat', '-d', '-b', 'crash', '-t', '80'), file=sys.stderr)
         raise

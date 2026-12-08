@@ -33,7 +33,11 @@ final class InspectorTests: XCTestCase {
         tapMakingVisible(openProfile, in: app)
 
         let cancelButton = app.buttons["Cancel"].firstMatch
-        XCTAssertTrue(cancelButton.waitForExistence(timeout: 15))
+        guard cancelButton.waitForExistence(timeout: 15) else {
+            XCTFail("Missing document picker Cancel button\n\(app.debugDescription)")
+            return
+        }
+        capture("Document-picker", app: app)
         cancelButton.tap()
         XCTAssertTrue(openProfile.waitForExistence(timeout: 10))
 

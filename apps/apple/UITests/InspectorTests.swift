@@ -37,6 +37,7 @@ final class InspectorTests: XCTestCase {
         app.launch()
 
         // 1. Verify initial Signal Instrument dashboard renders and document picker opens/cancels cleanly.
+        try selectTab("配置", in: app)
         let openProfile = app.buttons["open-profile-button"].firstMatch
         XCTAssertTrue(openProfile.waitForExistence(timeout: 15))
         tapMakingVisible(openProfile, in: app)
@@ -59,6 +60,7 @@ final class InspectorTests: XCTestCase {
         XCTAssertEqual(countsSummary.label, "4 Nodes · 3 Groups · 6 Rules")
 
         // 3. Start in-process Rust local Mixed runtime (`CNRuntimeHandle`) without VPN entitlements.
+        try selectTab("首页", in: app)
         let toggleRuntime = app.buttons["toggle-local-runtime"].firstMatch
         tapMakingVisible(toggleRuntime, in: app)
 

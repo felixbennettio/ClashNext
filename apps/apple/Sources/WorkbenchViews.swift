@@ -116,21 +116,23 @@ struct DesktopWorkbenchView: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        StatusBannersView(store: store)
-                        PendingDiffBannerView(store: store)
+                        if store.selectedSection != .overview {
+                            StatusBannersView(store: store)
+                            PendingDiffBannerView(store: store)
+                        }
 
                         Text(store.selectedSection.rawValue).font(.largeTitle.bold())
                         switch store.selectedSection {
                         case .overview:
-                            HStack(alignment: .top, spacing: 16) {
+                            CoreStatusCard(store: store)
+                            HStack(alignment: .top, spacing: 14) {
+                                ThroughputCard(store: store)
                                 TakeoverControlPlaneView(store: store)
-                                VStack(spacing: 16) {
-                                    SignalWaveformView(samples: store.snapshot?.traffic.history ?? [], filterPeaksOnly: store.peakWaveformOnly)
-                                    RuntimeSummaryCard(store: store)
-                                    ProfileControlPlaneView(store: store, onOpenProfile: onOpenProfile)
-                                    Button("查看策略组") { store.selectedSection = .policies }
-                                }
                             }
+                            StatusBannersView(store: store)
+                            PendingDiffBannerView(store: store)
+                            RuntimeSummaryCard(store: store)
+                            Button("查看策略组") { store.selectedSection = .policies }
                         case .policies:
                             PolicyGroupsPlaneView(store: store)
                         case .connections:
@@ -527,6 +529,67 @@ struct ProfileControlPlaneView: View {
 }
 
 @MainActor
+struct CoreStatusCard: View {
+    let store: ClashNextStore
+
+    var body: some View {
+        let running = store.isLocalRuntimeRunning
+        let accent = running ? InstrumentPalette.healthy : InstrumentPalette.focus
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Image(systemName: "power.circle.fill").foregroundStyle(accent)
+                Text(running ? "本地核心运行中" : "本地核心已停止").font(.title2.bold())
+                Spacer()
+                Button(running ? "停止核心" : "启动核心") {
+                    Task { await store.toggleLocalRuntime() }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(accent)
+                .disabled(store.isLocalRuntimeBusy)
+                .accessibilityIdentifier("toggle-local-runtime")
+            }
+            Label(store.systemTunnelStatusLabel, systemImage: "shield")
+                .font(.subheadline)
+            if running {
+                Text("LISTENING 127.0.0.1:\(store.localProxyPort)")
+                    .font(.caption.monospacedDigit())
+                    .accessibilityIdentifier("local-runtime-active-badge")
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(accent.opacity(0.35)))
+    }
+}
+
+@MainActor
+struct ThroughputCard: View {
+    let store: ClashNextStore
+
+    var body: some View {
+        let traffic = store.snapshot?.traffic
+        InstrumentPlane {
+            Text("实时吞吐速率").font(.headline)
+            HStack {
+                Label(InstrumentFormat.rate(traffic?.down_bps), systemImage: "arrow.down")
+                    .foregroundStyle(InstrumentPalette.focus)
+                Spacer()
+                Label(InstrumentFormat.rate(traffic?.up_bps), systemImage: "arrow.up")
+                    .foregroundStyle(InstrumentPalette.healthy)
+            }
+            .font(.title3.bold().monospacedDigit())
+            SignalWaveformView(samples: traffic?.history ?? [], filterPeaksOnly: store.peakWaveformOnly)
+            Text("本次下行 \(InstrumentFormat.bytes(traffic?.bytes_downloaded)) · 上行 \(InstrumentFormat.bytes(traffic?.bytes_uploaded))")
+                .font(.caption.monospacedDigit())
+            if let counts = store.snapshot?.counts {
+                Text("活跃连接 \(counts.active_connections)").font(.caption.monospacedDigit())
+            }
+        }
+    }
+}
+
+@MainActor
 struct TakeoverControlPlaneView: View {
     let store: ClashNextStore
     @Environment(\.colorScheme) private var colorScheme
@@ -535,7 +598,7 @@ struct TakeoverControlPlaneView: View {
         let palette = InstrumentPalette(isDark: colorScheme == .dark)
         InstrumentPlane {
             HStack {
-                Text("运行控制")
+                Text("网络接管")
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundStyle(palette.inkMuted)
                 Spacer()
@@ -553,18 +616,13 @@ struct TakeoverControlPlaneView: View {
                         .foregroundStyle(palette.inkPrimary)
                     Spacer()
                     if store.isLocalRuntimeRunning {
-                        Text("LISTENING 127.0.0.1:\(store.localProxyPort)")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(InstrumentPalette.healthy)
-                            .accessibilityIdentifier("local-runtime-active-badge")
+                        Text("127.0.0.1:\(store.localProxyPort)")
+                            .font(.caption.monospacedDigit())
                     } else {
                         InstrumentBadge(label: "OFFLINE", tone: .neutral)
                     }
                 }
-                Text("In-process Rust SOCKS5 + HTTP CONNECT listener (`cn_runtime_open`). Runs without VPN entitlements.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(palette.inkSecondary)
+                Text("HTTP / SOCKS5").font(.caption).foregroundStyle(palette.inkSecondary)
 
                 if let pool = store.snapshot?.takeover.fake_ip_pool {
                     Text("Fake-IP Pool v4 \(pool.ipv4_used)/\(pool.ipv4_capacity) · v6 \(pool.ipv6_used)/\(pool.ipv6_capacity)")
@@ -574,16 +632,6 @@ struct TakeoverControlPlaneView: View {
                 }
 
                 HStack(spacing: 8) {
-                    Button {
-                        Task { await store.toggleLocalRuntime() }
-                    } label: {
-                        Text(store.isLocalRuntimeRunning ? "Stop Local Proxy" : "Start Local Proxy")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(store.isLocalRuntimeRunning ? InstrumentPalette.blocked : InstrumentPalette.healthy)
-                    .disabled(store.isLocalRuntimeBusy)
-                    .accessibilityIdentifier("toggle-local-runtime")
-
                     Button("Copy Proxy Env") {
                         InstrumentFormat.copyToClipboard(store.proxyEnvCommand)
                     }

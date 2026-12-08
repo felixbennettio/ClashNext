@@ -361,6 +361,22 @@ def spawn_pty(argv: list[str], cols: int = 120, rows: int = 36):
     return PosixPtySession(argv, cols=cols, rows=rows)
 
 
+def wait_screen(session, marker: str, cols: int = 120, rows: int = 36) -> None:
+    """Match visible cells after Ratatui's incremental cursor updates."""
+    import pyte
+
+    deadline = time.monotonic() + TIMEOUT
+    while True:
+        screen = pyte.Screen(cols, rows)
+        pyte.Stream(screen).feed(session.output_text())
+        visible = "\n".join(screen.display)
+        if marker in visible:
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"Missing {marker!r} in terminal frame:\n{visible}")
+        time.sleep(0.05)
+
+
 def main() -> None:
     cn = os.environ["CLASHNEXT_TEST_CN"]
     stop_event = threading.Event()
@@ -472,14 +488,23 @@ rules:
                 held.sendall(b"3")
                 assert held.recv(4) == b"S1:3"
 
-                # 5. `cn tui`: render active connection, resize to narrow 64x20, filter, cycle mode `m`, quit `q`
+                # Visit each page, then inspect the connection established before the switch.
                 tui_sess = spawn_pty([cn, "tui", "--control", ctrl_addr, "--refresh-ms", "200"])
                 try:
-                    tui_sess.wait_for("peak.corp.test")
-                    tui_sess.send(b"/peak\r\r")
-                    tui_sess.wait_for("[OBSERVED live_runtime]")
+                    wait_screen(tui_sess, "Runtime overview")
+                    for key, marker in ((b"\t", "s2-bravo"), (b"4", "Active configuration"),
+                                        (b"5", "Runtime diagnostics"), (b"6", "Controller settings")):
+                        tui_sess.send(key)
+                        wait_screen(tui_sess, marker)
+                    tui_sess.send(b"3")
+                    tui_sess.send(b"/peak\r")
+                    wait_screen(tui_sess, "filter='peak'")
+                    wait_screen(tui_sess, "Actual outbound: s1-alpha")
+                    tui_sess.send(b"t")
+                    wait_screen(tui_sess, "[OBSERVED live_runtime]")
                     tui_sess.resize(64, 20)
-                    time.sleep(0.25)
+                    tui_sess.send(b"4")
+                    wait_screen(tui_sess, "Loaded rules:", 64, 20)
                     tui_sess.resize(120, 36)
                     tui_sess.send(b"m")
                     deadline = time.monotonic() + TIMEOUT

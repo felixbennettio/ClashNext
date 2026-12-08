@@ -306,22 +306,65 @@ pub unsafe extern "C" fn cn_runtime_trace_json(
     target_len: usize,
     port: u16,
 ) -> *mut c_char {
-    if handle.is_null() || target_ptr.is_null() || !(1..=255).contains(&target_len) {
+    unsafe { cn_runtime_trace_query_json(handle, target_ptr, target_len, port, 0, 0) }
+}
+
+/// # Safety
+/// Same pointer and ownership requirements as `cn_runtime_trace_json`.
+#[no_mangle]
+pub unsafe extern "C" fn cn_runtime_trace_query_json(
+    handle: *const CNRuntimeHandle,
+    target_ptr: *const u8,
+    target_len: usize,
+    port: u16,
+    udp: u8,
+    conn_id: u64,
+) -> *mut c_char {
+    if handle.is_null() {
         return ptr::null_mut();
     }
-    json_result(AssertUnwindSafe(|| {
-        let h = unsafe { &*handle };
-        let target =
-            str::from_utf8(unsafe { slice::from_raw_parts(target_ptr, target_len) }).ok()?;
-        if target.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return None;
-        }
-        let dst_port = (port != 0).then_some(port);
-        Some(
-            h.proxy_runtime
-                .trace_live(target, None, dst_port, Some("tcp"), None, None),
+    json_result(AssertUnwindSafe(|| unsafe {
+        trace_query(
+            &(*handle).proxy_runtime,
+            target_ptr,
+            target_len,
+            port,
+            udp,
+            conn_id,
         )
     }))
+}
+
+pub(crate) unsafe fn trace_query(
+    runtime: &ProxyRuntime,
+    target_ptr: *const u8,
+    target_len: usize,
+    port: u16,
+    udp: u8,
+    conn_id: u64,
+) -> Option<serde_json::Value> {
+    if udp > 1 || target_len > 255 || (target_ptr.is_null() && target_len != 0) {
+        return None;
+    }
+    let target = if target_len == 0 {
+        if conn_id == 0 {
+            return None;
+        }
+        ""
+    } else {
+        str::from_utf8(unsafe { slice::from_raw_parts(target_ptr, target_len) }).ok()?
+    };
+    if target.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    Some(runtime.trace_live(
+        target,
+        None,
+        (port != 0).then_some(port),
+        Some(if udp == 1 { "udp" } else { "tcp" }),
+        None,
+        (conn_id != 0).then_some(conn_id),
+    ))
 }
 
 #[no_mangle]

@@ -5,85 +5,100 @@ import Foundation
 import NetworkExtension
 import Security
 
-private enum Failure: Error { case configuration, credential, session, stopped, packetFlow }
-
-private enum Session {
-    case splitWireGuard(OpaquePointer)
-    case userspaceL3(UInt64)
+private enum Failure: Error {
+    case configuration
+    case credential
+    case session
+    case stopped
+    case packetFlow
 }
 
 private enum PacketResult {
-    case ok, again, failed
+    case ok
+    case again
+    case failed
 
     init(tunStatus: Int32) {
         switch tunStatus {
         case 0: self = .ok
         case 1: self = .again
-        default: self = .failed  // INVALID, FAILED, or an unexpected status.
+        default: self = .failed
         }
     }
 }
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let queue = DispatchQueue(label: "zone.routeforge.clashnext.packet-flow")
-    private var session: Session?
+    private var tunHandle: CNTunHandle = 0
+    private var compiledCnrbURL: URL?
     private var timer: DispatchSourceTimer?
     private var memoryPressure: DispatchSourceMemoryPressure?
     private var pollDelay = 10
     private var generation = UUID()
     private var buffer = [UInt8]()
 
-    private func profile(_ reference: Data) throws -> Data {
-        guard let group = Bundle.main.object(forInfoDictionaryKey: "CNKeychainGroup") as? String, !group.isEmpty else { throw Failure.configuration }
-        var query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccessGroup as String: group, kSecAttrService as String: "zone.routeforge.clashnext.tunnel.profile",
-            kSecValuePersistentRef as String: reference, kSecReturnData as String: true,
-            kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail]
+    private func loadProfile(_ reference: Data) throws -> Data {
+        guard let group = Bundle.main.object(forInfoDictionaryKey: "CNKeychainGroup") as? String,
+              !group.isEmpty else {
+            throw Failure.configuration
+        }
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccessGroup as String: group,
+            kSecAttrService as String: "zone.routeforge.clashnext.tunnel.profile",
+            kSecValuePersistentRef as String: reference,
+            kSecReturnData as String: true,
+            kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail
+        ]
         #if os(macOS)
         query[kSecUseDataProtectionKeychain as String] = true
         #endif
         var item: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let bytes = item as? Data, !bytes.isEmpty, bytes.count <= Int(CN_MAX_PROFILE_BYTES) else { throw Failure.credential }
+              let bytes = item as? Data,
+              !bytes.isEmpty,
+              bytes.count <= Int(CN_MAX_PROFILE_BYTES) else {
+            throw Failure.credential
+        }
         return bytes
     }
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         queue.async {
-            guard self.session == nil, let proto = self.protocolConfiguration as? NETunnelProviderProtocol,
+            guard self.tunHandle == 0,
+                  let proto = self.protocolConfiguration as? NETunnelProviderProtocol,
                   let reference = proto.passwordReference else {
                 completionHandler(Failure.configuration)
                 return
             }
             do {
-                let config = proto.providerConfiguration
-                let settings: NEPacketTunnelNetworkSettings
-                // Manually opt in with providerConfiguration["mode"] = "userspace-l3".
-                // Both modes read YAML from passwordReference. Omitting mode selects split WireGuard and requires node.
-                switch config?["mode"] {
-                case nil:
-                    guard let node = config?["node"] as? String else { throw Failure.configuration }
-                    settings = try self.openSplitWireGuard(self.profile(reference), node: node)
-                case let mode as String where mode == "userspace-l3":
-                    settings = try self.openUserspaceL3(self.profile(reference))
-                default:
-                    throw Failure.configuration
-                }
+                let data = try self.loadProfile(reference)
                 let token = UUID()
+                let settings = try self.openUserspaceEngine(
+                    data,
+                    config: proto.providerConfiguration,
+                    options: options,
+                    token: token
+                )
                 self.generation = token
                 self.setTunnelNetworkSettings(settings) { error in
                     self.queue.async {
-                        guard self.generation == token else { completionHandler(Failure.stopped); return }
-                        if let error { self.closeSession(); completionHandler(error); return }
+                        guard self.generation == token else {
+                            completionHandler(Failure.stopped)
+                            return
+                        }
+                        if let error {
+                            self.closeSession()
+                            completionHandler(error)
+                            return
+                        }
                         let timer = DispatchSource.makeTimerSource(queue: self.queue)
                         self.pollDelay = 10
                         timer.schedule(deadline: .now())
                         timer.setEventHandler { [weak self] in self?.drain(token) }
                         self.timer = timer
                         timer.resume()
-                        if let session = self.session, case .userspaceL3(let handle) = session {
-                            self.watchMemoryPressure(token, handle: handle)
-                        }
+                        self.watchMemoryPressure(token, handle: self.tunHandle)
                         self.readPackets(token)
                         completionHandler(nil)
                     }
@@ -95,33 +110,116 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    private func openSplitWireGuard(_ data: Data, node: String) throws -> NEPacketTunnelNetworkSettings {
-        var route = CNSplitRoute()
-        let handle = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-            Array(node.utf8).withUnsafeBufferPointer { name in
-                cn_session_open_with_route(raw.bindMemory(to: UInt8.self).baseAddress, raw.count, name.baseAddress, name.count, &route)
+    private func resolveCnrbPath(
+        for data: Data,
+        format: UInt32,
+        configuredPath: String?,
+        token: UUID
+    ) -> String? {
+        if let configuredPath, !configuredPath.isEmpty,
+           FileManager.default.isReadableFile(atPath: configuredPath) {
+            return configuredPath
+        }
+        let appGroup = (Bundle.main.object(forInfoDictionaryKey: "CNAppGroup") as? String)
+            ?? "group.zone.routeforge.clashnext"
+        let baseDir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup)
+            ?? FileManager.default.temporaryDirectory
+        let targetURL = baseDir.appendingPathComponent("tunnel-\(token.uuidString).cnrb")
+        let destBytes = Array(targetURL.path.utf8)
+        var ruleCount: UInt32 = 0
+        let status = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> UInt32 in
+            let profilePtr = raw.bindMemory(to: UInt8.self).baseAddress
+            return destBytes.withUnsafeBufferPointer { pathBuf in
+                cn_compile_cnrb_file(
+                    format,
+                    profilePtr,
+                    raw.count,
+                    pathBuf.baseAddress,
+                    pathBuf.count,
+                    &ruleCount
+                )
             }
         }
-        guard let handle else { throw Failure.session }
-        session = .splitWireGuard(handle)
-        func address(_ octets: (UInt8, UInt8, UInt8, UInt8)) -> String { "\(octets.0).\(octets.1).\(octets.2).\(octets.3)" }
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: address(route.endpoint))
-        let mask = "255.255.255.255"
-        let ipv4 = NEIPv4Settings(addresses: [address(route.interface_addr)], subnetMasks: [mask])
-        ipv4.includedRoutes = [NEIPv4Route(destinationAddress: address(route.routed_host), subnetMask: mask)]
-        settings.ipv4Settings = ipv4
-        settings.mtu = NSNumber(value: route.mtu)
-        buffer = Array(repeating: 0, count: Int(route.mtu))
-        return settings
+        if status == 0 {
+            compiledCnrbURL = targetURL
+            return targetURL.path
+        }
+        try? FileManager.default.removeItem(at: targetURL)
+        return nil
     }
 
-    private func openUserspaceL3(_ data: Data) throws -> NEPacketTunnelNetworkSettings {
-        let mtu: UInt16 = 1500
-        let handle = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-            cn_tun_open(raw.bindMemory(to: UInt8.self).baseAddress, raw.count, nil, 0, mtu, 0)
+    private func openUserspaceEngine(
+        _ data: Data,
+        config: [String: Any]?,
+        options: [String: NSObject]?,
+        token: UUID
+    ) throws -> NEPacketTunnelNetworkSettings {
+        let mtuNumber = (options?["mtu"] as? NSNumber) ?? (config?["mtu"] as? NSNumber)
+        let mtuInt = mtuNumber?.intValue ?? 1500
+        guard (1280...9000).contains(mtuInt) else {
+            throw Failure.configuration
         }
-        guard handle != 0 else { throw Failure.session }
-        session = .userspaceL3(handle)
+        let mtu = UInt16(mtuInt)
+
+        let sniffNumber = (options?["sniff"] as? NSNumber) ?? (config?["sniff"] as? NSNumber)
+        let sniffInt = sniffNumber?.intValue ?? 1
+        guard sniffInt == 0 || sniffInt == 1 else {
+            throw Failure.configuration
+        }
+        let sniff = UInt8(sniffInt)
+
+        let formatRaw = (config?["format"] as? NSNumber)?.uint32Value ?? CN_FORMAT_CLASH
+        let format = formatRaw <= CN_FORMAT_SINGBOX ? formatRaw : CN_FORMAT_CLASH
+
+        let configuredCnrb = config?["cnrbPath"] as? String
+        let activeCnrbPath = resolveCnrbPath(
+            for: data,
+            format: format,
+            configuredPath: configuredCnrb,
+            token: token
+        )
+
+        let openedHandle: CNTunHandle = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            let profilePtr = raw.bindMemory(to: UInt8.self).baseAddress
+            if let activeCnrbPath {
+                let pathBytes = Array(activeCnrbPath.utf8)
+                let withMmap = pathBytes.withUnsafeBufferPointer { pathBuf in
+                    cn_tun_open_with_protect(
+                        profilePtr,
+                        raw.count,
+                        pathBuf.baseAddress,
+                        pathBuf.count,
+                        mtu,
+                        sniff,
+                        nil,
+                        nil
+                    )
+                }
+                if withMmap != 0 {
+                    return withMmap
+                }
+            }
+            return cn_tun_open_with_protect(
+                profilePtr,
+                raw.count,
+                nil,
+                0,
+                mtu,
+                sniff,
+                nil,
+                nil
+            )
+        }
+
+        guard openedHandle != 0 else {
+            throw Failure.session
+        }
+        if let initialMode = (config?["routingMode"] as? NSNumber)?.uint32Value,
+           initialMode <= CN_MODE_DIRECT {
+            _ = cn_tun_set_mode(openedHandle, initialMode)
+        }
+
+        tunHandle = openedHandle
         buffer = Array(repeating: 0, count: Int(mtu))
 
         // TEST-NET-1 and the IPv6 benchmarking block are outside the default Fake-IP pools
@@ -130,10 +228,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let dns4 = "192.0.2.53"
         let dns6 = "2001:2:0:1::53"
         let ipv4 = NEIPv4Settings(addresses: ["192.0.2.2"], subnetMasks: ["255.255.255.0"])
-        ipv4.includedRoutes = [.default(), NEIPv4Route(destinationAddress: dns4, subnetMask: "255.255.255.255")]
+        ipv4.includedRoutes = [
+            .default(),
+            NEIPv4Route(destinationAddress: dns4, subnetMask: "255.255.255.255")
+        ]
         settings.ipv4Settings = ipv4
         let ipv6 = NEIPv6Settings(addresses: ["2001:2:0:1::2"], networkPrefixLengths: [64])
-        ipv6.includedRoutes = [.default(), NEIPv6Route(destinationAddress: dns6, networkPrefixLength: 128)]
+        ipv6.includedRoutes = [
+            .default(),
+            NEIPv6Route(destinationAddress: dns6, networkPrefixLength: 128)
+        ]
         settings.ipv6Settings = ipv6
         // Rust intercepts port 53 on the TUN. Host routes keep these resolvers on packetFlow.
         let dns = NEDNSSettings(servers: [dns4, dns6])
@@ -143,11 +247,112 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return settings
     }
 
-    private func watchMemoryPressure(_ token: UUID, handle: UInt64) {
+    override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
+        queue.async {
+            guard let completionHandler else { return }
+            let response = self.dispatchIPC(messageData)
+            completionHandler(response)
+        }
+    }
+
+    private func dispatchIPC(_ messageData: Data) -> Data {
+        guard let payload = (try? JSONSerialization.jsonObject(with: messageData)) as? [String: Any],
+              let op = payload["op"] as? String else {
+            return Self.jsonBytes(["status": "error", "error": ["category": "invalid_ipc_request"]])
+        }
+        let handle = tunHandle
+        guard handle != 0 else {
+            return Self.jsonBytes(["status": "error", "error": ["category": "tunnel_not_running"]])
+        }
+
+        switch op {
+        case "snapshot":
+            guard let raw = cn_tun_snapshot_json(handle) else {
+                return Self.jsonBytes(["status": "error", "error": ["category": "snapshot_unavailable"]])
+            }
+            defer { cn_json_free(raw) }
+            return Data(bytes: raw, count: strlen(raw))
+
+        case "set_mode":
+            let parsedMode: UInt32?
+            if let num = payload["mode"] as? NSNumber {
+                parsedMode = num.uint32Value
+            } else if let text = payload["mode"] as? String {
+                switch text.lowercased() {
+                case "rule": parsedMode = CN_MODE_RULE
+                case "global": parsedMode = CN_MODE_GLOBAL
+                case "direct": parsedMode = CN_MODE_DIRECT
+                default: parsedMode = nil
+                }
+            } else {
+                parsedMode = nil
+            }
+            guard let mode = parsedMode else {
+                return Self.jsonBytes(["status": "error", "error": ["category": "invalid_mode"]])
+            }
+            let rc = cn_tun_set_mode(handle, mode)
+            if rc == 0 {
+                return Self.jsonBytes(["status": "ok", "mode": mode])
+            }
+            return Self.jsonBytes(["status": "error", "code": rc, "error": ["category": "set_mode_failed"]])
+
+        case "select_group":
+            guard let group = payload["group"] as? String, !group.isEmpty,
+                  let member = payload["member"] as? String, !member.isEmpty else {
+                return Self.jsonBytes(["status": "error", "error": ["category": "invalid_selection"]])
+            }
+            let rc = Array(group.utf8).withUnsafeBufferPointer { gBuf in
+                Array(member.utf8).withUnsafeBufferPointer { mBuf in
+                    cn_tun_select_group(handle, gBuf.baseAddress, gBuf.count, mBuf.baseAddress, mBuf.count)
+                }
+            }
+            if rc == 0 {
+                return Self.jsonBytes(["status": "ok", "group": group, "member": member])
+            }
+            return Self.jsonBytes(["status": "error", "code": rc, "error": ["category": "select_group_failed"]])
+
+        case "trace":
+            let target = (payload["target"] as? String) ?? ""
+            let port = (payload["port"] as? NSNumber)?.uint16Value ?? 0
+            let udp: UInt8 = (payload["udp"] as? Bool) == true ? 1 : 0
+            let connID = (payload["conn_id"] as? NSNumber)?.uint64Value ?? 0
+            let owned: UnsafeMutablePointer<CChar>? = {
+                if target.isEmpty {
+                    return cn_tun_trace_query_json(handle, nil, 0, port, udp, connID)
+                }
+                return Array(target.utf8).withUnsafeBufferPointer { tBuf in
+                    cn_tun_trace_query_json(handle, tBuf.baseAddress, tBuf.count, port, udp, connID)
+                }
+            }()
+            guard let owned else {
+                return Self.jsonBytes([
+                    "schema_version": 2,
+                    "origin": "live_runtime",
+                    "status": "error",
+                    "error": ["category": "invalid_query"]
+                ])
+            }
+            defer { cn_json_free(owned) }
+            return Data(bytes: owned, count: strlen(owned))
+
+        case "memory_warning":
+            let rc = cn_tun_memory_warning(handle)
+            return Self.jsonBytes(["status": rc == 0 ? "ok" : "error", "code": rc])
+
+        default:
+            return Self.jsonBytes(["status": "error", "error": ["category": "unsupported_op"]])
+        }
+    }
+
+    private static func jsonBytes(_ object: [String: Any]) -> Data {
+        (try? JSONSerialization.data(withJSONObject: object)) ?? Data("{}".utf8)
+    }
+
+    private func watchMemoryPressure(_ token: UUID, handle: CNTunHandle) {
+        guard handle != 0 else { return }
         let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: queue)
         source.setEventHandler { [weak self] in
-            guard let self, self.generation == token else { return }
-            // Cache trimming is best effort. Packet I/O reports transport failures.
+            guard let self, self.generation == token, self.tunHandle == handle else { return }
             _ = cn_tun_memory_warning(handle)
         }
         memoryPressure = source
@@ -158,26 +363,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         packetFlow.readPackets { [weak self] packets, families in
             guard let self else { return }
             self.queue.async {
-                guard self.generation == token, let session = self.session else { return }
+                guard self.generation == token, self.tunHandle != 0 else { return }
+                let handle = self.tunHandle
                 for (data, family) in zip(packets, families) {
+                    let protoFamily = family.int32Value
+                    guard protoFamily == AF_INET || protoFamily == AF_INET6 else { continue }
                     let result = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> PacketResult in
                         let bytes = raw.bindMemory(to: UInt8.self)
-                        switch session {
-                        case .splitWireGuard(let handle):
-                            guard family.int32Value == AF_INET else { return .again }
-                            switch cn_session_send(handle, bytes.baseAddress, bytes.count) {
-                            case 0: return .ok
-                            case 2: return .failed
-                            default: return .again
-                            }
-                        case .userspaceL3(let handle):
-                            guard family.int32Value == AF_INET || family.int32Value == AF_INET6 else { return .again }
-                            return PacketResult(tunStatus: cn_tun_send_packet(handle, bytes.baseAddress, bytes.count))
-                        }
+                        return PacketResult(tunStatus: cn_tun_send_packet(handle, bytes.baseAddress, bytes.count))
                     }
                     switch result {
-                    case .failed: self.fail(); return
-                    case .again: continue  // Drop the packet if the send queue is full.
+                    case .failed:
+                        self.fail()
+                        return
+                    case .again:
+                        continue
                     case .ok:
                         if self.pollDelay > 10 {
                             self.pollDelay = 10
@@ -191,45 +391,43 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func drain(_ token: UUID) {
-        guard generation == token, let session else { return }
+        guard generation == token, tunHandle != 0 else { return }
+        let handle = tunHandle
         var packets = [Data]()
         var families = [NSNumber]()
         for _ in 0..<32 {
             var length = 0
             let result = buffer.withUnsafeMutableBufferPointer { output -> PacketResult in
-                switch session {
-                case .splitWireGuard(let handle):
-                    switch cn_session_recv(handle, output.baseAddress, output.count, &length) {
-                    case 0: return .ok
-                    case 3: return .again
-                    default: return .failed
-                    }
-                case .userspaceL3(let handle):
-                    return PacketResult(tunStatus: cn_tun_recv_packet(handle, output.baseAddress, output.count, &length))
-                }
+                PacketResult(tunStatus: cn_tun_recv_packet(handle, output.baseAddress, output.count, &length))
             }
             if result == .again { break }
-            guard result == .ok, length > 0, length <= buffer.count else { fail(); return }
+            guard result == .ok, length > 0, length <= buffer.count else {
+                fail()
+                return
+            }
             let family: Int32
-            switch session {
-            case .splitWireGuard:
-                family = AF_INET
-            case .userspaceL3:
-                switch buffer[0] >> 4 {
-                case 4: family = AF_INET
-                case 6: family = AF_INET6
-                default: fail(); return
-                }
+            switch buffer[0] >> 4 {
+            case 4: family = AF_INET
+            case 6: family = AF_INET6
+            default:
+                fail()
+                return
             }
             packets.append(Data(buffer.prefix(length)))
             families.append(NSNumber(value: family))
         }
-        if !packets.isEmpty && !packetFlow.writePackets(packets, withProtocols: families) { fail(); return }
+        if !packets.isEmpty && !packetFlow.writePackets(packets, withProtocols: families) {
+            fail()
+            return
+        }
         pollDelay = packets.isEmpty ? min(160, pollDelay * 2) : 10
         timer?.schedule(deadline: .now() + .milliseconds(packets.count == 32 ? 0 : pollDelay))
     }
 
-    private func fail() { closeSession(); cancelTunnelWithError(Failure.packetFlow) }
+    private func fail() {
+        closeSession()
+        cancelTunnelWithError(Failure.packetFlow)
+    }
 
     private func closeSession() {
         generation = UUID()
@@ -237,20 +435,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         timer = nil
         memoryPressure?.cancel()
         memoryPressure = nil
-        if let session {
-            self.session = nil
-            switch session {
-            case .splitWireGuard(let pointer):
-                var handle: OpaquePointer? = pointer
-                _ = cn_session_stop(&handle)
-            case .userspaceL3(var handle):
-                _ = cn_tun_close(&handle)
-            }
+        if tunHandle != 0 {
+            _ = cn_tun_close(&tunHandle)
+        }
+        if let compiledCnrbURL {
+            self.compiledCnrbURL = nil
+            try? FileManager.default.removeItem(at: compiledCnrbURL)
         }
         buffer.removeAll()
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
-        queue.async { self.closeSession(); completionHandler() }
+        queue.async {
+            self.closeSession()
+            completionHandler()
+        }
     }
 }

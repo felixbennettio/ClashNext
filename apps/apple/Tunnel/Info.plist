@@ -8,6 +8,7 @@
 <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
 <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
 <key>CNKeychainGroup</key><string>$(AppIdentifierPrefix)zone.routeforge.clashnext.tunnel</string>
+<key>CNAppGroup</key><string>group.zone.routeforge.clashnext</string>
 <key>NSExtension</key><dict>
 <key>NSExtensionPointIdentifier</key><string>com.apple.networkextension.packet-tunnel</string>
 <key>NSExtensionPrincipalClass</key><string>$(PRODUCT_MODULE_NAME).PacketTunnelProvider</string>

@@ -7,8 +7,9 @@ struct TunnelProfileKeychain: Sendable {
         let reference: Data
     }
 
-    private enum StorageError: Error {
-        case addFailed
+    enum StorageError: Error, Sendable {
+        case missingEntitlement
+        case addFailed(OSStatus)
     }
 
     let accessGroup: String
@@ -21,13 +22,16 @@ struct TunnelProfileKeychain: Sendable {
         attributes[kSecReturnPersistentRef as String] = true
 
         var result: CFTypeRef?
-        guard SecItemAdd(attributes as CFDictionary, &result) == errSecSuccess else {
-            throw StorageError.addFailed
+        let status = SecItemAdd(attributes as CFDictionary, &result)
+        guard status == errSecSuccess else {
+            if status == errSecMissingEntitlement {
+                throw StorageError.missingEntitlement
+            }
+            throw StorageError.addFailed(status)
         }
         guard let reference = result as? Data, !reference.isEmpty else {
-            // This account was created above and has never been passed to Network Extension.
             _ = remove(account: account)
-            throw StorageError.addFailed
+            throw StorageError.addFailed(errSecInternalError)
         }
         return Item(account: account, reference: reference)
     }

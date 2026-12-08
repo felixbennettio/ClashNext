@@ -1,3 +1,4 @@
+import util from '@ohos.util';
 import fs from '@ohos.file.fs';
 import Want from '@ohos.app.ability.Want';
 
@@ -30,8 +31,8 @@ export function replaceFile(path: string, data: ArrayBuffer | string): void {
   try {
     const file = fs.openSync(temp, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
     try {
-      const expected = typeof data === 'string' ? data.length : data.byteLength; // event text is ASCII
-      if (fs.writeSync(file.fd, data) !== expected) {
+      const bytes = typeof data === 'string' ? new util.TextEncoder().encodeInto(data).buffer : data;
+      if (fs.writeSync(file.fd, bytes) !== bytes.byteLength) {
         throw new Error('Incomplete private file write.');
       }
     } finally {

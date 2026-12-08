@@ -1,6 +1,8 @@
 import common from '@ohos.app.ability.common';
 import ConfigurationConstant from '@ohos.app.ability.ConfigurationConstant';
 import picker from '@ohos.file.picker';
+import util from '@ohos.util';
+import { COMMAND, Command, ConnectionRow, fresh, Group, LIVE, MAX_AGE, Member, View } from '../Live';
 import fs from '@ohos.file.fs';
 import vpnExtension from '@ohos.net.vpnExtension';
 import core from 'libclashnext.so';
@@ -32,6 +34,14 @@ struct Index {
   @State decision: string = '';
   @State observation: string = '';
   @State request: string = '';
+  @State view: View | null = null;
+  @State query: string = '';
+  @State sortRtt: boolean = false;
+  @State pending: string = '';
+  @State reply: string = '';
+  @State inspecting: number = 0;
+  private issued: number = 0;
+  private timer: number = -1;
   private profile?: ArrayBuffer;
   private context: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
 
@@ -46,6 +56,20 @@ struct Index {
       this.feedback = '无法读取上次保存的配置，请重新导入。';
     }
     this.refresh();
+  }
+
+  onPageShow(): void {
+    this.refresh();
+    clearInterval(this.timer);
+    this.timer = setInterval(() => this.refresh(), 1500);
+  }
+
+  onPageHide(): void {
+    clearInterval(this.timer);
+  }
+
+  aboutToDisappear(): void {
+    clearInterval(this.timer);
   }
 
   private accept(data: ArrayBuffer, save: boolean): void {
@@ -79,10 +103,60 @@ struct Index {
 
   private refresh(): void {
     try {
+      const view = JSON.parse(fs.readTextSync(this.context.cacheDir + LIVE)) as View;
+      if (!fresh(view.sampled, Date.now())) throw new Error('Expired snapshot');
+      if (this.view?.session !== view.session) {
+        this.pending = '';
+        this.reply = '';
+        this.inspecting = 0;
+      }
+      if (this.pending && view.replyId === this.pending) {
+        this.pending = '';
+        this.reply = view.reply;
+      } else if (this.pending && Date.now() - this.issued > MAX_AGE) {
+        this.pending = '';
+        this.reply = '请求超时，请重试。';
+      }
+      this.view = view;
+    } catch (_) {
+      this.view = null;
+      this.pending = '';
+      this.reply = '';
+      this.inspecting = 0;
+    }
+    try {
       this.observation = fs.readTextSync(this.context.cacheDir + OBSERVATION);
     } catch (_) {
       this.observation = '尚无可读取的扩展观测记录。';
     }
+  }
+
+  private send(op: string, group: string, member: string, connection: number): void {
+    const session = this.view?.session;
+    this.refresh();
+    if (!session || this.view?.session !== session || this.pending) return;
+    const cmd: Command = { session: session, id: util.generateRandomUUID(), issued: Date.now(),
+      op: op, group: group, member: member, connection: connection };
+    this.inspecting = connection;
+    try {
+      replaceFile(this.context.cacheDir + COMMAND, JSON.stringify(cmd));
+      this.pending = cmd.id;
+      this.issued = cmd.issued;
+      this.reply = '等待扩展响应…';
+    } catch (_) {
+      this.reply = '无法提交请求。';
+    }
+  }
+
+  private members(group: Group): Member[] {
+    const q = this.query.trim().toLowerCase();
+    const rows = group.members.filter((m: Member) => m.name.toLowerCase().includes(q) || group.name.toLowerCase().includes(q));
+    if (this.sortRtt) rows.sort((a: Member, b: Member) => (a.probe ?? Number.MAX_VALUE) - (b.probe ?? Number.MAX_VALUE));
+    return rows;
+  }
+
+  private latency(value: number | null): string {
+    return value === null ? '—' : `${value} ms`;
   }
 
   private async changeVpn(start: boolean): Promise<void> {
@@ -152,6 +226,78 @@ struct Index {
   }
 
   @Builder
+  strategy() {
+    Column({ space: 12 }) {
+      if (this.view) {
+        Row({ space: 8 }) {
+          TextInput({ placeholder: '搜索策略组或节点', text: this.query }).layoutWeight(1)
+            .onChange((value: string) => { this.query = value; })
+          Button(this.sortRtt ? '延迟顺序' : '配置顺序').onClick(() => { this.sortRtt = !this.sortRtt; })
+        }
+        this.detail(`当前模式 · ${this.view.mode}`)
+        if (!this.inspecting && this.reply) { this.detail(this.reply) }
+        if (this.view.groups.length === 0) { this.detail('运行时没有策略组。') }
+        ForEach(this.view.groups, (g: Group) => {
+          if (this.members(g).length > 0) {
+            Column({ space: 8 }) {
+              this.heading(g.name)
+              this.detail(`${g.kind} · 当前 ${g.now}`)
+              ForEach(this.members(g), (m: Member) => {
+                Row({ space: 8 }) {
+                  Column({ space: 4 }) {
+                    Text(m.name).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+                    this.detail(`${m.protocol || '策略成员'} · RTT ${this.latency(m.probe)}`)
+                    this.detail(`握手 ${this.latency(m.handshake)} · EWMA ${this.latency(m.ewma)}`)
+                  }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+                  if (m.name === g.now) {
+                    Text('已选').fontColor($r('app.color.accent'))
+                  } else if (g.kind === 'select') {
+                    Button('选择').enabled(!this.pending).onClick(() => this.send('select', g.name, m.name, 0))
+                  }
+                }.width('100%').padding(10).backgroundColor($r('app.color.tint')).borderRadius(12)
+              })
+            }.alignItems(HorizontalAlign.Start).card()
+          }
+        })
+      } else {
+        this.heading('暂无实时策略')
+        this.detail(this.imported ? this.summary : '请先导入本地配置。')
+        this.detail('连接 VPN 后可查看并切换运行时策略。')
+      }
+    }.width('100%').padding(16).alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  connections() {
+    Column({ space: 12 }) {
+      if (this.view) {
+        this.heading(`活动连接 · ${this.view.connections.length}`)
+        this.detail('已有连接沿用建立时出口。')
+        if (this.view.connections.length === 0) { this.detail('当前没有活动连接。') }
+        if (this.inspecting && this.reply) {
+          Column({ space: 8 }) {
+            this.heading(`路由详情 · #${this.inspecting}`)
+            this.detail(this.reply)
+          }.alignItems(HorizontalAlign.Start).card()
+        }
+        ForEach(this.view.connections, (c: ConnectionRow) => {
+          Column({ space: 8 }) {
+            this.heading(`${c.host || c.destination_ip || '未知目标'}:${c.destination_port}`)
+            this.detail(`#${c.id} · ${c.network} · ${c.rule || '规则未知'}`)
+            this.detail(`连接链 · ${c.chains.join(' ← ') || '—'}`)
+            this.detail(`节点出口观测 · ${c.exit}`)
+            this.detail(`↑ ${c.upload} B   ↓ ${c.download} B`)
+            Button('查看建立时路由').enabled(!this.pending).onClick(() => this.send('trace', '', '', c.id))
+          }.alignItems(HorizontalAlign.Start).card()
+        })
+      } else {
+        this.heading('暂无实时连接数据')
+        this.detail('尚未收到有效的 VPN 扩展采样。')
+      }
+    }.width('100%').padding(16).alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
   themeOption(label: string, mode: string) {
     Button(label).layoutWeight(1).fontSize(14)
       .backgroundColor(this.appearance === mode ? $r('app.color.accent') : $r('app.color.tint'))
@@ -186,24 +332,10 @@ struct Index {
           }.align(Alignment.Top)
         }.tabBar('首页')
         TabContent() {
-          Scroll() {
-            Column({ space: 12 }) {
-              this.heading('本地策略概览')
-              this.detail(this.imported ? this.summary : '导入配置后可查看规则、策略组和节点数量。')
-              this.detail('节点切换和延迟测速尚未接入。可在「更多」模拟目标地址的路由。')
-            }.alignItems(HorizontalAlign.Start).card().margin(16)
-          }.align(Alignment.Top).padding({ left: 16, right: 16 })
+          Scroll() { this.strategy() }.align(Alignment.Top)
         }.tabBar('策略')
         TabContent() {
-          Scroll() {
-            Column({ space: 12 }) {
-              Column({ space: 8 }) {
-                this.heading('连接明细')
-                this.detail('扩展目前仅提供隧道汇总采样，逐条连接与出口地址尚不可用。')
-              }.alignItems(HorizontalAlign.Start).card()
-              this.sampleCard()
-            }.width('100%').padding(16)
-          }.align(Alignment.Top)
+          Scroll() { this.connections() }.align(Alignment.Top)
         }.tabBar('连接')
         TabContent() {
           Scroll() {
@@ -247,7 +379,7 @@ struct Index {
         }.tabBar('更多')
       }.layoutWeight(1).barBackgroundColor($r('app.color.surface')).onChange((index: number) => {
         this.active = index;
-        if (index === 0 || index === 2) {
+        if (index <= 2) {
           this.refresh();
         }
       })

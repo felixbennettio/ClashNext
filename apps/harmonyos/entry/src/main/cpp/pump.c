@@ -86,6 +86,21 @@ char *pump_snapshot(void) {
     return json;
 }
 
+bool pump_select(const char *group, size_t glen, const char *member, size_t mlen) {
+    pthread_mutex_lock(&lifecycle);
+    bool ok = atomic_load(&running) && cn_tun_select_group(session, (const uint8_t *)group, glen,
+                                                           (const uint8_t *)member, mlen) == 0;
+    pthread_mutex_unlock(&lifecycle);
+    return ok;
+}
+
+char *pump_trace(uint64_t id) {
+    pthread_mutex_lock(&lifecycle);
+    char *json = atomic_load(&running) ? cn_tun_trace_json(session, NULL, 0, 0, id) : NULL;
+    pthread_mutex_unlock(&lifecycle);
+    return json;
+}
+
 void pump_stop(void) {
     pthread_mutex_lock(&lifecycle);
     if (session) {

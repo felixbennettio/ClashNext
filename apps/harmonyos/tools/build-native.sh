@@ -33,7 +33,7 @@ grep -Eq 'Class: +ELF64$' "$out/elf.txt"
 grep -Eq 'Type: +DYN ' "$out/elf.txt"
 nm -D --defined-only --format=just-symbols "$so" > "$out/exports.txt"
 for symbol in RegisterClashNext cn_profile_inspect_json cn_profile_trace_json cn_json_free \
-    cn_tun_open cn_tun_send_packet cn_tun_recv_packet cn_tun_snapshot_json cn_tun_close; do
+    cn_tun_open cn_tun_send_packet cn_tun_recv_packet cn_tun_snapshot_json cn_tun_select_group cn_tun_trace_json cn_tun_close; do
   grep -Fx "$symbol" "$out/exports.txt"
 done
 readelf -dW "$so" | grep -F '[libace_napi.z.so]'

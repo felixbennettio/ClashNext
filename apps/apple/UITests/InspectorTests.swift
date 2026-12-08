@@ -67,11 +67,11 @@ final class InspectorTests: XCTestCase {
         XCTAssertEqual(modeReadout.label, "MODE: RULE")
 
         // 5. Navigate to Route Trace and evaluate `api.anthropic.com` against the live runtime.
-        let traceTab = app.tabBars.buttons["Trace"]
+        let traceTab = app.tabBars.buttons["更多"]
         if traceTab.exists {
             traceTab.tap()
         } else {
-            let sidebarTrace = app.buttons["Route Trace"].firstMatch
+            let sidebarTrace = app.buttons["高级功能"].firstMatch
             if sidebarTrace.exists {
                 sidebarTrace.tap()
             }
@@ -93,11 +93,11 @@ final class InspectorTests: XCTestCase {
         capture("Live-route-trace", app: app)
 
         // 6. Verify Policy Groups plane renders live groups from Contract v2 snapshot.
-        let groupsTab = app.tabBars.buttons["Groups"]
+        let groupsTab = app.tabBars.buttons["策略"]
         if groupsTab.exists {
             groupsTab.tap()
         } else {
-            let sidebarOverview = app.buttons["Overview & Groups"].firstMatch
+            let sidebarOverview = app.buttons["策略"].firstMatch
             if sidebarOverview.exists {
                 sidebarOverview.tap()
             }

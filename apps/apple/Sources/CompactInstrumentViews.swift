@@ -17,14 +17,17 @@ struct CompactPhoneInstrumentView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let palette = InstrumentPalette(isDark: colorScheme == .dark)
         TabView(selection: $store.selectedCompactTab) {
             page("首页", symbol: "house", tab: 0) {
-                compactSignalCard(palette: palette)
+                CoreStatusCard(store: store)
+                ThroughputCard(store: store)
+                RoutingModeSelectorStrip(store: store)
+                TakeoverControlPlaneView(store: store)
+                Button { store.selectedCompactTab = 3 } label: {
+                    Label(store.currentProfile?.sourceName ?? "配置来源", systemImage: "folder")
+                }
                 StatusBannersView(store: store)
                 PendingDiffBannerView(store: store)
-                ProfileControlPlaneView(store: store, onOpenProfile: onOpenProfile)
-                TakeoverControlPlaneView(store: store)
                 RuntimeSummaryCard(store: store)
             }
             page("策略", symbol: "slider.horizontal.3", tab: 1) {
@@ -59,34 +62,6 @@ struct CompactPhoneInstrumentView: View {
         }
         .tabItem { Label(title, systemImage: symbol) }
         .tag(tab)
-    }
-
-    @ViewBuilder
-    private func compactSignalCard(palette: InstrumentPalette) -> some View {
-        InstrumentPlane {
-            HStack {
-                SignalFlowThreeStageStrip(store: store)
-                Spacer()
-            }
-            HStack {
-                RoutingModeSelectorStrip(store: store)
-                Spacer()
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text("▲ \(InstrumentFormat.rate(store.snapshot?.traffic.up_bps))")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(InstrumentPalette.healthy)
-                    Text("▼ \(InstrumentFormat.rate(store.snapshot?.traffic.down_bps))")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(InstrumentPalette.focus)
-                }
-            }
-            SignalWaveformView(
-                samples: store.snapshot?.traffic.history ?? [],
-                filterPeaksOnly: store.peakWaveformOnly
-            )
-        }
     }
 }
 

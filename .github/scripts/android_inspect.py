@@ -49,8 +49,13 @@ def wait(predicate, description, scroll=False):
         for node in nodes:
             if predicate(node):
                 return node
-        if scroll and nodes:
-            adb('shell', 'input', 'swipe', '510', '1850', '510', '850', '300')
+        if scroll:
+            pane = next((n for n in nodes if n.get('package') == PACKAGE and n.get('scrollable') == 'true'), None)
+            if pane is not None:
+                left, top, right, bottom = map(int, re.findall(r'\d+', pane.get('bounds')))
+                x = str((left + right) // 2)
+                inset = (bottom - top) // 5
+                adb('shell', 'input', 'swipe', x, str(bottom - inset), x, str(top + inset), '350')
         time.sleep(.3)
     raise RuntimeError('Missing ' + description)
 

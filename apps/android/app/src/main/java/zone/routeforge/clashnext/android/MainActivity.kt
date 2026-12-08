@@ -279,7 +279,7 @@ private enum class Page(val label: String, val path: String) {
                 if (group.field("kind") == "select") {
                     var expanded by remember(key) { mutableStateOf(false) }
                     Box {
-                        OutlinedButton({ expanded = true }) { Text("切换成员") }
+                        OutlinedButton({ expanded = true }) { Text("切换 $key 的成员") }
                         DropdownMenu(expanded, { expanded = false }) { group.getJSONArray("all").strings().forEach { member ->
                             DropdownMenuItem(text = { Text(member) }, onClick = { expanded = false; command(Command.Select(key, member)) })
                         } }

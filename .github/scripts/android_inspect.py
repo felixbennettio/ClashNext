@@ -105,7 +105,7 @@ def consent_button(text):
     return wait(lambda n: 'vpndialogs' in n.get('package', '') and label(n).lower() == text, 'VPN system ' + text)
 
 
-def roundtrip():
+def roundtrip(observe=True):
     with socket.socket() as server:
         server.bind(('127.0.0.1', 0))
         server.listen(1)
@@ -117,7 +117,15 @@ def roundtrip():
             try:
                 client.stdin.write(b'cn-tun\n')
                 client.stdin.flush()
-                peer, _ = server.accept()
+                try:
+                    peer, _ = server.accept()
+                except TimeoutError:
+                    print('VPN trace expected:', observe, 'probe exit:', client.poll(), flush=True)
+                    if client.poll() is not None:
+                        print('Probe output:', client.stdout.read(4096), flush=True)
+                    for args in [('ip', '-s', 'link', 'show'), ('ss', '-nt')]:
+                        subprocess.run(['adb', '-e', 'shell', *args], timeout=10)
+                    raise
                 with peer, peer.makefile('rb') as reader:
                     peer.settimeout(20)
                     if reader.readline(128) != b'cn-tun\n':
@@ -129,9 +137,10 @@ def roundtrip():
                     client.stdin.flush()
                     if reader.readline(128) != b'received\n':
                         raise RuntimeError('Missing device acknowledgement')
-                    tap(app('10.0.2.2:' + port, scroll=True))
-                    app('Observed trace', scroll=True)
-                    app('Action · direct')
+                    if observe:
+                        tap(app('10.0.2.2:' + port, scroll=True))
+                        app('Observed trace', scroll=True)
+                        app('Action · direct')
                     peer.sendall(b'done\n')
                 out, _ = client.communicate(timeout=15)
                 if client.returncode or out != b'done\n':

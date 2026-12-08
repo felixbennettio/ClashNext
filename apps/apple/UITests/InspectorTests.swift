@@ -22,7 +22,16 @@ final class InspectorTests: XCTestCase {
     }
 
     @MainActor
-    func testInstrumentWorkbenchDocumentPickerSampleRuntimeAndLiveTrace() {
+    private func selectTab(_ title: String, in app: XCUIApplication) throws {
+        // Regular-width iPad tabs can be exposed outside XCUIElementTypeTabBar.
+        let tab = try XCTUnwrap(app.descendants(matching: .any).matching(identifier: title)
+            .allElementsBoundByIndex.first(where: { $0.isHittable }),
+            "Missing tab \(title)\n\(app.debugDescription)")
+        tab.tap()
+    }
+
+    @MainActor
+    func testInstrumentWorkbenchDocumentPickerSampleRuntimeAndLiveTrace() throws {
         let app = XCUIApplication()
         app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launch()
@@ -33,7 +42,11 @@ final class InspectorTests: XCTestCase {
         tapMakingVisible(openProfile, in: app)
 
         let cancelButton = app.buttons["Cancel"].firstMatch
-        XCTAssertTrue(cancelButton.waitForExistence(timeout: 15))
+        guard cancelButton.waitForExistence(timeout: 15) else {
+            XCTFail("Missing document picker Cancel button\n\(app.debugDescription)")
+            return
+        }
+        capture("Document-picker", app: app)
         cancelButton.tap()
         XCTAssertTrue(openProfile.waitForExistence(timeout: 10))
 
@@ -67,15 +80,7 @@ final class InspectorTests: XCTestCase {
         XCTAssertEqual(modeReadout.label, "MODE: RULE")
 
         // 5. Navigate to Route Trace and evaluate `api.anthropic.com` against the live runtime.
-        let traceTab = app.tabBars.buttons["更多"]
-        if traceTab.exists {
-            traceTab.tap()
-        } else {
-            let sidebarTrace = app.buttons["高级功能"].firstMatch
-            if sidebarTrace.exists {
-                sidebarTrace.tap()
-            }
-        }
+        try selectTab("更多", in: app)
 
         let runTrace = app.buttons["run-trace-button"].firstMatch
         XCTAssertTrue(runTrace.waitForExistence(timeout: 10))
@@ -93,15 +98,7 @@ final class InspectorTests: XCTestCase {
         capture("Live-route-trace", app: app)
 
         // 6. Verify Policy Groups plane renders live groups from Contract v2 snapshot.
-        let groupsTab = app.tabBars.buttons["策略"]
-        if groupsTab.exists {
-            groupsTab.tap()
-        } else {
-            let sidebarOverview = app.buttons["策略"].firstMatch
-            if sidebarOverview.exists {
-                sidebarOverview.tap()
-            }
-        }
+        try selectTab("策略", in: app)
         XCTAssertTrue(app.staticTexts["Primary"].firstMatch.waitForExistence(timeout: 10))
     }
 }

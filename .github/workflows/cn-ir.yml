@@ -74,6 +74,7 @@ jobs:
             ext="$app/PlugIns/Tunnel-iOS.appex/Info.plist"
           fi
           host_id=$(plutil -extract CFBundleIdentifier raw "$info")
+          test "$host_id" = io.routeforge.clashnext
           test "$(plutil -extract CFBundleIdentifier raw "$ext")" = "$host_id.tunnel"
           test "$(plutil -extract NSExtension.NSExtensionPointIdentifier raw "$ext")" = com.apple.networkextension.packet-tunnel
           test "$(plutil -extract NSExtension.NSExtensionPrincipalClass raw "$ext")" = CNPacketTunnel.PacketTunnelProvider
@@ -120,7 +121,7 @@ jobs:
             xcrun xcresulttool export attachments --path "$RUNNER_TEMP/$family.xcresult" --output-path "$RUNNER_TEMP/screens/$family"
             for theme in light dark; do
               xcrun simctl ui "$device" appearance "$theme"
-              xcrun simctl launch --terminate-running-process "$device" zone.routeforge.clashnext.ios --load-sample --start-local-runtime
+              xcrun simctl launch --terminate-running-process "$device" io.routeforge.clashnext --load-sample --start-local-runtime
               sleep 2
               xcrun simctl io "$device" screenshot "$RUNNER_TEMP/screens/$family/$theme.png"
             done

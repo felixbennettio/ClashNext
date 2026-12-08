@@ -31,14 +31,10 @@ from cryptography.x509.oid import NameOID
 ASC_BASE_URL = "https://api.appstoreconnect.apple.com/v1"
 APP_GROUP_ID = "group.zone.routeforge.clashnext"
 
-MACOS_BUNDLES = [
-    ("zone.routeforge.clashnext.macos", "ClashNext macOS", "MAC_OS"),
-    ("zone.routeforge.clashnext.macos.tunnel", "ClashNext macOS Tunnel", "MAC_OS"),
-]
-
-IOS_BUNDLES = [
-    ("zone.routeforge.clashnext.ios", "ClashNext iOS", "IOS"),
-    ("zone.routeforge.clashnext.ios.tunnel", "ClashNext iOS Tunnel", "IOS"),
+HOST_ID = "io.routeforge.clashnext"
+APPLE_BUNDLES = [
+    (HOST_ID, "Clash Next", "UNIVERSAL"),
+    (f"{HOST_ID}.tunnel", "Clash Next Packet Tunnel", "UNIVERSAL"),
 ]
 
 
@@ -316,7 +312,7 @@ def cmd_provision_macos(args: argparse.Namespace) -> int:
     token = mint_asc_jwt(args.issuer_id, args.key_id, pathlib.Path(args.p8_path))
     client = AscClient(token)
 
-    ensure_bundle_ids(client, MACOS_BUNDLES)
+    ensure_bundle_ids(client, APPLE_BUNDLES)
 
     existing_hash = find_codesign_identity(keychain, "Developer ID Application:")
     if existing_hash:
@@ -362,7 +358,14 @@ def cmd_provision_ios(args: argparse.Namespace) -> int:
     token = mint_asc_jwt(args.issuer_id, args.key_id, pathlib.Path(args.p8_path))
     client = AscClient(token)
 
-    bundle_map = ensure_bundle_ids(client, IOS_BUNDLES)
+    query = urllib.parse.urlencode({"filter[bundleId]": HOST_ID})
+    _, records = client.request("GET", f"/apps?{query}")
+    matches = [app for app in records["data"] if app["attributes"]["bundleId"] == HOST_ID]
+    if len(matches) != 1:
+        raise RuntimeError(f"Expected one accessible App Store Connect app for {HOST_ID}")
+    print(f"Using existing App Store Connect app {matches[0]['id']} for {HOST_ID}", flush=True)
+
+    bundle_map = ensure_bundle_ids(client, APPLE_BUNDLES)
     csr_content = generate_key_and_csr(temp_dir, keychain)
 
     status, resp = client.request(
@@ -398,7 +401,7 @@ def cmd_provision_ios(args: argparse.Namespace) -> int:
     profiles_dir.mkdir(parents=True, exist_ok=True)
     installed_manifest = temp_dir / "installed_profiles.txt"
 
-    for identifier, _, _ in IOS_BUNDLES:
+    for identifier, _, _ in APPLE_BUNDLES:
         bundle_id_res = bundle_map[identifier]
         prof_name = f"ClashNext CI {identifier}"
         p_status, p_resp = client.request(

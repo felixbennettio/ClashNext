@@ -87,35 +87,49 @@ jobs:
           installed="$HOME/Applications/ClashNext-macOS.app"
           mkdir -p "$HOME/Applications"
           ditto "$APP" "$installed"
+          codesign --force --sign - "$installed/Contents/PlugIns/Tunnel-macOS.appex"
           codesign --force --sign - "$installed"
-          "$installed/Contents/MacOS/ClashNext-macOS" & pid=$!
-          sleep 3
-          kill -0 "$pid"
-          window=$(swift .github/scripts/app-window.swift "$pid")
-          screencapture -x -o -l "$window" "$RUNNER_TEMP/macos-inspector.png"
-          kill "$pid"
+          mkdir -p "$RUNNER_TEMP/macos-screens"
+          for theme in Light Dark; do
+            for page in home policy connections profiles advanced settings; do
+              "$installed/Contents/MacOS/ClashNext-macOS" -AppleInterfaceStyle "$theme" --load-sample --start-local-runtime --review-page "$page" & pid=$!
+              trap 'kill "$pid" 2>/dev/null || true' EXIT
+              window=$(swift .github/scripts/app-window.swift "$pid")
+              screencapture -x -o -l "$window" "$RUNNER_TEMP/macos-screens/$page-$theme.png"
+              test -s "$RUNNER_TEMP/macos-screens/$page-$theme.png"
+              kill "$pid"
+              wait "$pid" || true
+              trap - EXIT
+            done
+          done
       - uses: actions/upload-artifact@v4
         if: matrix.target == 'aarch64-apple-darwin'
         with:
           name: macos-inspector
-          path: ${{ runner.temp }}/macos-inspector.png
+          path: ${{ runner.temp }}/macos-screens/
           if-no-files-found: error
           retention-days: 7
       - name: Launch iOS app in simulator
         if: matrix.target == 'aarch64-apple-ios-sim'
         run: |
-          device=$(xcrun simctl list devices available -j | jq -er '[.devices | to_entries[] | select(.key | contains(".iOS-")) | .value[] | select(.name | startswith("iPhone"))][0].udid')
-          xcrun simctl bootstatus "$device" -b
-          xcrun simctl install "$device" "$APP"
-          xcrun simctl launch "$device" zone.routeforge.clashnext.ios
-          xcodebuild -project apps/apple/ClashNext.xcodeproj -scheme ClashNext-iOS -destination "id=$device" -derivedDataPath "$RUNNER_TEMP/derived" -parallel-testing-enabled NO ARCHS=arm64 CODE_SIGNING_ALLOWED=NO CN_RUST_LIB_DIR="$PWD/target/aarch64-apple-ios-sim/debug" test
-          xcrun simctl launch --terminate-running-process "$device" zone.routeforge.clashnext.ios
-          sleep 2
-          xcrun simctl io "$device" screenshot "$RUNNER_TEMP/inspector-home.png"
+          mkdir -p "$RUNNER_TEMP/screens"
+          for family in iPhone iPad; do
+            device=$(xcrun simctl list devices available -j | jq -er --arg family "$family" '[.devices | to_entries[] | select(.key | contains(".iOS-")) | .value[] | select(.name | startswith($family))][0].udid')
+            xcrun simctl bootstatus "$device" -b
+            xcodebuild -project apps/apple/ClashNext.xcodeproj -scheme ClashNext-iOS -destination "id=$device" -derivedDataPath "$RUNNER_TEMP/derived" -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/$family.xcresult" ARCHS=arm64 CODE_SIGNING_ALLOWED=NO CN_RUST_LIB_DIR="$PWD/target/aarch64-apple-ios-sim/debug" test
+            xcrun xcresulttool export attachments --path "$RUNNER_TEMP/$family.xcresult" --output-path "$RUNNER_TEMP/screens/$family"
+            for theme in light dark; do
+              xcrun simctl ui "$device" appearance "$theme"
+              xcrun simctl launch --terminate-running-process "$device" zone.routeforge.clashnext.ios --load-sample --start-local-runtime
+              sleep 2
+              xcrun simctl io "$device" screenshot "$RUNNER_TEMP/screens/$family/$theme.png"
+            done
+            xcrun simctl shutdown "$device"
+          done
       - uses: actions/upload-artifact@v4
         if: matrix.target == 'aarch64-apple-ios-sim'
         with:
           name: ios-inspector-home
-          path: ${{ runner.temp }}/inspector-home.png
+          path: ${{ runner.temp }}/screens
           if-no-files-found: error
           retention-days: 7

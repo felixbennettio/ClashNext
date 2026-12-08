@@ -1,8 +1,10 @@
 # ClashNext for Linux
 
-The iced application runs a loopback HTTP/SOCKS proxy in the window process. Start `./clashnext-linux` and point your proxy client at the address on **Status**. The bundled policy rejects traffic until you choose another member or load a profile. `--profile PATH` reads Clash YAML, Surge `.conf`, or sing-box `.json`. `--listen 127.0.0.1:PORT` selects a fixed port. `--dark` opens the dark instrument theme.
+The iced window runs its own loopback HTTP/SOCKS listener. 首页 shows the bound address, real traffic history, the compiled CNRB image size and the most recent observed node exit. Stop closes this listener and its sessions. Start reuses the port. The bundled policy rejects traffic until you select a different member or apply a profile. Use `--listen 127.0.0.1:PORT` or `--profile PATH` to change the startup listener or profile.
 
-**Routing** switches Rule, Global, and Direct mode and selects policy group members. Enter an HTTP(S) URL and press **Measure** on a node to collect its local handshake and end-to-end timings. EWMA comes from runtime samples. Supply an optional exit URL returning an IP address or supported IP JSON to observe the exit through the selected node. Missing measurements stay unmeasured. **Connections** traces the current policy for a target or the recorded route of an active session. **Profile** checks a file and optional target offline through `cn-client`. **Apply to window** explicitly replaces this session’s policy.
+策略 selects the routing mode and policy group, searches nodes and sorts measured latency. Enter an HTTP(S) probe URL to collect handshake and end-to-end timings. An optional exit observation endpoint can supply IP and ASN. 连接 displays live sessions and their recorded routes. 配置 previews a Clash YAML, Surge `.conf` or sing-box `.json` against the active profile using the v2 diff. Apply loads exactly the previewed bytes. 高级功能 traces current policy and inspects the DNS/Fake-IP pool. 设置 controls appearance and the separate systemd user service.
+
+The default appearance follows the desktop portal via `gdbus` and falls back to light when unavailable. Select light or dark in 设置, or launch with `--dark`. The native tray uses Ayatana StatusNotifierItem via the distribution’s `/usr/bin/python3`, PyGObject and GTK 3. On Ubuntu install `python3-gi gir1.2-ayatanaappindicator3-0.1 fonts-noto-cjk libglib2.0-bin`. KDE Plasma supplies a tray host. GNOME needs the AppIndicator extension enabled. Tray commands restore the window, open any of the six pages, switch modes, control the user service or quit. Closing the window exits the application. Headless mode starts neither GTK nor iced.
 
 ## Install the headless user service
 
@@ -18,7 +20,7 @@ systemctl --user enable --now clashnext.service
 systemctl --user status clashnext.service
 ```
 
-The unit starts `--headless` on `127.0.0.1:7890` and reads the user’s `clashnext/profile.yaml`. Its journal entry records the mode and listener from the startup v2 snapshot. SIGTERM closes the listener and sessions. Open **User service** for its last queried systemd state and Start, Stop, or Refresh. The dashboard measures the separate in-process listener. For service logs use `journalctl --user -u clashnext.service`. To remove it from login startup, run `systemctl --user disable --now clashnext.service`.
+The unit starts `--headless` on `127.0.0.1:7890` and reads the user’s `clashnext/profile.yaml`. Its journal entry records the mode and listener from the startup v2 snapshot. SIGTERM closes the listener and sessions. 设置 shows the queried systemd state with Start, Stop, and Refresh controls. For service logs use `journalctl --user -u clashnext.service`. To remove it from login startup, run `systemctl --user disable --now clashnext.service`.
 
 ## Build and verify a package
 

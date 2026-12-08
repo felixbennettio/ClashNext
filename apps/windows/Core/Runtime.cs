@@ -17,7 +17,7 @@ public sealed class Runtime : IDisposable
     public bool Running => process is { HasExited: false } && controller != null;
     public string? Listener { get; private set; }
 
-    public async Task Start(string profile, bool sandbox = false)
+    public async Task Start(string profile, bool sandbox = false, int port = 0, string? ruleStore = null)
     {
         if (process != null) throw new InvalidOperationException();
         string format = Path.GetExtension(profile).ToLowerInvariant() switch
@@ -32,8 +32,9 @@ public sealed class Runtime : IDisposable
             RedirectStandardOutput = true, RedirectStandardError = true
         };
         foreach (string arg in new[] { "proxy", "serve", "--profile", Path.GetFullPath(profile), "--format", format,
-            "--listen", "127.0.0.1:0", "--http-controller", "127.0.0.1:0", "--controller-secret", token })
+            "--listen", $"127.0.0.1:{port}", "--http-controller", "127.0.0.1:0", "--controller-secret", token })
             start.ArgumentList.Add(arg);
+        if (ruleStore != null) { start.ArgumentList.Add("--rule-state-dir"); start.ArgumentList.Add(ruleStore); }
         if (sandbox) start.ArgumentList.Add("--sandbox-loopback");
         try
         {
@@ -77,6 +78,12 @@ public sealed class Runtime : IDisposable
     {
         if (host.Length > 255 || Uri.CheckHostName(host) == UriHostNameType.Unknown) throw new ArgumentException();
         return Live("v2/trace?target=" + Uri.EscapeDataString(host));
+    }
+    public async Task Probe(string node)
+    {
+        if (!Running) throw new InvalidOperationException();
+        using var result = await controller!.GetAsync("proxies/" + Uri.EscapeDataString(node) + "/delay?timeout=2500");
+        result.EnsureSuccessStatusCode();
     }
     public Task Mode(string mode) => Set(HttpMethod.Patch, "configs", new { mode });
     public Task Select(string group, string member) => Set(HttpMethod.Put, "proxies/" + Uri.EscapeDataString(group), new { name = member });

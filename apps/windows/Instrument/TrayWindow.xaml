@@ -1,6 +1,36 @@
-<Window x:Class="ClashNext.Instrument.TrayWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="ClashNext · Quick controls">
-  <Grid x:Name="Surface" Background="{ThemeResource CanvasBrush}" Padding="12"><Border Style="{StaticResource Module}"><StackPanel Spacing="8">
-    <TextBlock Text="ClashNext" FontSize="22" FontWeight="SemiBold"/><TextBlock x:Name="Reading" Style="{StaticResource Reading}"/>
-    <Button x:Name="RuntimeButton" Click="Toggle"/><Button x:Name="ProxyButton" Click="SystemToggle"/><Button Content="Open console" Click="OpenConsole"/>
-  </StackPanel></Border></Grid>
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" x:Class="ClashNext.Instrument.TrayWindow" Title="ClashNext · 快捷控制">
+  <Grid x:Name="Surface" Background="{ThemeResource CanvasBrush}" Padding="12">
+    <ScrollViewer>
+      <Border Style="{StaticResource Module}">
+        <StackPanel Spacing="8">
+          <TextBlock x:Name="Brand" Text="ClashNext" FontSize="22" FontWeight="SemiBold"/>
+          <TextBlock x:Name="Reading" Style="{StaticResource Reading}"/>
+          <StackPanel Orientation="Horizontal" Spacing="6" x:Name="ModeButtons">
+            <Button Content="规则" Tag="rule" Click="ModeClick"/>
+            <Button Content="全局" Tag="global" Click="ModeClick"/>
+            <Button Content="直连" Tag="direct" Click="ModeClick"/>
+          </StackPanel>
+          <StackPanel Orientation="Horizontal" Spacing="6">
+            <Button x:Name="RuntimeButton" Click="Toggle"/>
+            <Button x:Name="ProxyButton" Click="SystemToggle"/>
+          </StackPanel>
+          <TextBlock Text="TUN · 此发行版不支持" Style="{StaticResource Caption}"/>
+          <Expander Header="切换当前组成员" HorizontalAlignment="Stretch">
+            <StackPanel x:Name="Choices" Spacing="4"/>
+          </Expander>
+          <Expander Header="打开页面" HorizontalAlignment="Stretch">
+            <StackPanel Spacing="4">
+              <Button Content="首页" Tag="0" Click="PageClick"/>
+              <Button Content="策略" Tag="1" Click="PageClick"/>
+              <Button Content="连接" Tag="2" Click="PageClick"/>
+              <Button Content="配置" Tag="3" Click="PageClick"/>
+              <Button Content="高级功能" Tag="4" Click="PageClick"/>
+              <Button Content="设置" Tag="5" Click="PageClick"/>
+            </StackPanel>
+          </Expander>
+          <Button Content="退出 ClashNext" Click="ExitClick"/>
+        </StackPanel>
+      </Border>
+    </ScrollViewer>
+  </Grid>
 </Window>

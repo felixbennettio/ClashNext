@@ -108,7 +108,7 @@ jobs:
           api-level: 35
           arch: x86_64
           disable-animations: true
-          script: '"$RUNNER_TEMP/android-ci/bin/python" -I .github/scripts/android_inspect.py'
+          script: '"$RUNNER_TEMP/android-ci/bin/python" -I apps/android/tests/inspect_v2.py'
       - uses: actions/upload-artifact@v4
         with:
           name: android-inspector

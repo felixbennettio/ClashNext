@@ -9,7 +9,15 @@ public partial class App : Application
 {
     private MainWindow? main;
     private FileStream? instance;
-    public App() => InitializeComponent();
+    public App()
+    {
+        if (Environment.GetCommandLineArgs() is [_, "--ci-capture", _, _, _, _])
+        {
+            Console.Error.WriteLine("Initializing WinUI application resources");
+            UnhandledException += (_, e) => Console.Error.WriteLine(e.Exception);
+        }
+        InitializeComponent();
+    }
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         if (Environment.GetCommandLineArgs() is not [_, "--ci-capture", _, _, _, _])

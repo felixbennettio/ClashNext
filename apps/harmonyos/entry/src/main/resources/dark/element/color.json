@@ -1,0 +1,11 @@
+{
+  "color": [
+    { "name": "launch_bg", "value": "#0D1117" },
+    { "name": "surface", "value": "#161C26" },
+    { "name": "ink", "value": "#F1F5F9" },
+    { "name": "secondary", "value": "#B1BDCE" },
+    { "name": "accent", "value": "#3B82F6" },
+    { "name": "tint", "value": "#212C3A" },
+    { "name": "edge", "value": "#303B49" }
+  ]
+}

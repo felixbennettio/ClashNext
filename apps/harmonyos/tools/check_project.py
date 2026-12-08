@@ -40,7 +40,13 @@ def check_project():
     page, = load(MAIN / f'resources/base/profile/{profile}.json')['src']
     ui = (MAIN / f'ets/{page}.ets').read_text()
     assert f"loadContent('{page}')" in entry and '@Entry' in ui and '@Component' in ui
-    assert set(re.findall(r"\.tabBar\('([^']+)'\)", ui)) == {'Import', 'Status', 'Trace'}
+    assert re.findall(r"\.tabBar\('([^']+)'\)", ui) == ['首页', '策略', '连接', '配置', '更多']
+    assert 'barPosition: BarPosition.End' in ui
+    assert re.findall(r"this\.themeOption\('[^']+', '([^']+)'\)", ui) == ['light', 'dark', 'system']
+    colors = set(re.findall(r"\$r\('app\.color\.(\w+)'\)", ui))
+    for variant in ('base', 'dark'):
+        palette = load(MAIN / f'resources/{variant}/element/color.json')['color']
+        assert colors <= {item['name'] for item in palette}
 
     native = load(ROOT / 'entry/build-profile.json5')['buildOption']['externalNativeOptions']
     assert native['abiFilters'] == ['arm64-v8a']

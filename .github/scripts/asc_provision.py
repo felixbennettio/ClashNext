@@ -185,24 +185,20 @@ def ensure_bundle_ids(client: AscClient, specs: list[tuple[str, str, str]]) -> d
             print(f"Registered Bundle ID: {identifier}", flush=True)
 
         ids_by_identifier[identifier] = bundle_resource_id
-        for cap_type in ("APP_GROUPS", "NETWORK_EXTENSIONS"):
-            try:
-                client.request(
-                    "POST",
-                    "/bundleIdCapabilities",
-                    payload={
-                        "data": {
-                            "type": "bundleIdCapabilities",
-                            "attributes": {"capabilityType": cap_type, "settings": []},
-                            "relationships": {
-                                "bundleId": {"data": {"type": "bundleIds", "id": bundle_resource_id}}
-                            },
-                        }
-                    },
-                    allow_statuses=(201, 409),
-                )
-            except RuntimeError as cap_err:
-                print(f"::notice::Capability {cap_type} on {identifier}: {cap_err}", flush=True)
+        endpoint = f"/bundleIds/{bundle_resource_id}/bundleIdCapabilities"
+        _, capabilities = client.request("GET", endpoint)
+        enabled = {cap["attributes"]["capabilityType"] for cap in capabilities["data"]}
+        for capability in sorted({"APP_GROUPS", "NETWORK_EXTENSIONS"} - enabled):
+            client.request("POST", "/bundleIdCapabilities", payload={"data": {
+                "type": "bundleIdCapabilities",
+                "attributes": {"capabilityType": capability},
+                "relationships": {"bundleId": {"data": {"type": "bundleIds", "id": bundle_resource_id}}},
+            }}, allow_statuses=(201, 409))
+        _, capabilities = client.request("GET", endpoint)
+        enabled = {cap["attributes"]["capabilityType"] for cap in capabilities["data"]}
+        if not {"APP_GROUPS", "NETWORK_EXTENSIONS"} <= enabled:
+            raise RuntimeError(f"Missing packet tunnel or App Groups capability on {identifier}")
+        print(f"Verified APP_GROUPS and NETWORK_EXTENSIONS on {identifier}", flush=True)
 
     return ids_by_identifier
 
@@ -376,7 +372,8 @@ def cmd_verify_testflight(args: argparse.Namespace) -> int:
             if state in {"INVALID", "FAILED"}:
                 raise RuntimeError(f"TestFlight build {args.build}: {state}")
             if state == "VALID":
-                _, groups = client.request("GET", f"/builds/{build['id']}/betaGroups")
+                query = urllib.parse.urlencode({"filter[builds]": build["id"]})
+                _, groups = client.request("GET", f"/betaGroups?{query}")
                 print(f"TestFlight build {args.build} ({build['id']}): {state}", flush=True)
                 print("Assigned beta groups:", [g["attributes"]["name"] for g in groups["data"]], flush=True)
                 return 0
@@ -385,81 +382,13 @@ def cmd_verify_testflight(args: argparse.Namespace) -> int:
 
 
 def cmd_provision_ios(args: argparse.Namespace) -> int:
-    keychain = pathlib.Path(args.keychain)
-    temp_dir = pathlib.Path(args.temp_dir)
     token = mint_asc_jwt(args.issuer_id, args.key_id, pathlib.Path(args.p8_path))
     client = AscClient(token)
 
     existing_app_id(client)
 
-    bundle_map = ensure_bundle_ids(client, APPLE_BUNDLES)
-    csr_content = generate_key_and_csr(temp_dir, keychain)
-
-    status, resp = client.request(
-        "POST",
-        "/certificates",
-        payload={
-            "data": {
-                "type": "certificates",
-                "attributes": {
-                    "certificateType": "IOS_DISTRIBUTION",
-                    "csrContent": csr_content,
-                },
-            }
-        },
-        allow_statuses=(201, 403, 409, 422),
-    )
-
-    if status != 201:
-        print(
-            f"::notice::ASC returned HTTP {status} for new IOS_DISTRIBUTION cert; "
-            "relying on xcodebuild -allowProvisioningUpdates cloud signing.",
-            flush=True,
-        )
-        write_github_output("ios_manual_profiles", "false")
-        return 0
-
-    cert_id = resp["data"]["id"]
-    cert_b64 = resp["data"]["attributes"]["certificateContent"]
-    import_certificate_der(cert_b64, temp_dir, keychain, "ios-distribution")
-    print("Imported IOS_DISTRIBUTION certificate into ephemeral keychain", flush=True)
-
-    profiles_dir = pathlib.Path.home() / "Library" / "MobileDevice" / "Provisioning Profiles"
-    profiles_dir.mkdir(parents=True, exist_ok=True)
-    installed_manifest = temp_dir / "installed_profiles.txt"
-
-    for identifier, _, _ in APPLE_BUNDLES:
-        bundle_id_res = bundle_map[identifier]
-        prof_name = f"ClashNext CI {identifier}"
-        p_status, p_resp = client.request(
-            "POST",
-            "/profiles",
-            payload={
-                "data": {
-                    "type": "profiles",
-                    "attributes": {
-                        "name": prof_name,
-                        "profileType": "IOS_APP_STORE",
-                    },
-                    "relationships": {
-                        "bundleId": {"data": {"type": "bundleIds", "id": bundle_id_res}},
-                        "certificates": {"data": [{"type": "certificates", "id": cert_id}]},
-                    },
-                }
-            },
-            allow_statuses=(201, 409, 422),
-        )
-        if p_status == 201:
-            attrs = p_resp["data"]["attributes"]
-            uuid_str = attrs["uuid"]
-            raw_profile = base64.b64decode(attrs["profileContent"])
-            dest = profiles_dir / f"{uuid_str}.mobileprovision"
-            write_secret_file(dest, raw_profile)
-            with open(installed_manifest, "a", encoding="utf-8") as mf:
-                mf.write(f"{dest}\n")
-            print(f"Installed IOS_APP_STORE provisioning profile for {identifier}", flush=True)
-
-    write_github_output("ios_manual_profiles", "true")
+    ensure_bundle_ids(client, APPLE_BUNDLES)
+    # Automatic signing resolves the profiles for archive and export on the runner.
     return 0
 
 
@@ -476,8 +405,9 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--issuer-id", required=True)
         p.add_argument("--key-id", required=True)
         p.add_argument("--p8-path", required=True)
-        p.add_argument("--keychain", required=True)
-        p.add_argument("--temp-dir", required=True)
+        if name == "provision-macos":
+            p.add_argument("--keychain", required=True)
+            p.add_argument("--temp-dir", required=True)
         p.set_defaults(func=handler)
 
     verify = sub.add_parser("verify-testflight")

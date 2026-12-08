@@ -174,7 +174,7 @@ jobs:
     name: iOS Store Edition Archive and TestFlight
     if: github.event_name == 'push' || inputs.build_ios
     environment: routeforge-dev
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 45
     env:
       IPHONEOS_DEPLOYMENT_TARGET: '17.0'
@@ -219,11 +219,8 @@ jobs:
           python3 -I .github/scripts/asc_provision.py provision-ios \
             --issuer-id "$APP_STORE_CONNECT_ISSUER_ID" \
             --key-id "$APP_STORE_CONNECT_KEY_ID" \
-            --p8-path "$KEY_PATH" \
-            --keychain "$KEYCHAIN_PATH" \
-            --temp-dir "$RUNNER_TEMP"
+            --p8-path "$KEY_PATH"
 
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH" > /dev/null
           printf 'ASC_KEY_PATH=%s\n' "$KEY_PATH" >> "$GITHUB_ENV"
 
       - name: Build iOS Store Edition libcn_ffi.a and verify zero external bridge symbols
@@ -331,6 +328,24 @@ jobs:
               --apiIssuer "$APP_STORE_CONNECT_ISSUER_ID"
           fi
 
+      - name: Check the required group in generated signing profiles
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          import pathlib, plistlib, subprocess
+          host = "io.routeforge.clashnext"
+          group = "group.zone.routeforge.clashnext"
+          library = pathlib.Path.home() / "Library"
+          for root in [library / "MobileDevice", library / "Developer/Xcode/UserData"]:
+              for path in (root / "Provisioning Profiles").glob("*.mobileprovision"):
+                  profile = subprocess.check_output(["security", "cms", "-D", "-i", str(path)])
+                  ent = plistlib.loads(profile)["Entitlements"]
+                  ident = ent.get("application-identifier", "").partition(".")[2]
+                  if ident in (host, host + ".tunnel"):
+                      present = group in ent.get("com.apple.security.application-groups", [])
+                      print(f"{ident} profile authorizes {group}: {present}")
+          PY
+
       - name: Purge ephemeral keychain, provisioning profiles, and ASC key material
         if: always()
         run: |
@@ -339,12 +354,6 @@ jobs:
           rm -f "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP"/signing_key.pem "$RUNNER_TEMP"/*.cer || cleanup_status=1
           if [[ -e "$RUNNER_TEMP/clashnext-signing.keychain-db" ]]; then
             security delete-keychain "$RUNNER_TEMP/clashnext-signing.keychain-db" || cleanup_status=1
-          fi
-          if [[ -f "$RUNNER_TEMP/installed_profiles.txt" ]]; then
-            while IFS= read -r prof; do
-              if [[ -n "$prof" ]]; then rm -f "$prof" || cleanup_status=1; fi
-            done < "$RUNNER_TEMP/installed_profiles.txt"
-            rm -f "$RUNNER_TEMP/installed_profiles.txt" || cleanup_status=1
           fi
           if [[ -f "$RUNNER_TEMP/previous-keychains" ]]; then
             previous=()

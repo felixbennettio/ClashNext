@@ -1,6 +1,7 @@
 #include <napi/native_api.h>
 #include "cn_profile.h"
 #include "pump.h"
+#include <stdlib.h>
 
 static napi_value error(napi_env env, const char *message) {
     napi_throw_error(env, NULL, message);
@@ -60,6 +61,40 @@ static napi_value snapshot(napi_env env, napi_callback_info info) {
     return owned_json(env, pump_snapshot());
 }
 
+static char *name_arg(napi_env env, napi_value value, size_t *length) {
+    if (napi_get_value_string_utf8(env, value, NULL, 0, length) != napi_ok ||
+        !*length || *length > CN_MAX_PROFILE_BYTES) return NULL;
+    char *text = malloc(*length + 1);
+    if (text && napi_get_value_string_utf8(env, value, text, *length + 1, length) != napi_ok) {
+        free(text);
+        return NULL;
+    }
+    return text;
+}
+
+static napi_value select_group(napi_env env, napi_callback_info info) {
+    napi_value args[2], result;
+    size_t count = 2, glen, mlen;
+    if (napi_get_cb_info(env, info, &count, args, NULL, NULL) != napi_ok || count != 2)
+        return error(env, "Expected group and member");
+    char *group = name_arg(env, args[0], &glen);
+    char *member = name_arg(env, args[1], &mlen);
+    bool ok = group && member && pump_select(group, glen, member, mlen);
+    free(group);
+    free(member);
+    return napi_get_boolean(env, ok, &result) == napi_ok ? result : NULL;
+}
+
+static napi_value trace_connection(napi_env env, napi_callback_info info) {
+    napi_value arg;
+    size_t count = 1;
+    double id;
+    if (napi_get_cb_info(env, info, &count, &arg, NULL, NULL) != napi_ok || count != 1 ||
+        napi_get_value_double(env, arg, &id) != napi_ok || !(id >= 1 && id <= 9007199254740991.0) ||
+        (double)(uint64_t)id != id) return error(env, "Invalid connection ID");
+    return owned_json(env, pump_trace((uint64_t)id));
+}
+
 static napi_value stop(napi_env env, napi_callback_info info) {
     napi_value result;
     pump_stop();
@@ -72,6 +107,8 @@ static napi_value init(napi_env env, napi_value exports) {
         { .utf8name = "trace", .method = trace },
         { .utf8name = "start", .method = start },
         { .utf8name = "snapshot", .method = snapshot },
+        { .utf8name = "selectGroup", .method = select_group },
+        { .utf8name = "traceConnection", .method = trace_connection },
         { .utf8name = "stop", .method = stop },
     };
     return napi_define_properties(env, exports, sizeof(methods) / sizeof(methods[0]), methods) == napi_ok

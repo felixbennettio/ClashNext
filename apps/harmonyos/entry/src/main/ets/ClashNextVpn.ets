@@ -4,16 +4,14 @@ import vpnExtension from '@ohos.net.vpnExtension';
 import core from 'libclashnext.so';
 import { BUNDLE, OBSERVATION, PROFILE, readProfile, replaceFile, VPN_WANT } from './Profile';
 
-interface Traffic {
-  bytes_uploaded: number;
-  bytes_downloaded: number;
-}
-interface Snapshot {
-  traffic: Traffic;
-  rule_count: number;
-}
+import fs from '@ohos.file.fs';
+import util from '@ohos.util';
+import { COMMAND, Command, LIVE, fresh, Snapshot, describeRoute, project } from './Live';
 
 export default class ClashNextVpn extends VpnExtensionAbility {
+  private session: string = util.generateRandomUUID();
+  private replyId: string = '';
+  private reply: string = '';
   private connection?: vpnExtension.VpnConnection;
   private closing: boolean = false;
   private timer: number = -1;
@@ -60,8 +58,31 @@ export default class ClashNextVpn extends VpnExtensionAbility {
     }
   }
 
+  private consume(): void {
+    const path = this.context.cacheDir + COMMAND;
+    try {
+      if (!fs.accessSync(path)) return;
+      const cmd = JSON.parse(fs.readTextSync(path)) as Command;
+      fs.unlinkSync(path);
+      if (cmd.session !== this.session || cmd.id === this.replyId || !fresh(cmd.issued, Date.now())) return;
+      this.replyId = cmd.id;
+      if (cmd.op === 'select') {
+        this.reply = core.selectGroup(cmd.group, cmd.member) ? '已切换。' : '运行时拒绝了本次选择。';
+      } else if (cmd.op === 'trace') {
+        this.reply = describeRoute(core.traceConnection(cmd.connection), cmd.connection);
+      }
+    } catch (_) {
+      this.reply = '操作不可用，请刷新后重试。';
+    }
+  }
+
   private sample(): void {
+    this.consume();
     const result = JSON.parse(core.snapshot()) as Snapshot;
+    if (result.schema_version !== 2 || result.status !== 'ok' || result.origin !== 'live_runtime' || !result.takeover.tun_active) {
+      throw new Error('TUN snapshot unavailable');
+    }
+    replaceFile(this.context.cacheDir + LIVE, JSON.stringify(project(result, this.session, this.replyId, this.reply)));
     this.record(`TUN sampled | ${result.rule_count} rules | ${result.traffic.bytes_uploaded} B up | ${result.traffic.bytes_downloaded} B down`);
   }
 
@@ -74,6 +95,12 @@ export default class ClashNextVpn extends VpnExtensionAbility {
 
   private async release(message: string): Promise<void> {
     clearInterval(this.timer);
+    try {
+      const path = this.context.cacheDir + LIVE;
+      if (fs.accessSync(path)) fs.unlinkSync(path);
+    } catch (_) {
+      // The UI also expires samples after a missed heartbeat.
+    }
     if (this.started) {
       core.stop();
       this.started = false;

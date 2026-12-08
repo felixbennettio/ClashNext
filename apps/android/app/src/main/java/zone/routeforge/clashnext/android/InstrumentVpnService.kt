@@ -105,7 +105,12 @@ class InstrumentVpnService : VpnService() {
                 Tunnel.publish(s, first, null, "")
                 pump(s, handle, tun.fileDescriptor)
             }
-        } catch (_: Exception) { note = "VPN session ended. Check permission and profile settings." }
+        } catch (failure: Exception) {
+            // Record only the failure type and code location, never the profile or packet data.
+            val frame = failure.stackTrace.firstOrNull { it.className == javaClass.name }
+            android.util.Log.w("ClashNextVPN", "${failure.javaClass.simpleName} at ${frame?.methodName}:${frame?.lineNumber}")
+            note = "VPN session ended. Check permission and profile settings."
+        }
         catch (_: LinkageError) { note = "Native library unavailable." }
         finally {
             if (handle != 0L) NativeProfile.close(handle)

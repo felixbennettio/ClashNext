@@ -232,7 +232,10 @@ jobs:
           cargo +stable build --release --target aarch64-apple-ios -p cn-ffi
           ARCHIVE="target/aarch64-apple-ios/release/libcn_ffi.a"
           test -f "$ARCHIVE"
-          nm -g "$ARCHIVE" > "$RUNNER_TEMP/ios-symbols.txt"
+          rustup component add --toolchain stable llvm-tools-preview
+          host=$(rustc +stable -vV | sed -n 's/^host: //p')
+          llvm_nm="$(rustc +stable --print sysroot)/lib/rustlib/$host/bin/llvm-nm"
+          "$llvm_nm" -g "$ARCHIVE" > "$RUNNER_TEMP/ios-symbols.txt"
           if grep -E 'BridgeSupervisor|spawn_bridge|cn_session_open' "$RUNNER_TEMP/ios-symbols.txt"; then
             echo "::error::Forbidden external bridge or retired symbol found in iOS store_edition archive"
             exit 1

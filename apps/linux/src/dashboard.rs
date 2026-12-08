@@ -539,20 +539,46 @@ impl Dashboard {
     fn status(&self) -> Column<'_, Message> {
         let s = &self.sample;
         let traffic = &s.traffic;
-        let core = column![
-            text("本地核心").size(20),
-            mono(self.listener_label()).size(24),
-            button(if self.listener_running() {
-                "停止本地核心"
+        let running = self.listener_running();
+        let core = row![
+            column![
+                text(if running {
+                    "本地核心运行中"
+                } else {
+                    "本地核心已停止"
+                })
+                .size(23),
+                text(format!(
+                    "{}   ·   {} 条规则   ·   {}",
+                    s.mode,
+                    s.rule_count,
+                    self.listener_label()
+                ))
+            ]
+            .spacing(5)
+            .width(Length::Fill),
+            button(if running {
+                "停止核心"
             } else {
-                "启动本地核心"
+                "启动核心"
             })
-            .on_press(Message::Listener(!self.listener_running())),
-            text(format!(
-                "TUN {} · DNS {}",
-                s.takeover.tun_active, s.takeover.dns_enabled
-            )),
-            text("系统代理由桌面网络设置管理")
+            .on_press(Message::Listener(!running))
+        ]
+        .align_y(iced::Alignment::Center);
+        let takeover = column![
+            text("接管方式").size(20),
+            text("系统代理").size(16),
+            text("由桌面网络设置管理"),
+            text(if s.takeover.tun_active {
+                "TUN 已启用"
+            } else {
+                "TUN 未启用"
+            }),
+            text(if s.takeover.dns_enabled {
+                "DNS 已启用"
+            } else {
+                "DNS 未启用"
+            })
         ];
         let route = column![
             text("策略与规则").size(20),
@@ -608,9 +634,9 @@ impl Dashboard {
         ];
         column![
             text("首页").size(32),
-            row![tile(core), tile(route)].spacing(12),
-            tile(flow),
-            tile(exit)
+            tile(column![core]),
+            row![tile(flow), tile(takeover)].spacing(12),
+            row![tile(route), tile(exit)].spacing(12)
         ]
         .spacing(14)
     }
@@ -860,7 +886,25 @@ impl Dashboard {
 fn tile<'a>(content: Column<'a, Message>) -> Element<'a, Message> {
     container(content.spacing(10))
         .padding(16)
-        .style(container::rounded_box)
+        .style(|theme: &Theme| {
+            let dark = matches!(theme, Theme::Dark);
+            container::Style {
+                background: Some(
+                    if dark {
+                        color!(0x161C26)
+                    } else {
+                        color!(0xFFFFFF)
+                    }
+                    .into(),
+                ),
+                border: iced::border::rounded(14).width(1).color(if dark {
+                    color!(0x293344)
+                } else {
+                    color!(0xDFE5EF)
+                }),
+                ..Default::default()
+            }
+        })
         .width(Length::Fill)
         .into()
 }
@@ -880,7 +924,13 @@ fn spark(values: impl Iterator<Item = u64>) -> String {
 }
 
 fn mono<'a>(value: impl Into<std::borrow::Cow<'a, str>>) -> iced::widget::Text<'a> {
-    text(value.into()).font(Font::MONOSPACE)
+    let value = value.into();
+    let font = if value.is_ascii() {
+        Font::MONOSPACE
+    } else {
+        Font::with_name("Noto Sans CJK SC")
+    };
+    text(value).font(font)
 }
 
 fn ms(sample: Option<u64>) -> String {

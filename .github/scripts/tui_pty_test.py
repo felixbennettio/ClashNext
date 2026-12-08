@@ -371,6 +371,10 @@ def wait_screen(session, marker: str, cols: int = 120, rows: int = 36) -> None:
         pyte.Stream(screen).feed(session.output_text())
         visible = "\n".join(screen.display)
         if marker in visible:
+            if marker == "[OBSERVED live_runtime]":
+                print(f"{sys.platform} route inspector ({cols}x{rows})", flush=True)
+                sys.stdout.buffer.write((visible + "\n").encode("utf-8"))
+                sys.stdout.buffer.flush()
             return
         if time.monotonic() >= deadline:
             raise AssertionError(f"Missing {marker!r} in terminal frame:\n{visible}")

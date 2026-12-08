@@ -9,12 +9,12 @@
         </StackPanel>
       </NavigationView.PaneHeader>
       <NavigationView.MenuItems>
-        <NavigationViewItem Content="首页" Icon="Home"/>
-        <NavigationViewItem Content="策略" Icon="Shuffle"/>
-        <NavigationViewItem Content="连接" Icon="Link"/>
-        <NavigationViewItem Content="配置" Icon="Document"/>
-        <NavigationViewItem Content="高级功能" Icon="Repair"/>
-        <NavigationViewItem Content="设置" Icon="Setting"/>
+        <NavigationViewItem Content="首页"><NavigationViewItem.Icon><SymbolIcon Symbol="Home"/></NavigationViewItem.Icon></NavigationViewItem>
+        <NavigationViewItem Content="策略"><NavigationViewItem.Icon><SymbolIcon Symbol="Shuffle"/></NavigationViewItem.Icon></NavigationViewItem>
+        <NavigationViewItem Content="连接"><NavigationViewItem.Icon><SymbolIcon Symbol="Link"/></NavigationViewItem.Icon></NavigationViewItem>
+        <NavigationViewItem Content="配置"><NavigationViewItem.Icon><SymbolIcon Symbol="Document"/></NavigationViewItem.Icon></NavigationViewItem>
+        <NavigationViewItem Content="高级功能"><NavigationViewItem.Icon><SymbolIcon Symbol="Repair"/></NavigationViewItem.Icon></NavigationViewItem>
+        <NavigationViewItem Content="设置"><NavigationViewItem.Icon><SymbolIcon Symbol="Setting"/></NavigationViewItem.Icon></NavigationViewItem>
       </NavigationView.MenuItems>
       <NavigationView.PaneFooter>
         <Button Content="收起到托盘" Margin="12" Click="ShowTray"/>

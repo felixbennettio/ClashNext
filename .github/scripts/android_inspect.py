@@ -14,7 +14,10 @@ NAMESPACE = 'zone.routeforge.clashnext.android'
 PACKAGE = NAMESPACE + '.debug'
 APK = 'apps/android/app/build/outputs/apk/debug/app-debug.apk'
 OUTPUT = Path('android-artifacts')
-FIXTURE = """proxies:
+FIXTURE = """dns:
+  nameserver: ['127.0.0.1:5353']
+  direct-nameserver: ['127.0.0.1:5353']
+proxies:
   - {name: edge, type: http, server: 127.0.0.1, port: 9}
 proxy-groups:
   - {name: A, type: select, proxies: [REJECT, DIRECT, edge]}

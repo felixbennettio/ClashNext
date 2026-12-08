@@ -37,7 +37,7 @@ public sealed partial class MainWindow
             }
             else throw new InvalidOperationException();
         }
-        catch (Exception error) { Console.Error.WriteLine(error.GetType().Name); Environment.ExitCode = 1; }
+        catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
         finally { runtime.Dispose(); icon.Dispose(); quitting = true; Application.Current.Exit(); }
     }
     private static async Task Capture(FrameworkElement element, string view, string theme, string commit, string directory)

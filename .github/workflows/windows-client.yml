@@ -58,10 +58,18 @@ jobs:
           foreach ($theme in 'light', 'dark') {
             $start = [Diagnostics.ProcessStartInfo]::new("$env:RUNNER_TEMP/publish/ClashNext.exe")
             $start.UseShellExecute = $false
+            $start.WorkingDirectory = "$env:RUNNER_TEMP/publish"
+            $start.RedirectStandardError = $true
             foreach ($arg in @('--ci-capture', (Resolve-Path ci/local.yaml).Path, $theme, $env:GITHUB_SHA, $screens)) { $start.ArgumentList.Add($arg) }
             $app = [Diagnostics.Process]::Start($start)
+            $stderr = $app.StandardError.ReadToEndAsync()
             if (!$app.WaitForExit(90000)) { $app.Kill($true); throw 'WinUI startup or capture timed out' }
-            if ($app.ExitCode) { throw 'WinUI smoke failed' }
+            if ($app.ExitCode) {
+              Write-Host ($stderr.GetAwaiter().GetResult())
+              Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=$app.StartTime.AddSeconds(-1)} -ErrorAction SilentlyContinue |
+                Where-Object { $_.Message -match 'ClashNext' } | Select-Object -First 4 -ExpandProperty Message | Write-Host
+              throw ('WinUI {0} capture exited with 0x{1:X8}' -f $theme, $app.ExitCode)
+            }
             foreach ($view in 'console', 'flyout') {
               $meta = @(Get-ChildItem "$screens/$view-$theme-*-$env:GITHUB_SHA.json")
               if ($meta.Count -ne 1) { throw 'Missing capture metadata' }

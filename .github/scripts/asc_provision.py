@@ -352,18 +352,45 @@ def cmd_provision_macos(args: argparse.Namespace) -> int:
     )
 
 
-def cmd_provision_ios(args: argparse.Namespace) -> int:
-    keychain = pathlib.Path(args.keychain)
-    temp_dir = pathlib.Path(args.temp_dir)
-    token = mint_asc_jwt(args.issuer_id, args.key_id, pathlib.Path(args.p8_path))
-    client = AscClient(token)
-
+def existing_app_id(client: AscClient) -> str:
     query = urllib.parse.urlencode({"filter[bundleId]": HOST_ID})
     _, records = client.request("GET", f"/apps?{query}")
     matches = [app for app in records["data"] if app["attributes"]["bundleId"] == HOST_ID]
     if len(matches) != 1:
         raise RuntimeError(f"Expected one accessible App Store Connect app for {HOST_ID}")
     print(f"Using existing App Store Connect app {matches[0]['id']} for {HOST_ID}", flush=True)
+    return matches[0]["id"]
+
+
+def cmd_verify_testflight(args: argparse.Namespace) -> int:
+    app_id = None
+    for _ in range(40):
+        token = mint_asc_jwt(args.issuer_id, args.key_id, pathlib.Path(args.p8_path))
+        client = AscClient(token)
+        app_id = app_id or existing_app_id(client)
+        query = urllib.parse.urlencode({"filter[app]": app_id, "filter[version]": args.build,
+                                       "filter[preReleaseVersion.platform]": "IOS"})
+        _, builds = client.request("GET", f"/builds?{query}")
+        for build in builds["data"]:
+            state = build["attributes"]["processingState"]
+            if state in {"INVALID", "FAILED"}:
+                raise RuntimeError(f"TestFlight build {args.build}: {state}")
+            if state == "VALID":
+                _, groups = client.request("GET", f"/builds/{build['id']}/betaGroups")
+                print(f"TestFlight build {args.build} ({build['id']}): {state}", flush=True)
+                print("Assigned beta groups:", [g["attributes"]["name"] for g in groups["data"]], flush=True)
+                return 0
+        time.sleep(30)
+    raise RuntimeError(f"Timed out awaiting TestFlight processing for build {args.build}")
+
+
+def cmd_provision_ios(args: argparse.Namespace) -> int:
+    keychain = pathlib.Path(args.keychain)
+    temp_dir = pathlib.Path(args.temp_dir)
+    token = mint_asc_jwt(args.issuer_id, args.key_id, pathlib.Path(args.p8_path))
+    client = AscClient(token)
+
+    existing_app_id(client)
 
     bundle_map = ensure_bundle_ids(client, APPLE_BUNDLES)
     csr_content = generate_key_and_csr(temp_dir, keychain)
@@ -452,6 +479,13 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--keychain", required=True)
         p.add_argument("--temp-dir", required=True)
         p.set_defaults(func=handler)
+
+    verify = sub.add_parser("verify-testflight")
+    verify.add_argument("--issuer-id", required=True)
+    verify.add_argument("--key-id", required=True)
+    verify.add_argument("--p8-path", required=True)
+    verify.add_argument("--build", required=True)
+    verify.set_defaults(func=cmd_verify_testflight)
 
     return parser
 

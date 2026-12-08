@@ -1,4 +1,6 @@
 mod dashboard;
+mod desktop;
+mod listener;
 mod profile;
 mod service;
 
@@ -63,13 +65,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .await
         })?;
     } else {
-        executor.spawn(async move {
-            if let Err(err) = server.serve(std::future::pending()).await {
-                eprintln!("Proxy listener stopped: {err}");
-                std::process::exit(1);
-            }
-        });
-        dashboard::run(runtime, path, dark)?;
+        let listener = listener::Listener::new(&executor, server, runtime.clone())?;
+        dashboard::run(runtime, listener, path, (format, Arc::new(bytes)), dark)?;
     }
     Ok(())
 }

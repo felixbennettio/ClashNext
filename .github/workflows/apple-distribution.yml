@@ -271,6 +271,8 @@ jobs:
               <string>automatic</string>
               <key>teamID</key>
               <string>${APPLE_TEAM_ID}</string>
+              <key>manageAppVersionAndBuildNumber</key>
+              <false/>
               <key>uploadSymbols</key>
               <true/>
           </dict>
@@ -315,6 +317,9 @@ jobs:
               -t ios \
               --apiKey "$APP_STORE_CONNECT_KEY_ID" \
               --apiIssuer "$APP_STORE_CONNECT_ISSUER_ID"
+            python3 -I .github/scripts/asc_provision.py verify-testflight \
+              --issuer-id "$APP_STORE_CONNECT_ISSUER_ID" --key-id "$APP_STORE_CONNECT_KEY_ID" \
+              --p8-path "$ASC_KEY_PATH" --build "$GITHUB_RUN_NUMBER"
           else
             xcrun altool --validate-app \
               -f "$IPA_PATH" \

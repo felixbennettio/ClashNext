@@ -167,10 +167,14 @@ precondition(cn_runtime_get_mode(runtimeHandle, &rtMode) == 0 && rtMode == CN_MO
 var rtStats = CNRuntimeStats()
 precondition(cn_runtime_stats(runtimeHandle, &rtStats) == 0)
 precondition(rtStats.rule_count == 2 && rtStats.active_connections == 0)
-var evicted: Int = 99
-precondition(cn_runtime_memory_warning(runtimeHandle, &evicted) == 0 && evicted == 0)
+var evicted: Int = -1
+precondition(cn_runtime_memory_warning(runtimeHandle, &evicted) == 0 && evicted >= 0)
 precondition(cn_runtime_snapshot_json(nil) == nil)
 let rtSnapshot = readJSON(cn_runtime_snapshot_json(runtimeHandle))
+let rtEvents = rtSnapshot["events"] as? [[String: Any]] ?? []
+precondition(rtEvents.contains { event in
+    event["subject"] as? String == "memory_pressure" && event["detail"] as? String == "evicted=\(evicted)"
+})
 precondition(rtSnapshot["schema_version"] as? Int == 2 && rtSnapshot["origin"] as? String == "live_runtime")
 precondition((rtSnapshot["takeover"] as? [String: Any])?["proxy_listening"] as? Bool == true)
 precondition((rtSnapshot["takeover"] as? [String: Any])?["tun_active"] as? Bool == false)

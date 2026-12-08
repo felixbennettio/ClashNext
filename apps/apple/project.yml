@@ -19,6 +19,10 @@ settings:
 
 targetTemplates:
   Tunnel:
+    attributes:
+      SystemCapabilities: &tunnelCapabilities
+        com.apple.ApplicationGroups.iOS: { enabled: 1 }
+        com.apple.NetworkExtensions.iOS: { enabled: 1 }
     type: app-extension
     sources: [Tunnel/PacketTunnelProvider.swift]
     settings:
@@ -33,6 +37,8 @@ targetTemplates:
         'CODE_SIGN_ENTITLEMENTS[sdk=macosx*]': Tunnel/macosx.entitlements
 
   Host:
+    attributes:
+      SystemCapabilities: *tunnelCapabilities
     info:
       path: Generated/${target_name}-Info.plist
       properties:

@@ -58,10 +58,36 @@ mod imp {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum TuiPane {
+        Home,
         Groups,
         Nodes,
         Connections,
         TraceEvents,
+        Config,
+        Advanced,
+        Settings,
+    }
+
+    const PAGES: [(TuiPane, &str); 6] = [
+        (TuiPane::Home, "首页"),
+        (TuiPane::Groups, "策略"),
+        (TuiPane::Connections, "连接"),
+        (TuiPane::Config, "配置"),
+        (TuiPane::Advanced, "高级功能"),
+        (TuiPane::Settings, "设置"),
+    ];
+
+    impl TuiPane {
+        fn page(self) -> usize {
+            match self {
+                Self::Home => 0,
+                Self::Groups | Self::Nodes => 1,
+                Self::Connections | Self::TraceEvents => 2,
+                Self::Config => 3,
+                Self::Advanced => 4,
+                Self::Settings => 5,
+            }
+        }
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,7 +150,7 @@ mod imp {
                 connected: true,
                 last_error: None,
                 status_note: "Ready".to_owned(),
-                pane: TuiPane::Groups,
+                pane: TuiPane::Home,
                 group_idx: 0,
                 node_idx: 0,
                 conn_idx: 0,
@@ -138,10 +164,18 @@ mod imp {
         }
 
         pub(crate) fn update_snapshot(&mut self, snap: RuntimeSnapshotV2) {
+            let selected = self.filtered_connections().get(self.conn_idx).map(|c| c.id);
             self.snapshot = snap;
             self.connected = true;
             self.last_error = None;
             self.clamp_indices();
+            if let Some(index) = self
+                .filtered_connections()
+                .iter()
+                .position(|c| Some(c.id) == selected)
+            {
+                self.conn_idx = index;
+            }
         }
 
         pub(crate) fn mark_disconnected(&mut self, err: String) {
@@ -268,29 +302,12 @@ mod imp {
 
             match key.code {
                 KeyCode::Char('q') | KeyCode::Char('Q') => TuiAction::Quit,
-                KeyCode::Char('1') => {
-                    self.pane = TuiPane::Groups;
-                    TuiAction::None
-                }
-                KeyCode::Char('2') => {
-                    self.pane = TuiPane::Nodes;
-                    TuiAction::None
-                }
-                KeyCode::Char('3') => {
-                    self.pane = TuiPane::Connections;
-                    TuiAction::None
-                }
-                KeyCode::Char('4') => {
-                    self.pane = TuiPane::TraceEvents;
+                KeyCode::Char(ch @ '1'..='6') => {
+                    self.pane = PAGES[(ch as u8 - b'1') as usize].0;
                     TuiAction::None
                 }
                 KeyCode::Tab => {
-                    self.pane = match self.pane {
-                        TuiPane::Groups => TuiPane::Nodes,
-                        TuiPane::Nodes => TuiPane::Connections,
-                        TuiPane::Connections => TuiPane::TraceEvents,
-                        TuiPane::TraceEvents => TuiPane::Groups,
-                    };
+                    self.pane = PAGES[(self.pane.page() + 1) % PAGES.len()].0;
                     TuiAction::None
                 }
                 KeyCode::Char('/') => {
@@ -298,7 +315,7 @@ mod imp {
                     self.pane = TuiPane::Connections;
                     TuiAction::None
                 }
-                KeyCode::Char('s') | KeyCode::Char('S') => {
+                KeyCode::Char('s') | KeyCode::Char('S') if self.pane.page() == 2 => {
                     self.sort = self.sort.next();
                     self.clamp_indices();
                     self.status_note = format!("Sorted connections by {}", self.sort.label());
@@ -312,7 +329,8 @@ mod imp {
                     };
                     TuiAction::CycleMode(next.to_owned())
                 }
-                KeyCode::Char('t') | KeyCode::Char('T') => {
+                KeyCode::Char('t' | 'T') if self.pane.page() == 2 => self.request_trace(),
+                KeyCode::Char('t' | 'T') if self.pane.page() == 1 => {
                     let target = if self.pane == TuiPane::Nodes {
                         self.current_candidates()
                             .get(self.node_idx)
@@ -327,7 +345,7 @@ mod imp {
                         None => TuiAction::None,
                     }
                 }
-                KeyCode::Char('x') | KeyCode::Char('c') => {
+                KeyCode::Char('x') | KeyCode::Char('c') if self.pane.page() == 2 => {
                     let conns = self.filtered_connections();
                     if let Some(c) = conns.get(self.conn_idx) {
                         TuiAction::CloseConnection(c.id)
@@ -370,7 +388,7 @@ mod imp {
                                 self.conn_idx -= 1;
                             }
                         }
-                        TuiPane::TraceEvents => {}
+                        _ => {}
                     }
                     TuiAction::None
                 }
@@ -396,7 +414,7 @@ mod imp {
                                 self.conn_idx += 1;
                             }
                         }
-                        TuiPane::TraceEvents => {}
+                        _ => {}
                     }
                     TuiAction::None
                 }
@@ -415,17 +433,20 @@ mod imp {
                         };
                         TuiAction::SelectGroup { group, member }
                     }
-                    TuiPane::Connections => {
-                        if let Some(c) = self.filtered_connections().get(self.conn_idx) {
-                            self.pane = TuiPane::TraceEvents;
-                            TuiAction::TraceConnection(c.id)
-                        } else {
-                            TuiAction::None
-                        }
-                    }
-                    TuiPane::TraceEvents => TuiAction::None,
+                    TuiPane::Connections | TuiPane::TraceEvents => self.request_trace(),
+                    _ => TuiAction::None,
                 },
                 _ => TuiAction::None,
+            }
+        }
+
+        fn request_trace(&mut self) -> TuiAction {
+            if let Some(c) = self.filtered_connections().get(self.conn_idx) {
+                self.pane = TuiPane::TraceEvents;
+                self.active_trace = None;
+                TuiAction::TraceConnection(c.id)
+            } else {
+                TuiAction::None
             }
         }
     }
@@ -441,19 +462,29 @@ mod imp {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
+                Constraint::Length(1),
                 Constraint::Length(4),
                 Constraint::Min(4),
                 Constraint::Length(2),
             ])
             .split(area);
 
-        render_header(frame, chunks[0], state);
-        if area.width >= 96 {
-            render_wide_body(frame, chunks[1], state);
-        } else {
-            render_narrow_body(frame, chunks[1], state);
-        }
-        render_footer(frame, chunks[2], state);
+        let tabs: Vec<_> = PAGES
+            .iter()
+            .enumerate()
+            .map(|(i, (_, name))| {
+                let style = if i == state.pane.page() {
+                    Style::default().fg(Color::White).bg(Color::Blue)
+                } else {
+                    Style::default().fg(Color::Gray)
+                };
+                Span::styled(format!(" {}:{} ", i + 1, name), style)
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(Line::from(tabs)), chunks[0]);
+        render_header(frame, chunks[1], state);
+        render_body(frame, chunks[2], state);
+        render_footer(frame, chunks[3], state);
     }
 
     fn border_style(active: bool) -> Style {
@@ -543,34 +574,108 @@ mod imp {
         frame.render_widget(Paragraph::new(vec![line1, line2]).block(block), rect);
     }
 
-    fn render_wide_body(frame: &mut Frame<'_>, rect: Rect, state: &TuiState) {
-        let rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
-            .split(rect);
-
-        let top = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(34), Constraint::Percentage(66)])
-            .split(rows[0]);
-        render_groups_pane(frame, top[0], state);
-        render_nodes_pane(frame, top[1], state);
-
-        let bottom = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
-            .split(rows[1]);
-        render_connections_pane(frame, bottom[0], state);
-        render_trace_events_pane(frame, bottom[1], state);
-    }
-
-    fn render_narrow_body(frame: &mut Frame<'_>, rect: Rect, state: &TuiState) {
-        match state.pane {
-            TuiPane::Groups => render_groups_pane(frame, rect, state),
-            TuiPane::Nodes => render_nodes_pane(frame, rect, state),
-            TuiPane::Connections => render_connections_pane(frame, rect, state),
-            TuiPane::TraceEvents => render_trace_events_pane(frame, rect, state),
-        }
+    fn render_body(frame: &mut Frame<'_>, rect: Rect, state: &TuiState) {
+        let snap = &state.snapshot;
+        let (title, lines) = match state.pane {
+            TuiPane::Groups | TuiPane::Nodes | TuiPane::Connections | TuiPane::TraceEvents => {
+                let policy = state.pane.page() == 1;
+                if rect.width >= 96 {
+                    let left = if policy { 34 } else { 58 };
+                    let cols = Layout::default()
+                        .direction(Direction::Horizontal)
+                        .constraints([
+                            Constraint::Percentage(left),
+                            Constraint::Percentage(100 - left),
+                        ])
+                        .split(rect);
+                    if policy {
+                        render_groups_pane(frame, cols[0], state);
+                        render_nodes_pane(frame, cols[1], state);
+                    } else {
+                        render_connections_pane(frame, cols[0], state);
+                        render_trace_events_pane(frame, cols[1], state);
+                    }
+                } else {
+                    match state.pane {
+                        TuiPane::Groups => render_groups_pane(frame, rect, state),
+                        TuiPane::Nodes => render_nodes_pane(frame, rect, state),
+                        TuiPane::Connections => render_connections_pane(frame, rect, state),
+                        _ => render_trace_events_pane(frame, rect, state),
+                    }
+                }
+                return;
+            }
+            TuiPane::Home => (
+                "Runtime overview",
+                vec![
+                    format!("Status: {}   Engine: {}", snap.status, snap.engine),
+                    format!(
+                        "Active streams: {}   Total: {}",
+                        snap.counts.active_connections, snap.counts.total_connections
+                    ),
+                    format!(
+                        "Downloaded: {}   Uploaded: {}",
+                        format_bytes(snap.traffic.bytes_downloaded),
+                        format_bytes(snap.traffic.bytes_uploaded)
+                    ),
+                ],
+            ),
+            TuiPane::Config => (
+                "Active configuration",
+                vec![
+                    format!("Loaded rules: {}", snap.rule_count),
+                    format!(
+                        "Policy groups: {}   Nodes: {}",
+                        snap.groups.len(),
+                        snap.nodes.len()
+                    ),
+                    format!("Routing mode: {}", snap.mode),
+                ],
+            ),
+            TuiPane::Advanced => {
+                let mut lines = vec![format!(
+                    "DNS enabled: {}   Sniffing: {}",
+                    snap.takeover.dns_enabled, snap.takeover.sniff_enabled
+                )];
+                if let Some(pool) = &snap.takeover.fake_ip_pool {
+                    lines.push(format!(
+                        "Fake-IP usage: IPv4 {}/{}   IPv6 {}/{}",
+                        pool.ipv4_used, pool.ipv4_capacity, pool.ipv6_used, pool.ipv6_capacity
+                    ));
+                }
+                lines.push(format!("Recent events: {}", snap.events.len()));
+                lines.extend(
+                    snap.events
+                        .iter()
+                        .rev()
+                        .take(rect.height as usize)
+                        .map(|ev| {
+                            format!("#{} {:?} {} - {}", ev.seq, ev.kind, ev.subject, ev.detail)
+                        }),
+                );
+                ("Runtime diagnostics", lines)
+            }
+            TuiPane::Settings => (
+                "Controller settings",
+                vec![
+                    format!("Endpoint: {}", state.endpoint),
+                    format!(
+                        "Listener: {}",
+                        snap.takeover.listen_addr.as_deref().unwrap_or("off")
+                    ),
+                    format!(
+                        "Network scope: {}   TUN active: {}",
+                        snap.takeover.network_scope, snap.takeover.tun_active
+                    ),
+                ],
+            ),
+        };
+        frame.render_widget(
+            Paragraph::new(lines.join("\n"))
+                .wrap(Wrap { trim: true })
+                .block(Block::default().title(title).borders(Borders::ALL)),
+            rect,
+        );
     }
 
     fn render_groups_pane(frame: &mut Frame<'_>, rect: Rect, state: &TuiState) {
@@ -597,7 +702,7 @@ mod imp {
             })
             .collect();
         let block = Block::default()
-            .title(" [1] Groups ")
+            .title(" Groups (Enter: nodes) ")
             .borders(Borders::ALL)
             .border_style(border_style(state.pane == TuiPane::Groups));
         frame.render_widget(List::new(items).block(block), rect);
@@ -678,10 +783,7 @@ mod imp {
             })
             .collect();
         let block = Block::default()
-            .title(format!(
-                " [2] Nodes in '{}' (Enter switch, t probe) ",
-                gname
-            ))
+            .title(format!(" Nodes in '{}' (Enter switch, t probe) ", gname))
             .borders(Borders::ALL)
             .border_style(border_style(state.pane == TuiPane::Nodes));
         frame.render_widget(List::new(items).block(block), rect);
@@ -692,6 +794,11 @@ mod imp {
         let items: Vec<ListItem<'_>> = conns
             .iter()
             .enumerate()
+            .skip(
+                state
+                    .conn_idx
+                    .saturating_sub(rect.height.saturating_sub(3) as usize),
+            )
             .map(|(idx, c)| {
                 let cur = if idx == state.conn_idx { ">" } else { " " };
                 let chain = if c.chains.is_empty() {
@@ -741,7 +848,43 @@ mod imp {
 
     fn render_trace_events_pane(frame: &mut Frame<'_>, rect: Rect, state: &TuiState) {
         let mut lines: Vec<Line<'_>> = Vec::new();
-        if let Some(tr) = &state.active_trace {
+        let conns = state.filtered_connections();
+        let selected = conns.get(state.conn_idx);
+        if let Some(c) = selected {
+            let leaf = c.chains.first();
+            lines.push(Line::from(format!(
+                "Route #{}  {}:{}",
+                c.id, c.host, c.destination_port
+            )));
+            lines.push(Line::from(format!(
+                "Matched rule: {}  index={}",
+                c.rule,
+                c.rule_index
+                    .map(|i| i.to_string())
+                    .unwrap_or_else(|| "-".into())
+            )));
+            lines.push(Line::from(format!(
+                "Actual outbound: {}",
+                leaf.map(String::as_str).unwrap_or("-")
+            )));
+            let observation = leaf
+                .and_then(|n| state.snapshot.nodes.get(n))
+                .and_then(|n| n.exit_observation.as_ref());
+            lines.push(Line::from(match observation {
+                Some(obs) => format!(
+                    "Latest node probe: {}  ASN {}  @{}",
+                    obs.exit_ip,
+                    obs.asn.as_deref().unwrap_or("-"),
+                    obs.observed_unix_ms
+                ),
+                None => "Latest node probe: unavailable".to_owned(),
+            }));
+        } else {
+            lines.push(Line::from("No matching connection"));
+        }
+        if let Some(tr) = state.active_trace.as_ref().filter(|tr| {
+            selected.is_some_and(|c| tr.input.as_ref().and_then(|i| i.connection_id) == Some(c.id))
+        }) {
             lines.push(Line::styled(
                 format!("[OBSERVED {}] Route Trace", tr.origin),
                 Style::default()
@@ -783,29 +926,16 @@ mod imp {
                 "final: {}",
                 tr.final_action.as_deref().unwrap_or("-")
             )));
-            lines.push(Line::from("--- Recent Events ---"));
-        } else {
-            lines.push(Line::from(
-                "Select a connection and press Enter to expand live Route Trace.",
-            ));
-            lines.push(Line::from("--- Recent Events (redacted) ---"));
-        }
-
-        for ev in state.snapshot.events.iter().rev().take(6) {
-            lines.push(Line::from(format!(
-                "#{}: {:?} {} - {}",
-                ev.seq, ev.kind, ev.subject, ev.detail
-            )));
+        } else if selected.is_some() {
+            lines.push(Line::from("[t/Enter] Load route trace"));
         }
 
         let block = Block::default()
-            .title(" [4] Route Trace & Event Timeline ")
+            .title(" Route inspector ")
             .borders(Borders::ALL)
             .border_style(border_style(state.pane == TuiPane::TraceEvents));
         frame.render_widget(
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: true })
-                .block(block),
+            Paragraph::new(lines).wrap(Wrap { trim: true }).block(block),
             rect,
         );
     }
@@ -815,9 +945,12 @@ mod imp {
             Some(err) => format!("RECONNECTING ({err})"),
             None => state.status_note.clone(),
         };
-        let text = format!(
-            " [q]Quit [1-4/Tab]Pane [j/k]Move [Enter]Apply/Trace [/]Filter [s]Sort [m]Mode [t]Probe [x]Close | {note}"
-        );
+        let keys = match state.pane.page() {
+            1 => " [h/l]Focus [j/k]Move [Enter]Select [t]Probe",
+            2 => " [/]Filter [j/k]Move [h/l]Focus [s]Sort [t]Trace [x]Close",
+            _ => "",
+        };
+        let text = format!(" [1-6/Tab]Page [m]Mode [q]Quit{keys}\n {note}");
         frame.render_widget(
             Paragraph::new(text).style(Style::default().fg(Color::Gray)),
             rect,
@@ -946,10 +1079,20 @@ mod imp {
                             }
                         }
                         TuiAction::TraceConnection(id) => {
-                            match exec_cli(
-                                client.trace_typed(None, None, None, None, None, Some(id)),
-                            ) {
+                            match exec_cli(client.trace_typed(
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                Some(id),
+                            )) {
                                 Ok(tr) => {
+                                    if let Some(err) = &tr.error {
+                                        state.status_note =
+                                            format!("Trace failed: {}", err.category);
+                                        continue;
+                                    }
                                     state.active_trace = Some(tr);
                                     state.status_note = format!("Loaded live trace for #{id}");
                                 }

@@ -477,8 +477,15 @@ impl PendingWorker {
             _ => SS_MAX_UDP_PAYLOAD,
         });
         let quic = matches!(node.settings, OutboundSettings::Snell { quic: true, .. });
-        let mut worker = Self::reserve(outbound, if quic { None } else { udp_limit })
-            .map_err(|_| ConfigError::new(&path, "cannot prepare Mihomo ingress"))?;
+        let mut worker =
+            Self::reserve(outbound, if quic { None } else { udp_limit }).map_err(|e| {
+                let reason = match e.kind() {
+                    io::ErrorKind::AddrInUse => "Mihomo ingress port in use",
+                    io::ErrorKind::PermissionDenied => "Mihomo ingress bind denied",
+                    _ => "cannot prepare Mihomo ingress",
+                };
+                ConfigError::new(&path, reason)
+            })?;
         if let OutboundSettings::Snell {
             quic: true, psk, ..
         } = &node.settings
@@ -562,22 +569,35 @@ fn random_password() -> io::Result<String> {
 }
 
 fn reserve_ss_ingress() -> io::Result<(TcpListener, UdpSocket)> {
-    for _ in 0..16 {
-        // Start with the UDP ephemeral range. Windows can exclude different
-        // ranges for TCP and UDP, and exclusive binds can report WSAEACCES.
-        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
-        match TcpListener::bind(udp.local_addr()?) {
-            Ok(tcp) => return Ok((tcp, udp)),
+    let mut last_error = None;
+    for _ in 0..64 {
+        // Ask the OS for the first port. After a collision, sample the dynamic
+        // range independently: adjacent UDP ports may all be excluded for TCP.
+        let port = if last_error.is_none() {
+            0
+        } else {
+            let mut bytes = [0; 2];
+            SystemRandom::new()
+                .fill(&mut bytes)
+                .map_err(|_| bridge_error("cannot choose ingress port"))?;
+            49152 + (u16::from_ne_bytes(bytes) % 16384)
+        };
+        let bind_pair = || -> io::Result<_> {
+            let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, port))?;
+            let tcp = TcpListener::bind(udp.local_addr()?)?;
+            Ok((tcp, udp))
+        };
+        match bind_pair() {
             Err(e)
                 if e.kind() == io::ErrorKind::AddrInUse
                     || (cfg!(windows) && e.raw_os_error() == Some(10013)) =>
             {
-                continue
+                last_error = Some(e)
             }
-            Err(e) => return Err(e),
+            result => return result,
         }
     }
-    Err(bridge_error("cannot reserve Mihomo Shadowsocks ingress"))
+    Err(last_error.unwrap_or_else(|| bridge_error("cannot reserve Mihomo Shadowsocks ingress")))
 }
 
 pub(crate) async fn while_worker_alive<T>(

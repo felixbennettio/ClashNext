@@ -91,14 +91,16 @@ jobs:
           codesign --force --sign - "$installed"
           mkdir -p "$RUNNER_TEMP/macos-screens"
           for theme in Light Dark; do
-            "$installed/Contents/MacOS/ClashNext-macOS" -AppleInterfaceStyle "$theme" --load-sample --start-local-runtime & pid=$!
-            trap 'kill "$pid" 2>/dev/null || true' EXIT
-            window=$(swift .github/scripts/app-window.swift "$pid")
-            screencapture -x -o -l "$window" "$RUNNER_TEMP/macos-screens/$theme.png"
-            test -s "$RUNNER_TEMP/macos-screens/$theme.png"
-            kill "$pid"
-            wait "$pid" || true
-            trap - EXIT
+            for page in home policy connections profiles advanced settings; do
+              "$installed/Contents/MacOS/ClashNext-macOS" -AppleInterfaceStyle "$theme" --load-sample --start-local-runtime --review-page "$page" & pid=$!
+              trap 'kill "$pid" 2>/dev/null || true' EXIT
+              window=$(swift .github/scripts/app-window.swift "$pid")
+              screencapture -x -o -l "$window" "$RUNNER_TEMP/macos-screens/$page-$theme.png"
+              test -s "$RUNNER_TEMP/macos-screens/$page-$theme.png"
+              kill "$pid"
+              wait "$pid" || true
+              trap - EXIT
+            done
           done
       - uses: actions/upload-artifact@v4
         if: matrix.target == 'aarch64-apple-darwin'

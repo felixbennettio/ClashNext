@@ -61,7 +61,7 @@ def main():
     app('路由模式 · direct')
     click('规则')
     app('路由模式 · rule')
-    click('切换成员', scroll=True)
+    click('切换 A 的成员', scroll=True)
     click('DIRECT')
     app('当前成员 DIRECT')
     for name, dark in [('浅色', False), ('深色', True)]:
@@ -87,7 +87,8 @@ if __name__ == '__main__':
         main()
     except Exception:
         # This disposable emulator contains only the published synthetic fixtures.
-        print([(node.get('package'), fixture.label(node)) for node in fixture.tree() if fixture.label(node)], file=sys.stderr)
+        print([(node.get('bounds'), node.get('scrollable'), fixture.label(node)) for node in fixture.tree()
+               if fixture.label(node) or node.get('scrollable') == 'true'], file=sys.stderr)
         print(fixture.adb('logcat', '-d', '-s', 'ClashNextVPN'), file=sys.stderr)
         print(fixture.adb('logcat', '-d', '-b', 'crash', '-t', '80'), file=sys.stderr)
         raise

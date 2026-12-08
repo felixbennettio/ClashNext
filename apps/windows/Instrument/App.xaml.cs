@@ -14,7 +14,9 @@ public partial class App : Application
         if (Environment.GetCommandLineArgs() is [_, "--ci-capture", _, _, _, _])
         {
             Console.Error.WriteLine("Initializing WinUI application resources");
-            UnhandledException += (_, e) => Console.Error.WriteLine(e.Exception);
+            DebugSettings.IsXamlResourceReferenceTracingEnabled = true;
+            DebugSettings.XamlResourceReferenceFailed += (_, e) => Console.Error.WriteLine(e.Message);
+            UnhandledException += (_, e) => Console.Error.WriteLine($"{e.Message}\n{e.Exception}");
         }
         InitializeComponent();
     }

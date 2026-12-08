@@ -1,5 +1,6 @@
 #ifndef CN_PROFILE_H
 #define CN_PROFILE_H
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
@@ -24,11 +25,26 @@ extern "C" {
 char *cn_profile_inspect_json(uint32_t format, const uint8_t *profile, size_t len,
                               const uint8_t *destination, size_t destination_len);
 
+/* Returns owned, NUL-terminated Contract v2 offline route trace JSON (`RouteTraceV2`,
+ * `origin = "offline_profile"`). `destination` must be non-null (1–255 UTF-8 bytes),
+ * `port` may be 0 when unspecified, and `is_udp` must be 0 (TCP) or 1 (UDP).
+ * Release each non-null pointer with cn_json_free. */
+char *cn_profile_trace_json(uint32_t format, const uint8_t *profile, size_t len,
+                            const uint8_t *destination, size_t destination_len,
+                            uint16_t port, int32_t is_udp);
+
+/* Returns owned, NUL-terminated Contract v2 static profile diff JSON (`ProfileDiffV2`,
+ * `origin = "offline_profile"`) comparing two profiles and built-in sample targets.
+ * Release each non-null pointer with cn_json_free. */
+char *cn_profile_diff_json(uint32_t old_format, const uint8_t *old_ptr, size_t old_len,
+                           uint32_t new_format, const uint8_t *new_ptr, size_t new_len);
+
 /* Free an unmodified JSON result exactly once. NULL is accepted. */
 void cn_json_free(char *json);
 
 /* Compiles ordered profile rules into a deterministic SHA-256 `CNRB` v1 binary file. */
-uint32_t cn_compile_cnrb_file(uint32_t format, const uint8_t *profile, size_t profile_len, const uint8_t *out_path, size_t out_path_len, uint32_t *rule_count);
+uint32_t cn_compile_cnrb_file(uint32_t format, const uint8_t *profile, size_t profile_len,
+                              const uint8_t *out_path, size_t out_path_len, uint32_t *rule_count);
 
 /* Returns an owned decision JSON object from a SHA-256-verified CNRB file, or
  * NULL on failure. Keep the file stable during the call. Path is nonempty UTF-8 up to
@@ -36,15 +52,6 @@ uint32_t cn_compile_cnrb_file(uint32_t format, const uint8_t *profile, size_t pr
  * unspecified, is_udp 0 (TCP) or 1 (UDP). Release with cn_json_free. */
 char *cn_cnrb_query_json(const uint8_t *path, size_t path_len, const uint8_t *destination,
                          size_t destination_len, uint16_t dst_port, int32_t is_udp);
-
-/* IPv4 addresses are octets in wire order; port and MTU are host-order values. */
-typedef struct {
-    uint8_t endpoint[4], interface_addr[4], routed_host[4];
-    uint16_t port, mtu;
-} CNSplitRoute;
-
-/* Selects one UTF-8 node name; route is unchanged on failure. No keys are returned. */
-uint32_t cn_split_route(const uint8_t *bytes, size_t len, const uint8_t *name, size_t name_len, CNSplitRoute *route);
 
 typedef struct CNRuntimeHandle CNRuntimeHandle;
 
@@ -122,40 +129,50 @@ uint32_t cn_runtime_exchange_ipv4_udp(
 /* Stops any background listener, releases the runtime, and clears `*handle`. */
 uint32_t cn_runtime_close(CNRuntimeHandle **handle);
 
-
 typedef uint64_t CNTunHandle;
-/* Opens a Clash YAML TUN runtime. If DNS is enabled, configure one nameserver
- * and one direct-nameserver. The optional UTF-8 CNRB path is NULL/0 when unused.
- * MTU must be 1280–9000, sniff must be 0 or 1. Returns 0 on failure. */
-uint64_t cn_tun_open(const uint8_t *profile, size_t profile_len,
-                     const uint8_t *cnrb_path, size_t cnrb_path_len,
-                     uint16_t mtu, uint8_t sniff);
+
+#if defined(__clang__)
+typedef bool (* _Nullable CNSocketProtectFn)(void * _Nullable ctx, int32_t fd);
+#else
+typedef bool (*CNSocketProtectFn)(void *ctx, int32_t fd);
+#endif
+
+/* Opens a userspace L3 TUN runtime (`UserspaceTunEngine`). If DNS is enabled, configure one
+ * nameserver and one direct-nameserver. The optional UTF-8 CNRB path is NULL/0 when unused.
+ * MTU must be 1280–9000, sniff must be 0 or 1. When `protect_fn` is non-null on Unix targets,
+ * every outbound socket fd is passed to `protect_fn(protect_ctx, fd)` before connect/bind.
+ * Returns 0 on failure. */
+CNTunHandle cn_tun_open_with_protect(const uint8_t *profile, size_t profile_len,
+                                     const uint8_t *cnrb_path, size_t cnrb_path_len,
+                                     uint16_t mtu, uint8_t sniff,
+                                     CNSocketProtectFn protect_fn, void *protect_ctx);
+
+CNTunHandle cn_tun_open(const uint8_t *profile, size_t profile_len,
+                        const uint8_t *cnrb_path, size_t cnrb_path_len,
+                        uint16_t mtu, uint8_t sniff);
 
 /* Status: 0 success, 1 would block, -1 invalid input or handle, -2 stopped/error.
  * Packets are raw IPv4/IPv6. Send copies the packet into a bounded queue.
  * Receive requires at least MTU bytes and modifies output only on success. */
-int32_t cn_tun_send_packet(uint64_t handle, const uint8_t *packet, size_t len);
-int32_t cn_tun_recv_packet(uint64_t handle, uint8_t *out, size_t cap, size_t *out_len);
-int32_t cn_tun_memory_warning(uint64_t handle);
+int32_t cn_tun_send_packet(CNTunHandle handle, const uint8_t *packet, size_t len);
+int32_t cn_tun_recv_packet(CNTunHandle handle, uint8_t *out, size_t cap, size_t *out_len);
+int32_t cn_tun_set_mode(CNTunHandle handle, uint32_t mode);
+int32_t cn_tun_select_group(CNTunHandle handle, const uint8_t *group_ptr, size_t group_len,
+                            const uint8_t *member_ptr, size_t member_len);
+/* Returns owned NUL-terminated Contract v2 live route trace JSON for a TUN session,
+ * tracing either `conn_id != 0` or `target_ptr` (`1..=255` bytes). Release with cn_json_free. */
+char *cn_runtime_trace_query_json(const CNRuntimeHandle *handle, const uint8_t *target_ptr,
+                                  size_t target_len, uint16_t port, uint8_t udp, uint64_t conn_id);
+char *cn_tun_trace_query_json(CNTunHandle handle, const uint8_t *target_ptr, size_t target_len,
+                              uint16_t port, uint8_t udp, uint64_t conn_id);
+char *cn_tun_trace_json(CNTunHandle handle, const uint8_t *target_ptr, size_t target_len,
+                        uint16_t port, uint64_t conn_id);
+int32_t cn_tun_memory_warning(CNTunHandle handle);
 /* Returns owned NUL-terminated Contract v2 snapshot JSON (`tun_active: true`) for a live TUN
  * handle, or NULL on invalid/closed handle. Release with cn_json_free. */
 char *cn_tun_snapshot_json(CNTunHandle handle);
 /* Removes the handle and clears the caller's slot. A zero slot is already closed. */
-int32_t cn_tun_close(uint64_t *handle);
-
-#ifdef __APPLE__
-typedef struct CNMeshSession CNMeshSession;
-/* Serialize all calls on one queue. Open is local readiness, not a handshake. */
-CNMeshSession *cn_session_open(const uint8_t *profile, size_t len, const uint8_t *name, size_t name_len);
-/* Optional route output is written only when opening succeeds. */
-CNMeshSession *cn_session_open_with_route(const uint8_t *profile, size_t len, const uint8_t *name, size_t name_len, CNSplitRoute *route);
-/* 0: success, 1: invalid input, 2: stopped/error, 3: would block. */
-uint32_t cn_session_send(CNMeshSession *session, const uint8_t *packet, size_t len);
-/* Supply at least the configured MTU; no output is modified on failure. */
-uint32_t cn_session_recv(CNMeshSession *session, uint8_t *packet, size_t capacity, size_t *len);
-/* Consumes and clears the caller's sole owning handle. */
-uint32_t cn_session_stop(CNMeshSession **session);
-#endif
+int32_t cn_tun_close(CNTunHandle *handle);
 
 #ifdef __cplusplus
 }

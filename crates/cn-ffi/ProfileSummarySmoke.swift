@@ -2,70 +2,6 @@ import CNProfile
 import CryptoKit
 import Foundation
 
-func splitRoute(_ profile: String, _ name: String, _ route: inout CNSplitRoute) -> UInt32 {
-    Array(profile.utf8).withUnsafeBufferPointer { bytes in
-        Array(name.utf8).withUnsafeBufferPointer { node in
-            cn_split_route(bytes.baseAddress, bytes.count, node.baseAddress, node.count, &route)
-        }
-    }
-}
-
-let splitProfile = """
-proxies:
-  - name: office
-    type: wireguard
-    server: 192.0.2.9
-    port: 51820
-    ip: 10.2.3.4
-    allowed-ips: [10.9.8.7/32]
-    mtu: 1380
-    private-key: \(Data(repeating: 11, count: 32).base64EncodedString())
-    public-key: \(Data(repeating: 29, count: 32).base64EncodedString())
-"""
-func checkOffice(_ route: CNSplitRoute) {
-    precondition(route.endpoint == (192, 0, 2, 9))
-    precondition(route.interface_addr == (10, 2, 3, 4))
-    precondition(route.routed_host == (10, 9, 8, 7))
-    precondition(route.port == 51820 && route.mtu == 1380)
-}
-var route = CNSplitRoute()
-precondition(splitRoute(splitProfile, "office", &route) == 0)
-checkOffice(route)
-precondition(splitRoute(splitProfile, "missing", &route) != 0)
-checkOffice(route)
-precondition(splitRoute(splitProfile.replacingOccurrences(of: "10.9.8.7/32", with: "0.0.0.0/0"), "office", &route) != 0)
-checkOffice(route)
-
-func openSession(_ profile: String, _ name: String) -> OpaquePointer? {
-    Array(profile.utf8).withUnsafeBufferPointer { bytes in
-        Array(name.utf8).withUnsafeBufferPointer { node in
-            var opened = CNSplitRoute()
-            let handle = cn_session_open_with_route(bytes.baseAddress, bytes.count, node.baseAddress, node.count, &opened)
-            if handle != nil {
-                precondition(opened.endpoint == (127, 0, 0, 1) && opened.interface_addr == (10, 2, 3, 4))
-                precondition(opened.routed_host == (10, 9, 8, 7) && opened.port == 51820 && opened.mtu == 1380)
-            }
-            return handle
-        }
-    }
-}
-let loopback = splitProfile.replacingOccurrences(of: "192.0.2.9", with: "127.0.0.1")
-precondition(openSession(loopback, "missing") == nil)
-for _ in 0..<2 {
-    var session = openSession(loopback, "office")
-    precondition(session != nil)
-    var buffer = [UInt8](repeating: 0xaa, count: 1380)
-    var length = 99
-    buffer.withUnsafeMutableBufferPointer { b in
-        precondition(cn_session_recv(session, b.baseAddress, b.count - 1, &length) == 1)
-        precondition(cn_session_recv(session, b.baseAddress, b.count, &length) == 3)
-        precondition(cn_session_send(session, b.baseAddress, b.count) == 1)
-    }
-    precondition(length == 99 && buffer.allSatisfy { $0 == 0xaa })
-    precondition(cn_session_stop(&session) == 0 && session == nil)
-    precondition(cn_session_stop(&session) == 0)
-}
-
 func readJSON(_ owned: UnsafeMutablePointer<CChar>?) -> [String: Any] {
     guard let owned else { fatalError("Missing ABI response") }
     defer { cn_json_free(owned) }
@@ -139,6 +75,49 @@ let oversized = inspect(atLimit)
 precondition(oversized["profile_id"] is NSNull && oversized["error"] as? [String: String] == ["category": "input_too_large"])
 precondition(inspect(source, format: UInt32.max)["error"] as? [String: String] == ["category": "unsupported_format"])
 
+// Exercise Contract v2 offline route trace and profile diff FFI exports.
+let diffOldProfile = Array("""
+proxies:
+  - { name: hk-edge, type: socks5, server: 127.0.0.1, port: 1080, username: op, password: redacted-old-secret }
+proxy-groups:
+  - { name: Primary, type: select, proxies: [hk-edge, DIRECT] }
+rules:
+  - DOMAIN-SUFFIX,anthropic.com,Primary
+  - MATCH,DIRECT
+""".utf8)
+let diffNewProfile = Array("""
+proxies:
+  - { name: jp-edge, type: socks5, server: 127.0.0.1, port: 2080, username: op, password: redacted-new-secret }
+proxy-groups:
+  - { name: Primary, type: select, proxies: [DIRECT, jp-edge] }
+rules:
+  - DOMAIN-SUFFIX,anthropic.com,Primary
+  - DOMAIN-SUFFIX,github.com,REJECT
+  - MATCH,DIRECT
+""".utf8)
+let anthropicHost = Array("api.anthropic.com".utf8)
+precondition(diffOldProfile.withUnsafeBufferPointer { p in
+    cn_profile_trace_json(CN_FORMAT_CLASH, p.baseAddress, p.count, nil, 0, 443, 0)
+} == nil)
+let offlineTrace = diffOldProfile.withUnsafeBufferPointer { p in
+    anthropicHost.withUnsafeBufferPointer { h in
+        readJSON(cn_profile_trace_json(CN_FORMAT_CLASH, p.baseAddress, p.count, h.baseAddress, h.count, 443, 0))
+    }
+}
+precondition(offlineTrace["schema_version"] as? Int == 2 && offlineTrace["origin"] as? String == "offline_profile")
+precondition(offlineTrace["status"] as? String == "ok" && offlineTrace["final_action"] as? String == "proxy")
+precondition((offlineTrace["rule_step"] as? [String: Any])?["target"] as? String == "Primary")
+
+let profileDiff = diffOldProfile.withUnsafeBufferPointer { oldBuf in
+    diffNewProfile.withUnsafeBufferPointer { newBuf in
+        readJSON(cn_profile_diff_json(CN_FORMAT_CLASH, oldBuf.baseAddress, oldBuf.count,
+                                      CN_FORMAT_CLASH, newBuf.baseAddress, newBuf.count))
+    }
+}
+precondition(profileDiff["schema_version"] as? Int == 2 && profileDiff["origin"] as? String == "offline_profile")
+precondition(profileDiff["status"] as? String == "ok" && profileDiff["evaluated_targets"] as? Int == 5)
+precondition(!((profileDiff["target_changes"] as? [[String: Any]]) ?? []).isEmpty)
+
 // Multi-format profile and runtime controller smoke checks.
 let singboxJson = Array("""
 {"outbounds":[{"type":"direct","tag":"DIRECT"},{"type":"block","tag":"REJECT"},{"type":"socks","tag":"s1","server":"127.0.0.1","server_port":1080},{"type":"selector","tag":"Main","outbounds":["s1","DIRECT"]}],"route":{"rules":[{"domain_suffix":["corp.example"],"outbound":"Main"}],"final":"REJECT"}}
@@ -156,7 +135,6 @@ precondition(
     } == 0
 )
 precondition(compiledRules == 2)
-
 
 var boundPort: UInt16 = 0
 var runtimeHandle: OpaquePointer? = singboxJson.withUnsafeBufferPointer { pBuf in
@@ -189,10 +167,14 @@ precondition(cn_runtime_get_mode(runtimeHandle, &rtMode) == 0 && rtMode == CN_MO
 var rtStats = CNRuntimeStats()
 precondition(cn_runtime_stats(runtimeHandle, &rtStats) == 0)
 precondition(rtStats.rule_count == 2 && rtStats.active_connections == 0)
-var evicted: Int = 99
-precondition(cn_runtime_memory_warning(runtimeHandle, &evicted) == 0 && evicted == 0)
+var evicted: Int = -1
+precondition(cn_runtime_memory_warning(runtimeHandle, &evicted) == 0 && evicted >= 0)
 precondition(cn_runtime_snapshot_json(nil) == nil)
 let rtSnapshot = readJSON(cn_runtime_snapshot_json(runtimeHandle))
+let rtEvents = rtSnapshot["events"] as? [[String: Any]] ?? []
+precondition(rtEvents.contains { event in
+    event["subject"] as? String == "memory_pressure" && event["detail"] as? String == "evicted=\(evicted)"
+})
 precondition(rtSnapshot["schema_version"] as? Int == 2 && rtSnapshot["origin"] as? String == "live_runtime")
 precondition((rtSnapshot["takeover"] as? [String: Any])?["proxy_listening"] as? Bool == true)
 precondition((rtSnapshot["takeover"] as? [String: Any])?["tun_active"] as? Bool == false)
@@ -206,14 +188,24 @@ precondition(traceHost.withUnsafeBufferPointer { h in cn_runtime_trace_json(nil,
 precondition(cn_runtime_close(&runtimeHandle) == 0 && runtimeHandle == nil)
 try? FileManager.default.removeItem(atPath: cnrbPath)
 
+// Exercise unified UserspaceTunEngine FFI exports (`cn_tun_open_with_protect`, mode, group, trace, snapshot).
 let tunProfile = Array("""
+proxies:
+  - {name: s1, type: socks5, server: 127.0.0.1, port: 1080}
+proxy-groups:
+  - {name: Main, type: select, proxies: [s1, DIRECT]}
 dns:
   nameserver: ['127.0.0.1:5353']
   direct-nameserver: ['127.0.0.1:5353']
-rules: ['MATCH,REJECT']
+rules:
+  - DOMAIN-SUFFIX,corp.example,Main
+  - MATCH,REJECT
 """.utf8)
+let protectCallback: @convention(c) (UnsafeMutableRawPointer?, Int32) -> Bool = { _, fd in
+    fd >= 0
+}
 var tunHandle = tunProfile.withUnsafeBufferPointer {
-    cn_tun_open($0.baseAddress, $0.count, nil, 0, 1500, 0)
+    cn_tun_open_with_protect($0.baseAddress, $0.count, nil, 0, 1500, 1, protectCallback, nil)
 }
 precondition(tunHandle != 0)
 var tunPacket = [UInt8](repeating: 0, count: 1500)
@@ -222,6 +214,22 @@ let tunReceiveStatus = tunPacket.withUnsafeMutableBufferPointer {
     cn_tun_recv_packet(tunHandle, $0.baseAddress, $0.count, &tunPacketLength)
 }
 precondition(tunReceiveStatus == 1 && tunPacketLength == 19)
+precondition(cn_tun_set_mode(tunHandle, CN_MODE_GLOBAL) == 0)
+precondition(cn_tun_set_mode(tunHandle, CN_MODE_RULE) == 0)
+precondition(
+    groupBytes.withUnsafeBufferPointer { gBuf in
+        directBytes.withUnsafeBufferPointer { mBuf in
+            cn_tun_select_group(tunHandle, gBuf.baseAddress, gBuf.count, mBuf.baseAddress, mBuf.count)
+        }
+    } == 0
+)
+let tunTrace = traceHost.withUnsafeBufferPointer { h in
+    readJSON(cn_tun_trace_json(tunHandle, h.baseAddress, h.count, 443, 0))
+}
+precondition(tunTrace["schema_version"] as? Int == 2 && tunTrace["origin"] as? String == "live_runtime")
+precondition(tunTrace["final_action"] as? String == "direct")
+let tunMissingConn = readJSON(cn_tun_trace_json(tunHandle, nil, 0, 0, 424_242))
+precondition(tunMissingConn["status"] as? String == "error")
 precondition(cn_tun_memory_warning(tunHandle) == 0)
 precondition(cn_tun_snapshot_json(0) == nil)
 let tunSnapshot = readJSON(cn_tun_snapshot_json(tunHandle))

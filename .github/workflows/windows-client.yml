@@ -26,19 +26,22 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: microsoft/setup-msbuild@v2
+        with:
+          msbuild-architecture: x64
       - name: Build native runtime and publish x64 WinUI client
         run: |
-          cargo +stable generate-lockfile
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo +stable build --locked --release -p cn --bin cn
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $stage = "$env:RUNNER_TEMP/publish"
           $verify = "$env:RUNNER_TEMP/verify"
-          dotnet publish Instrument -p:Platform=x64 -c Release -r win-x64 --self-contained -o $stage
+          msbuild Instrument/Instrument.csproj -restore -t:Publish -p:Platform=x64 -p:Configuration=Release "-p:PublishDir=$stage"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           dotnet publish Guard -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o "$env:RUNNER_TEMP/guard"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           dotnet publish Verify -c Release -r win-x64 --self-contained -o $verify
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +stable generate-lockfile
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +stable build --locked --release -p cn --bin cn
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           foreach ($dest in @($stage, $verify)) {
             Copy-Item "$env:GITHUB_WORKSPACE/target/release/cn.exe", "$env:RUNNER_TEMP/guard/ProxyGuard.exe" $dest

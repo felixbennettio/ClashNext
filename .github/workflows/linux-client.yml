@@ -28,7 +28,8 @@ jobs:
           sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev \
             libfontconfig1-dev libudev-dev libx11-xcb-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             xvfb xauth xdotool imagemagick python3-pil python3-license-expression fonts-dejavu dbus-user-session \
-            fonts-noto-cjk python3-gi gir1.2-ayatanaappindicator3-0.1
+            fonts-noto-cjk python3-gi gir1.2-ayatanaappindicator3-0.1 \
+            lxqt-panel openbox tesseract-ocr-chi-sim
           fc-match -f '%{family}\n' 'Noto Sans CJK SC:charset=9996' | grep -F 'Noto Sans CJK SC'
           /usr/bin/python3 -c "import gi; gi.require_version('AyatanaAppIndicator3', '0.1'); from gi.repository import AyatanaAppIndicator3"
           rustup toolchain install 1.82.0 --profile minimal
@@ -47,6 +48,10 @@ jobs:
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
           xvfb-run -a -s '-screen 0 1280x900x24' bash ci/smoke.sh target/release/clashnext-linux "$RUNNER_TEMP/screenshots"
+      - name: Click the dashboard and capture the native StatusNotifier menu in LXQt
+        run: |
+          xvfb-run -a -s '-screen 0 1280x900x24' dbus-run-session -- \
+            bash ci/tray-capture.sh target/release/clashnext-linux "$RUNNER_TEMP/screenshots"
       - name: Sign, verify and reproduce the package
         run: |
           export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)

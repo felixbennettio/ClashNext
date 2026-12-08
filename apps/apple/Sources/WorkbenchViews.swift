@@ -13,9 +13,6 @@ struct ClashNextRootView: View {
     @Bindable var store: ClashNextStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
-    #if os(iOS)
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    #endif
 
     @State private var showingProfileImporter = false
     @State private var showingDiffImporter = false
@@ -33,21 +30,12 @@ struct ClashNextRootView: View {
                 onExportDiagnostics: triggerDiagnosticsExport
             )
             #else
-            if horizontalSizeClass == .regular {
-                DesktopWorkbenchView(
-                    store: store,
-                    onOpenProfile: { showingProfileImporter = true },
-                    onOpenDiffFile: { showingDiffImporter = true },
-                    onExportDiagnostics: triggerDiagnosticsExport
-                )
-            } else {
-                CompactPhoneInstrumentView(
-                    store: store,
-                    onOpenProfile: { showingProfileImporter = true },
-                    onOpenDiffFile: { showingDiffImporter = true },
-                    onExportDiagnostics: triggerDiagnosticsExport
-                )
-            }
+            CompactPhoneInstrumentView(
+                store: store,
+                onOpenProfile: { showingProfileImporter = true },
+                onOpenDiffFile: { showingDiffImporter = true },
+                onExportDiagnostics: triggerDiagnosticsExport
+            )
             #endif
         }
         .background(palette.canvas.ignoresSafeArea())
@@ -133,28 +121,30 @@ struct DesktopWorkbenchView: View {
                         StatusBannersView(store: store)
                         PendingDiffBannerView(store: store)
 
+                        Text(store.selectedSection.rawValue).font(.largeTitle.bold())
                         switch store.selectedSection {
                         case .overview:
-                            HStack(alignment: .top, spacing: 14) {
-                                VStack(alignment: .leading, spacing: 14) {
+                            HStack(alignment: .top, spacing: 16) {
+                                TakeoverControlPlaneView(store: store)
+                                VStack(spacing: 16) {
+                                    SignalWaveformView(samples: store.snapshot?.traffic.history ?? [], filterPeaksOnly: store.peakWaveformOnly)
+                                    RuntimeSummaryCard(store: store)
                                     ProfileControlPlaneView(store: store, onOpenProfile: onOpenProfile)
-                                    TakeoverControlPlaneView(store: store)
+                                    Button("查看策略组") { store.selectedSection = .policies }
                                 }
-                                .frame(maxWidth: 390)
-
-                                VStack(alignment: .leading, spacing: 14) {
-                                    PolicyGroupsPlaneView(store: store)
-                                }
-                                .frame(maxWidth: .infinity)
                             }
+                        case .policies:
+                            PolicyGroupsPlaneView(store: store)
                         case .connections:
                             LiveConnectionsPlaneView(store: store)
-                        case .trace:
-                            RouteTracePlaneView(store: store)
-                        case .diff:
+                        case .profiles:
+                            ProfileControlPlaneView(store: store, onOpenProfile: onOpenProfile)
                             ProfileDiffPlaneView(store: store, onOpenDiffFile: onOpenDiffFile)
-                        case .doctor:
+                        case .advanced:
+                            RouteTracePlaneView(store: store)
                             DoctorDiagnosticsPlaneView(store: store, onExportDiagnostics: onExportDiagnostics)
+                        case .settings:
+                            ClientSettingsView(store: store)
                         }
                     }
                     .padding(16)
@@ -168,7 +158,7 @@ struct DesktopWorkbenchView: View {
     @ViewBuilder
     private func sidebarRail(palette: InstrumentPalette) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("INSTRUMENT PLANES")
+            Text("工作区")
                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                 .foregroundStyle(palette.inkMuted)
                 .padding(.horizontal, 10)
@@ -197,7 +187,7 @@ struct DesktopWorkbenchView: View {
                     .foregroundStyle(active ? InstrumentPalette.focus : palette.inkPrimary)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
-                    .background(active ? palette.recessed : Color.clear)
+                    .background(active ? InstrumentPalette.focus.opacity(0.12) : Color.clear)
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -224,7 +214,7 @@ struct DesktopWorkbenchView: View {
         }
         .padding(10)
         .frame(maxHeight: .infinity, alignment: .topLeading)
-        .background(palette.plane)
+        .background(palette.recessed)
     }
 }
 
@@ -248,7 +238,7 @@ struct TopSignalHeaderView: View {
                         .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(palette.inkPrimary)
                     InstrumentBadge(
-                        label: store.snapshot?.engine.uppercased() ?? "RUST-NATIVE",
+                        label: store.snapshot?.engine.uppercased() ?? "等待快照",
                         tone: .focus,
                         showDot: false
                     )
@@ -262,17 +252,17 @@ struct TopSignalHeaderView: View {
 
             VStack(alignment: .trailing, spacing: 3) {
                 HStack(spacing: 10) {
-                    Text("▲ \(InstrumentFormat.rate(store.snapshot?.traffic.up_bps ?? 0))")
+                    Text("▲ \(InstrumentFormat.rate(store.snapshot?.traffic.up_bps))")
                         .font(.system(size: 12, weight: .semibold, design: .monospaced))
                         .monospacedDigit()
                         .foregroundStyle(InstrumentPalette.healthy)
-                    Text("▼ \(InstrumentFormat.rate(store.snapshot?.traffic.down_bps ?? 0))")
+                    Text("▼ \(InstrumentFormat.rate(store.snapshot?.traffic.down_bps))")
                         .font(.system(size: 12, weight: .semibold, design: .monospaced))
                         .monospacedDigit()
                         .foregroundStyle(InstrumentPalette.focus)
                 }
                 Text(
-                    "TOT ▲ \(InstrumentFormat.bytes(store.snapshot?.traffic.bytes_uploaded ?? 0)) · ▼ \(InstrumentFormat.bytes(store.snapshot?.traffic.bytes_downloaded ?? 0))"
+                    "TOT ▲ \(InstrumentFormat.bytes(store.snapshot?.traffic.bytes_uploaded)) · ▼ \(InstrumentFormat.bytes(store.snapshot?.traffic.bytes_downloaded))"
                 )
                 .font(.system(size: 10, design: .monospaced))
                 .monospacedDigit()
@@ -474,7 +464,7 @@ struct ProfileControlPlaneView: View {
         let palette = InstrumentPalette(isDark: colorScheme == .dark)
         InstrumentPlane {
             HStack {
-                Text("PROFILE SOURCE")
+                Text("配置来源")
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundStyle(palette.inkMuted)
                 Spacer()
@@ -547,7 +537,7 @@ struct TakeoverControlPlaneView: View {
         let palette = InstrumentPalette(isDark: colorScheme == .dark)
         InstrumentPlane {
             HStack {
-                Text("TAKEOVER LAYERS")
+                Text("运行控制")
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundStyle(palette.inkMuted)
                 Spacer()
@@ -560,7 +550,7 @@ struct TakeoverControlPlaneView: View {
             // Layer 1: Local Mixed Proxy (`CNRuntimeHandle`)
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("1 · Local Mixed Proxy")
+                    Text("本地混合代理")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(palette.inkPrimary)
                     Spacer()
@@ -609,7 +599,7 @@ struct TakeoverControlPlaneView: View {
             // Layer 2: System VPN Tunnel (`NEPacketTunnelProvider`)
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("2 · System VPN Tunnel")
+                    Text("系统 VPN 隧道")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(palette.inkPrimary)
                     Spacer()
@@ -651,7 +641,7 @@ struct TakeoverControlPlaneView: View {
             // Layer 3: macOS System Proxy Helper
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("3 · macOS System Proxy Helper")
+                    Text("系统代理命令")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(palette.inkPrimary)
                     Spacer()
@@ -680,6 +670,8 @@ struct TakeoverControlPlaneView: View {
 
 @MainActor
 struct PolicyGroupsPlaneView: View {
+    @State private var query = ""
+    @State private var sortByRTT = false
     let store: ClashNextStore
     @Environment(\.colorScheme) private var colorScheme
 
@@ -688,7 +680,7 @@ struct PolicyGroupsPlaneView: View {
         VStack(alignment: .leading, spacing: 14) {
             InstrumentPlane {
                 HStack {
-                    Text("POLICY GROUPS")
+                    Text("策略组")
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundStyle(palette.inkMuted)
                     Spacer()
@@ -761,18 +753,29 @@ struct PolicyGroupsPlaneView: View {
 
             InstrumentPlane {
                 HStack {
-                    Text("OUTBOUND NODES · 4-METRIC TELEMETRY")
+                    Text("节点")
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundStyle(palette.inkMuted)
                     Spacer()
-                    Text("HANDSHAKE · PROBE · EWMA · EXIT IP")
+                    Text("运行时遥测")
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(palette.inkMuted)
                 }
 
                 if let snap = store.snapshot, !snap.nodes.isEmpty {
-                    ForEach(snap.nodes.values.sorted(by: { $0.name < $1.name })) { node in
-                        NodeFourMetricRow(node: node)
+                    TextField("搜索节点或协议", text: $query).textFieldStyle(.roundedBorder)
+                    Toggle("按探测延迟排序", isOn: $sortByRTT)
+                    let nodes = snap.nodes.values.filter {
+                        query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.protocolName.localizedCaseInsensitiveContains(query)
+                    }.sorted { lhs, rhs in
+                        if sortByRTT, lhs.probe_rtt_ms != rhs.probe_rtt_ms {
+                            return (lhs.probe_rtt_ms ?? .max) < (rhs.probe_rtt_ms ?? .max)
+                        }
+                        return lhs.name < rhs.name
+                    }
+                    if nodes.isEmpty { Text("没有匹配的节点").foregroundStyle(.secondary) }
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 215), spacing: 10)], spacing: 10) {
+                        ForEach(nodes) { node in NodeFourMetricRow(node: node) }
                     }
                 } else {
                     Text("No live outbound node telemetry yet. Load a profile and start the Local Mixed Proxy to observe 4-metric node health.")
@@ -802,25 +805,18 @@ struct NodeFourMetricRow: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(palette.inkPrimary)
                 InstrumentBadge(label: node.protocolName.uppercased(), tone: .neutral, showDot: false)
-                if node.udp {
-                    InstrumentBadge(label: "UDP", tone: .healthy, showDot: false)
-                }
-                if let via = node.dialer_proxy {
-                    InstrumentBadge(label: "VIA \(via)", tone: .focus, showDot: false)
-                }
-                Spacer()
-                Text("ACT \(node.active_connections) · OK \(node.success_count) · ERR \(node.failure_count)")
-                    .font(.system(size: 10, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(palette.inkMuted)
             }
-
-            HStack(spacing: 12) {
-                metricCell(title: "1. HANDSHAKE", value: InstrumentFormat.rtt(node.handshake_rtt_ms), palette: palette)
-                metricCell(title: "2. PROBE", value: InstrumentFormat.rtt(node.probe_rtt_ms), palette: palette)
-                metricCell(title: "3. EWMA", value: InstrumentFormat.rtt(node.ewma_rtt_ms ?? node.last_rtt_ms), palette: palette)
+            Text("ACT \(node.active_connections) · OK \(node.success_count) · ERR \(node.failure_count)")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(palette.inkMuted)
+            if node.udp { Text("UDP").font(.caption) }
+            if let via = node.dialer_proxy { Text("VIA \(via)").font(.caption) }
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading) {
+                metricCell(title: "握手 RTT", value: InstrumentFormat.rtt(node.handshake_rtt_ms), palette: palette)
+                metricCell(title: "探测 RTT", value: InstrumentFormat.rtt(node.probe_rtt_ms), palette: palette)
+                metricCell(title: "EWMA", value: InstrumentFormat.rtt(node.ewma_rtt_ms ?? node.last_rtt_ms), palette: palette)
                 metricCell(
-                    title: "4. EXIT OBSERVATION",
+                    title: "观测出口",
                     value: exitSummary(node.exit_observation),
                     palette: palette
                 )
@@ -859,13 +855,53 @@ struct NodeFourMetricRow: View {
 struct LiveConnectionsPlaneView: View {
     @Bindable var store: ClashNextStore
     @Environment(\.colorScheme) private var colorScheme
+    @State private var selectedID: UInt64?
     @FocusState private var searchFocused: Bool
 
     var body: some View {
         let palette = InstrumentPalette(isDark: colorScheme == .dark)
+        #if os(macOS)
+        HStack(alignment: .top, spacing: 12) {
+            connectionList(palette: palette)
+            connectionDetail.frame(width: 230)
+        }
+        #else
+        VStack(spacing: 12) {
+            connectionList(palette: palette)
+            connectionDetail
+        }
+        #endif
+    }
+
+    private var connectionDetail: some View {
+        InstrumentPlane {
+            Label("路由详情", systemImage: "arrow.triangle.branch").font(.headline)
+            if let id = selectedID, let conn = store.snapshot?.connections.first(where: { $0.id == id }) {
+                Text(conn.displayDestination).font(.headline).textSelection(.enabled)
+                LabeledContent("协议", value: conn.network.uppercased())
+                LabeledContent("规则", value: conn.rule)
+                Text(conn.chains.joined(separator: " → ")).foregroundStyle(.secondary)
+                let observation = conn.chains.reversed().compactMap { store.snapshot?.nodes[$0]?.exit_observation }.first
+                LabeledContent("节点观测出口", value: observation?.exit_ip ?? "未观测")
+                LabeledContent("ASN", value: observation?.asn ?? "未观测")
+                Button("追踪此连接") {
+                    Task {
+                        await store.runTrace(connectionID: conn.id)
+                        store.selectedSection = .advanced
+                        store.selectedCompactTab = 4
+                    }
+                }
+            } else {
+                Text(selectedID == nil ? "选择连接以查看链路" : "连接已结束或快照不可用")
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func connectionList(palette: InstrumentPalette) -> some View {
         InstrumentPlane {
             HStack(spacing: 10) {
-                Text("LIVE CONNECTIONS")
+                Text("实时连接")
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundStyle(palette.inkMuted)
                 Spacer()
@@ -906,12 +942,13 @@ struct LiveConnectionsPlaneView: View {
                 .frame(maxWidth: 240)
             }
 
+            Text("已有连接沿用建立时出口").font(.caption).foregroundStyle(.secondary)
             let items = store.filteredConnections
             if items.isEmpty {
                 Text(
-                    store.isLocalRuntimeRunning || store.isSystemTunnelConnected
+                    store.snapshot != nil
                         ? "0 active sessions matching filter."
-                        : "Start Local Mixed Proxy or System Tunnel to inspect live L4/L7 sessions."
+                        : "等待本地代理或系统隧道的连接快照。"
                 )
                 .font(.system(size: 12, design: .monospaced))
                 .monospacedDigit()
@@ -954,12 +991,7 @@ struct LiveConnectionsPlaneView: View {
                                 .monospacedDigit()
                                 .foregroundStyle(palette.inkMuted)
                         }
-                        Button("Trace") {
-                            Task {
-                                await store.runTrace(connectionID: conn.id)
-                                store.selectedSection = .trace
-                            }
-                        }
+                        Button("详情") { selectedID = conn.id }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
@@ -986,7 +1018,7 @@ struct RouteTracePlaneView: View {
         VStack(alignment: .leading, spacing: 14) {
             InstrumentPlane {
                 HStack {
-                    Text("ROUTE TRACE & RULE SIMULATOR")
+                    Text("路由模拟")
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundStyle(palette.inkMuted)
                     Spacer()
@@ -1250,7 +1282,7 @@ struct DoctorDiagnosticsPlaneView: View {
         VStack(alignment: .leading, spacing: 14) {
             InstrumentPlane {
                 HStack {
-                    Text("DOCTOR & MEMORY PRESSURE CONTROLS")
+                    Text("内核运行诊断")
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundStyle(palette.inkMuted)
                     Spacer()
@@ -1290,6 +1322,14 @@ struct DoctorDiagnosticsPlaneView: View {
                 }
             }
 
+            InstrumentPlane {
+                Label("DNS 与 Fake-IP", systemImage: "network").font(.headline)
+                LabeledContent("DNS", value: store.snapshot.map { $0.takeover.dns_enabled ? "已启用" : "已关闭" } ?? "等待快照")
+                if let pool = store.snapshot?.takeover.fake_ip_pool {
+                    LabeledContent("IPv4 地址池", value: "\(pool.ipv4_used) / \(pool.ipv4_capacity)")
+                    LabeledContent("IPv6 地址池", value: "\(pool.ipv6_used) / \(pool.ipv6_capacity)")
+                }
+            }
             if let events = store.snapshot?.events, !events.isEmpty {
                 InstrumentPlane {
                     Text("REDACTED RUNTIME EVENT RING (\(events.count))")
@@ -1315,6 +1355,51 @@ struct DoctorDiagnosticsPlaneView: View {
                     }
                 }
             }
+        }
+    }
+}
+
+@MainActor
+struct ClientSettingsView: View {
+    let store: ClashNextStore
+    @AppStorage("client.accent") private var accent = ClientAccent.blue
+    #if os(macOS)
+    @AppStorage("client.menuRate") private var menuRate = false
+    #endif
+    @AppStorage("client.appearance") private var appearance = ClientAppearance.system
+
+    var body: some View {
+        InstrumentPlane {
+            Label("外观", systemImage: "circle.lefthalf.filled").font(.headline)
+            Picker("主题", selection: $appearance) {
+                ForEach(ClientAppearance.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }.pickerStyle(.segmented)
+            Divider()
+            Picker("控件强调色", selection: $accent) {
+                ForEach(ClientAccent.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            #if os(macOS)
+            Toggle("菜单栏显示下载速率", isOn: $menuRate)
+            #endif
+            LabeledContent("监听地址", value: store.snapshot?.takeover.listen_addr ?? "未观测")
+            LabeledContent("系统隧道", value: store.systemTunnelStatusLabel)
+            LabeledContent("网络范围", value: store.snapshot?.takeover.network_scope ?? "未观测")
+        }
+    }
+}
+
+@MainActor
+struct RuntimeSummaryCard: View {
+    let store: ClashNextStore
+
+    var body: some View {
+        InstrumentPlane {
+            Label("运行概览", systemImage: "chart.xyaxis.line").font(.headline)
+            let exit = store.snapshot?.nodes.values.compactMap(\.exit_observation).max { $0.observed_unix_ms < $1.observed_unix_ms }
+            LabeledContent("最近观测出口", value: exit?.exit_ip ?? "未观测")
+            LabeledContent("ASN", value: exit?.asn ?? "未观测")
+            LabeledContent("运行规则", value: store.snapshot.map { String($0.rule_count) } ?? "等待快照")
+            LabeledContent("活跃连接", value: store.snapshot.map { String($0.counts.active_connections) } ?? "等待快照")
         }
     }
 }

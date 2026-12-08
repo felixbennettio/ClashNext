@@ -11,19 +11,19 @@ struct InstrumentPalette: Sendable {
     let isDark: Bool
 
     var canvas: Color {
-        isDark ? Self.hex(0x0D, 0x10, 0x15) : Self.hex(0xF7, 0xF8, 0xFA)
+        isDark ? Self.hex(0x0D, 0x11, 0x17) : Self.hex(0xF4, 0xF6, 0xFA)
     }
 
     var plane: Color {
-        isDark ? Self.hex(0x15, 0x1A, 0x22) : Self.hex(0xFF, 0xFF, 0xFF)
+        isDark ? Self.hex(0x16, 0x1C, 0x26) : Self.hex(0xFF, 0xFF, 0xFF)
     }
 
     var recessed: Color {
-        isDark ? Self.hex(0x10, 0x14, 0x1B) : Self.hex(0xF1, 0xF3, 0xF7)
+        isDark ? Self.hex(0x11, 0x16, 0x1F) : Self.hex(0xED, 0xF1, 0xF7)
     }
 
     var hairline: Color {
-        isDark ? Self.hex(0x23, 0x2B, 0x38) : Self.hex(0xE5, 0xE8, 0xEE)
+        isDark ? Self.hex(0x23, 0x2B, 0x38) : Self.hex(0xE2, 0xE8, 0xF0)
     }
 
     var inkPrimary: Color {
@@ -68,7 +68,8 @@ enum SignalTone: Sendable {
 }
 
 enum InstrumentFormat {
-    static func rate(_ bytesPerSec: UInt64) -> String {
+    static func rate(_ bytesPerSec: UInt64?) -> String {
+        guard let bytesPerSec else { return "—" }
         if bytesPerSec == 0 { return "0 B/s" }
         let units = ["B/s", "KB/s", "MB/s", "GB/s"]
         var value = Double(bytesPerSec)
@@ -83,7 +84,8 @@ enum InstrumentFormat {
         return String(format: "%.1f %@", value, units[idx])
     }
 
-    static func bytes(_ total: UInt64) -> String {
+    static func bytes(_ total: UInt64?) -> String {
+        guard let total else { return "—" }
         if total == 0 { return "0 B" }
         let units = ["B", "KB", "MB", "GB", "TB"]
         var value = Double(total)
@@ -106,8 +108,8 @@ enum InstrumentFormat {
     static func rttTone(_ ms: UInt64?, healthy: Bool?) -> SignalTone {
         if healthy == false { return .blocked }
         guard let ms else { return healthy == true ? .healthy : .neutral }
-        if ms <= 180 { return .healthy }
-        if ms <= 450 { return .degraded }
+        if ms < 80 { return .healthy }
+        if ms <= 180 { return .degraded }
         return .blocked
     }
 
@@ -135,9 +137,10 @@ struct InstrumentPlane<Content: View>: View {
             .padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(recessed ? palette.recessed : palette.plane)
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .shadow(color: .black.opacity(palette.isDark ? 0 : 0.045), radius: 5, y: 2)
             .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
                     .strokeBorder(palette.hairline, lineWidth: 1)
             )
     }
@@ -183,66 +186,70 @@ struct SignalWaveformView: View {
 
     var body: some View {
         let palette = InstrumentPalette(isDark: colorScheme == .dark)
-        let padded = normalizedSeries()
-        let peakBps = padded.map { max($0.up_bps, $0.down_bps) }.max() ?? 0
-        let ceiling = max(peakBps, 1024)
-        let threshold = filterPeaksOnly ? UInt64(Double(ceiling) * 0.25) : 0
-
+        let history = samples.suffix(60)
+        let peak = history.map { max($0.up_bps, $0.down_bps) }.max() ?? 0
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("60S TELEMETRY RING")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(palette.inkMuted)
+                Text("实时速率")
                 Spacer()
-                Text("PEAK \(InstrumentFormat.rate(peakBps))")
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(palette.inkSecondary)
+                Text("↑ 上传").foregroundStyle(InstrumentPalette.healthy)
+                Text("↓ 下载").foregroundStyle(InstrumentPalette.focus)
             }
-
-            GeometryReader { geo in
-                let count = max(padded.count, 1)
-                let spacing: CGFloat = 2
-                let barWidth = max(1.5, (geo.size.width - CGFloat(count - 1) * spacing) / CGFloat(count))
-                HStack(alignment: .bottom, spacing: spacing) {
-                    ForEach(Array(padded.enumerated()), id: \.offset) { _, sample in
-                        let combined = max(sample.down_bps, sample.up_bps)
-                        let visibleValue = combined >= threshold ? combined : 0
-                        let ratio = min(1.0, CGFloat(visibleValue) / CGFloat(ceiling))
-                        let barHeight = max(2.0, ratio * max(geo.size.height, 8))
-                        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                            .fill(
-                                visibleValue == 0
-                                    ? palette.hairline
-                                    : (sample.down_bps >= sample.up_bps
-                                        ? InstrumentPalette.focus
-                                        : InstrumentPalette.healthy)
-                            )
-                            .frame(width: barWidth, height: barHeight)
+            .font(.caption)
+            if history.isEmpty {
+                Text("等待流量采样").font(.caption).foregroundStyle(palette.inkSecondary)
+            } else {
+                Canvas { context, size in
+                    func plot(_ values: [UInt64], color: Color) {
+                        var line = Path()
+                        for (index, value) in values.enumerated() {
+                            let ratio = CGFloat(value) / CGFloat(max(1, peak))
+                            let x = CGFloat(index) / CGFloat(max(1, values.count - 1)) * size.width
+                            let y = size.height - 2 - ((filterPeaksOnly && ratio < 0.25) ? 0 : ratio) * (size.height - 4)
+                            let point = CGPoint(x: x, y: y)
+                            if index == 0 { line.move(to: point) } else { line.addLine(to: point) }
+                            if values.count == 1 {
+                                context.fill(Path(ellipseIn: CGRect(x: x, y: y - 2, width: 4, height: 4)), with: .color(color))
+                            }
+                        }
+                        context.stroke(line, with: .color(color), lineWidth: 2)
                     }
+                    plot(history.map(\.down_bps), color: InstrumentPalette.focus)
+                    plot(history.map(\.up_bps), color: InstrumentPalette.healthy)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                .frame(height: 50)
+                .accessibilityLabel("流量峰值 \(InstrumentFormat.rate(peak))")
             }
-            .frame(height: 36)
         }
-        .padding(8)
-        .background(palette.recessed)
-        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(palette.hairline, lineWidth: 1)
-        )
+        .padding(10)
+        .background(palette.recessed, in: RoundedRectangle(cornerRadius: 10))
     }
+}
 
-    private func normalizedSeries() -> [TrafficSampleV2] {
-        let targetCount = 48
-        if samples.count >= targetCount {
-            return Array(samples.suffix(targetCount))
+enum ClientAppearance: String, CaseIterable {
+    case system = "跟随系统"
+    case light = "浅色"
+    case dark = "深色"
+
+    var scheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
         }
-        let padCount = targetCount - samples.count
-        let zeros = (0..<padCount).map { idx in
-            TrafficSampleV2(unix_sec: UInt64(idx), up_bps: 0, down_bps: 0)
+    }
+}
+
+enum ClientAccent: String, CaseIterable {
+    case blue = "蓝色"
+    case teal = "青色"
+    case purple = "紫色"
+
+    var color: Color {
+        switch self {
+        case .blue: .blue
+        case .teal: .teal
+        case .purple: .purple
         }
-        return zeros + samples
     }
 }

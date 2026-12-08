@@ -5,7 +5,7 @@ import SwiftUI
 import AppKit
 #endif
 
-// MARK: - iPhone One-Handed 4-Tab Instrument View
+// MARK: - iPhone One-Handed 5-Tab Instrument View
 
 @MainActor
 struct CompactPhoneInstrumentView: View {
@@ -19,82 +19,46 @@ struct CompactPhoneInstrumentView: View {
     var body: some View {
         let palette = InstrumentPalette(isDark: colorScheme == .dark)
         TabView(selection: $store.selectedCompactTab) {
-            NavigationStack {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        compactSignalCard(palette: palette)
-                        StatusBannersView(store: store)
-                        PendingDiffBannerView(store: store)
-                        ProfileControlPlaneView(store: store, onOpenProfile: onOpenProfile)
-                        TakeoverControlPlaneView(store: store)
-                    }
-                    .padding(14)
-                }
-                .background(palette.canvas)
-                .navigationTitle("ClashNext")
-                #if os(iOS)
-                .navigationBarTitleDisplayMode(.inline)
-                #endif
+            page("首页", symbol: "house", tab: 0) {
+                compactSignalCard(palette: palette)
+                StatusBannersView(store: store)
+                PendingDiffBannerView(store: store)
+                ProfileControlPlaneView(store: store, onOpenProfile: onOpenProfile)
+                TakeoverControlPlaneView(store: store)
+                RuntimeSummaryCard(store: store)
             }
-            .tabItem {
-                Label("Dashboard", systemImage: "waveform.path.ecg")
+            page("策略", symbol: "slider.horizontal.3", tab: 1) {
+                RoutingModeSelectorStrip(store: store)
+                PolicyGroupsPlaneView(store: store)
             }
-            .tag(0)
-
-            NavigationStack {
-                ScrollView {
-                    PolicyGroupsPlaneView(store: store)
-                        .padding(14)
-                }
-                .background(palette.canvas)
-                .navigationTitle("Policy Groups")
-                #if os(iOS)
-                .navigationBarTitleDisplayMode(.inline)
-                #endif
+            page("连接", symbol: "point.3.connected.trianglepath.dotted", tab: 2) {
+                LiveConnectionsPlaneView(store: store)
             }
-            .tabItem {
-                Label("Groups", systemImage: "slider.horizontal.3")
+            page("配置", symbol: "doc.on.doc", tab: 3) {
+                StatusBannersView(store: store)
+                PendingDiffBannerView(store: store)
+                ProfileControlPlaneView(store: store, onOpenProfile: onOpenProfile)
+                ProfileDiffPlaneView(store: store, onOpenDiffFile: onOpenDiffFile)
             }
-            .tag(1)
-
-            NavigationStack {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        RouteTracePlaneView(store: store)
-                        LiveConnectionsPlaneView(store: store)
-                    }
-                    .padding(14)
-                }
-                .background(palette.canvas)
-                .navigationTitle("Trace & Sessions")
-                #if os(iOS)
-                .navigationBarTitleDisplayMode(.inline)
-                #endif
+            page("更多", symbol: "ellipsis.circle", tab: 4) {
+                StatusBannersView(store: store)
+                RouteTracePlaneView(store: store)
+                ClientSettingsView(store: store)
+                DoctorDiagnosticsPlaneView(store: store, onExportDiagnostics: onExportDiagnostics)
             }
-            .tabItem {
-                Label("Trace", systemImage: "arrow.triangle.branch")
-            }
-            .tag(2)
-
-            NavigationStack {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        ProfileDiffPlaneView(store: store, onOpenDiffFile: onOpenDiffFile)
-                        DoctorDiagnosticsPlaneView(store: store, onExportDiagnostics: onExportDiagnostics)
-                    }
-                    .padding(14)
-                }
-                .background(palette.canvas)
-                .navigationTitle("Diagnostics")
-                #if os(iOS)
-                .navigationBarTitleDisplayMode(.inline)
-                #endif
-            }
-            .tabItem {
-                Label("Diagnostics", systemImage: "stethoscope")
-            }
-            .tag(3)
         }
+    }
+
+    private func page<Content: View>(_ title: String, symbol: String, tab: Int, @ViewBuilder content: () -> Content) -> some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14, content: content).padding(14)
+            }
+            .background(InstrumentPalette(isDark: colorScheme == .dark).canvas)
+            .navigationTitle(title)
+        }
+        .tabItem { Label(title, systemImage: symbol) }
+        .tag(tab)
     }
 
     @ViewBuilder
@@ -108,11 +72,11 @@ struct CompactPhoneInstrumentView: View {
                 RoutingModeSelectorStrip(store: store)
                 Spacer()
                 VStack(alignment: .trailing, spacing: 2) {
-                    Text("▲ \(InstrumentFormat.rate(store.snapshot?.traffic.up_bps ?? 0))")
+                    Text("▲ \(InstrumentFormat.rate(store.snapshot?.traffic.up_bps))")
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .monospacedDigit()
                         .foregroundStyle(InstrumentPalette.healthy)
-                    Text("▼ \(InstrumentFormat.rate(store.snapshot?.traffic.down_bps ?? 0))")
+                    Text("▼ \(InstrumentFormat.rate(store.snapshot?.traffic.down_bps))")
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .monospacedDigit()
                         .foregroundStyle(InstrumentPalette.focus)
@@ -154,10 +118,10 @@ struct MacMenuBarMicroPanelView: View {
             RoutingModeSelectorStrip(store: store)
 
             HStack {
-                Text("▲ \(InstrumentFormat.rate(store.snapshot?.traffic.up_bps ?? 0))")
+                Text("▲ \(InstrumentFormat.rate(store.snapshot?.traffic.up_bps))")
                     .foregroundStyle(InstrumentPalette.healthy)
                 Spacer()
-                Text("▼ \(InstrumentFormat.rate(store.snapshot?.traffic.down_bps ?? 0))")
+                Text("▼ \(InstrumentFormat.rate(store.snapshot?.traffic.down_bps))")
                     .foregroundStyle(InstrumentPalette.focus)
             }
             .font(.system(size: 12, weight: .semibold, design: .monospaced))
@@ -179,6 +143,7 @@ struct MacMenuBarMicroPanelView: View {
                     Task { await store.toggleLocalRuntime() }
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(store.isLocalRuntimeBusy)
                 .tint(store.isLocalRuntimeRunning ? InstrumentPalette.blocked : InstrumentPalette.healthy)
                 .controlSize(.small)
             }
@@ -248,13 +213,15 @@ struct MacMenuBarMicroPanelView: View {
             Divider()
 
             HStack(spacing: 8) {
-                Button("Open Main Window") {
-                    openWindow(id: "main")
-                    NSApplication.shared.activate()
+                Menu("打开页面") {
+                    ForEach(WorkbenchSection.allCases) { page in
+                        Button {
+                            store.selectedSection = page
+                            openWindow(id: "main")
+                            NSApplication.shared.activate()
+                        } label: { Label(page.rawValue, systemImage: page.symbol) }
+                    }
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(InstrumentPalette.focus)
-                .controlSize(.small)
 
                 Button("Copy Proxy Env") {
                     InstrumentFormat.copyToClipboard(store.proxyEnvCommand)

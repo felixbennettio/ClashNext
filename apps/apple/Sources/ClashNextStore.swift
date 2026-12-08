@@ -141,21 +141,22 @@ actor LocalRuntimeDriver {
 }
 
 enum WorkbenchSection: String, CaseIterable, Identifiable, Sendable {
-    case overview = "Overview & Groups"
-    case connections = "Connections"
-    case trace = "Route Trace"
-    case diff = "Profile & Diff"
-    case doctor = "Diagnostics"
+    case overview = "首页"
+    case policies = "策略"
+    case connections = "连接"
+    case profiles = "配置"
+    case advanced = "高级功能"
+    case settings = "设置"
 
     var id: String { rawValue }
-
     var symbol: String {
         switch self {
-        case .overview: "slider.horizontal.3"
+        case .overview: "house"
+        case .policies: "slider.horizontal.3"
         case .connections: "point.3.connected.trianglepath.dotted"
-        case .trace: "arrow.triangle.branch"
-        case .diff: "arrow.left.arrow.right.square"
-        case .doctor: "stethoscope"
+        case .profiles: "doc.on.doc"
+        case .advanced: "stethoscope"
+        case .settings: "gearshape"
         }
     }
 }
@@ -248,7 +249,7 @@ final class ClashNextStore {
         case .unavailable:
             return "VPN Entitlement Required for System Tunnel"
         case .unknown:
-            return "Tunnel Ready (Not Installed)"
+            return "Checking VPN configuration…"
         case .empty:
             return "System Tunnel Not Installed"
         case .multiple:
@@ -322,6 +323,15 @@ final class ClashNextStore {
         guard !bootstrapped else { return }
         bootstrapped = true
         let args = ProcessInfo.processInfo.arguments
+        #if os(macOS)
+        if let index = args.firstIndex(of: "--review-page"), args.indices.contains(index + 1) {
+            let pages: [String: WorkbenchSection] = [
+                "home": .overview, "policy": .policies, "connections": .connections,
+                "profiles": .profiles, "advanced": .advanced, "settings": .settings
+            ]
+            if let page = pages[args[index + 1]] { selectedSection = page }
+        }
+        #endif
         await refreshTunnelPreferences()
         if args.contains("--load-sample") {
             await loadSampleProfile()
@@ -348,6 +358,7 @@ final class ClashNextStore {
         } else if !shouldPoll {
             pollTask?.cancel()
             pollTask = nil
+            snapshot = nil
         }
     }
 
@@ -689,15 +700,21 @@ final class ClashNextStore {
         if isSystemTunnelConnected {
             if let data = await sendTunnelIPC(["op": "snapshot"]),
                let decoded = try? JSONDecoder().decode(RuntimeSnapshotV2.self, from: data) {
+                guard isSystemTunnelConnected else { return }
                 snapshot = decoded
                 activeMode = RoutingModeOption(slug: decoded.mode)
-                return
+            } else {
+                snapshot = nil
             }
+            return
         }
         if isLocalRuntimeRunning {
             if let live = await localDriver.snapshot() {
+                guard isLocalRuntimeRunning, !isSystemTunnelConnected else { return }
                 snapshot = live
                 activeMode = RoutingModeOption(slug: live.mode)
+            } else {
+                snapshot = nil
             }
         }
     }

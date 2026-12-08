@@ -34,6 +34,38 @@ enum Appearance {
     Dark,
 }
 
+impl Appearance {
+    fn path() -> Option<PathBuf> {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))?;
+        Some(base.join("clashnext").join("appearance"))
+    }
+
+    fn load() -> Self {
+        let value = Self::path().and_then(|p| std::fs::read_to_string(p).ok());
+        match value.as_deref().map(str::trim) {
+            Some("dark") => Self::Dark,
+            Some("light") => Self::Light,
+            _ => Self::System,
+        }
+    }
+
+    fn save(self) -> std::io::Result<()> {
+        if let Some(path) = Self::path() {
+            std::fs::create_dir_all(path.parent().expect("appearance has a parent"))?;
+            let value = match self {
+                Self::Dark => "dark",
+                Self::Light => "light",
+                Self::System => "system",
+            };
+            std::fs::write(path, value)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Message {
     Page(Page),
@@ -119,7 +151,7 @@ pub fn run(
                 appearance: if dark {
                     Appearance::Dark
                 } else {
-                    Appearance::System
+                    Appearance::load()
                 },
                 system_dark: false,
                 tray: desktop::Tray::start(),
@@ -221,6 +253,9 @@ impl Dashboard {
             }
             Message::Theme(choice) => {
                 self.appearance = choice;
+                if let Err(err) = choice.save() {
+                    eprintln!("Could not save appearance: {err}");
+                }
                 if choice == Appearance::System {
                     return Task::perform(desktop::system_dark(), Message::SystemDark);
                 }

@@ -15,6 +15,21 @@ namespace ClashNext.Instrument;
 
 public sealed partial class MainWindow
 {
+    private void ResizeHome(object sender, SizeChangedEventArgs e)
+    {
+        bool narrow = e.NewSize.Width < 560;
+        RightTrack.Width = narrow ? new GridLength(0) : new GridLength(2, GridUnitType.Star);
+        HomeGrid.ColumnSpacing = narrow ? 0 : 12;
+        while (HomeGrid.RowDefinitions.Count < (narrow ? 4 : 2))
+            HomeGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        Grid.SetColumn(TakeoverCard, narrow ? 0 : 1);
+        Grid.SetRow(TakeoverCard, narrow ? 1 : 0);
+        Grid.SetRow(GroupCard, narrow ? 2 : 1);
+        Grid.SetColumn(ExitCard, narrow ? 0 : 1);
+        Grid.SetRow(ExitCard, narrow ? 3 : 1);
+        while (!narrow && HomeGrid.RowDefinitions.Count > 2) HomeGrid.RowDefinitions.RemoveAt(2);
+    }
+
     internal void OpenPage(int index)
     {
         Nav.SelectedItem = Nav.MenuItems[index];
@@ -30,6 +45,7 @@ public sealed partial class MainWindow
         int selected = sender.MenuItems.IndexOf(item);
         for (int i = 0; i < pages.Length; i++) pages[i].Visibility = i == selected ? Visibility.Visible : Visibility.Collapsed;
         Heading.Text = (string)item.Content;
+        HomeSubtitle.Visibility = Home.Visibility;
         Scroller.ChangeView(null, 0, null, true);
         PaintNodes(); PaintSessions();
     }
@@ -64,7 +80,7 @@ public sealed partial class MainWindow
             _ => (Microsoft.UI.Colors.RoyalBlue, "蓝色")
         };
         var brush = new SolidColorBrush(color);
-        Upload.Stroke = Heading.Foreground = brush;
+        Upload.Stroke = brush;
         tray.SetAccent(brush); ChartLegend.Text = $"{name} ↑ 上传　绿色 ↓ 下载";
         try { if (!smoke) File.WriteAllText(ThemeFile + ".accent", AccentChoice.SelectedIndex.ToString()); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { Notice.Text = "本次强调色已应用，无法保存偏好。"; }
@@ -90,6 +106,20 @@ public sealed partial class MainWindow
             upload.Add(new Point(x, Y("up_bps"))); download.Add(new Point(x, Y("down_bps")));
         }
         Upload.Points = upload; Download.Points = download;
+        var area = new PointCollection();
+        if (download.Count > 1)
+        {
+            area.Add(new Point(0, 86));
+            foreach (var point in download) area.Add(point);
+            area.Add(new Point(400, 86));
+        }
+        DownloadArea.Points = area;
+        ChartEmpty.Text = history.Length < 2 ? "等待速率采样" : peak == 0 ? "当前无流量" : "";
+        CoreState.Text = runtime.Running ? "本地核心运行中" : "本地核心已停止";
+        var groups = sample?["group_order"]?.AsArray();
+        HomeGroups.Text = groups is { Count: > 0 }
+            ? string.Join("\n", groups.Take(3).Select(g => $"{Alias((string?)g, "Group")}   →   {Alias((string?)sample?["groups"]?[(string)g!]?["now"], "Node")}"))
+            : "暂无策略组";
         var takeover = sample?["takeover"]; var pool = takeover?["fake_ip_pool"];
         Diagnostics.Text = $"DNS · {((bool?)takeover?["dns_enabled"] switch { true => "已启用", false => "已关闭", _ => "—" })}\nIPv4 · {Number(pool?["ipv4_used"])} / {Number(pool?["ipv4_capacity"])}\nIPv6 · {Number(pool?["ipv6_used"])} / {Number(pool?["ipv6_capacity"])}";
         ListenerInfo.Text = "监听地址　" + (runtime.Listener ?? "—");

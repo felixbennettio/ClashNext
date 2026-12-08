@@ -20,71 +20,76 @@
         <Button Content="收起到托盘" Margin="12" Click="ShowTray"/>
       </NavigationView.PaneFooter>
       <ScrollViewer x:Name="Scroller" Background="{ThemeResource CanvasBrush}">
-        <StackPanel Padding="24" Spacing="16" MaxWidth="1260">
-          <TextBlock x:Name="Heading" FontSize="30" FontWeight="SemiBold"/>
-          <TextBlock x:Name="Notice" TextWrapping="Wrap" Foreground="{ThemeResource StaleBrush}"/>
-          <StackPanel x:Name="Home" Spacing="12">
+        <StackPanel Padding="20,16" Spacing="12" MaxWidth="1260">
+          <StackPanel Spacing="2">
+            <TextBlock x:Name="Heading" FontSize="28" FontWeight="SemiBold" Foreground="{ThemeResource InkBrush}"/>
+            <TextBlock x:Name="HomeSubtitle" Text="本地核心监听、系统接管与实时链路状态总览" Style="{StaticResource Caption}"/>
+            <TextBlock x:Name="Notice" TextWrapping="Wrap" Foreground="{ThemeResource StaleBrush}"/>
+          </StackPanel>
+          <StackPanel x:Name="Home" Spacing="12" SizeChanged="ResizeHome">
             <Border Style="{StaticResource Module}">
-              <StackPanel Spacing="10">
-                <TextBlock Text="本地代理" Style="{StaticResource Section}"/>
-                <StackPanel Orientation="Horizontal" Spacing="8">
-                  <Grid Width="9">
-                    <Ellipse x:Name="Healthy" Height="9" Fill="{ThemeResource HealthyBrush}"/>
-                    <Ellipse x:Name="Stale" Height="9" Fill="{ThemeResource StaleBrush}"/>
-                    <Ellipse x:Name="Stopped" Height="9" Fill="{ThemeResource StoppedBrush}"/>
-                  </Grid>
-                  <TextBlock x:Name="Status" TextWrapping="Wrap"/>
+              <Grid ColumnSpacing="10">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <Grid Width="12">
+                  <Ellipse x:Name="Healthy" Height="12" Fill="{ThemeResource HealthyBrush}"/>
+                  <Ellipse x:Name="Stale" Height="12" Fill="{ThemeResource StaleBrush}"/>
+                  <Ellipse x:Name="Stopped" Height="12" Fill="{ThemeResource StoppedBrush}"/>
+                </Grid>
+                <StackPanel Grid.Column="1" Spacing="2">
+                  <TextBlock x:Name="CoreState" Style="{StaticResource Section}"/>
+                  <TextBlock x:Name="Status" Style="{StaticResource Caption}" TextWrapping="Wrap"/>
+                  <TextBlock x:Name="Rules" Style="{StaticResource Caption}" TextWrapping="Wrap"/>
                 </StackPanel>
-                <StackPanel Orientation="Horizontal" Spacing="8">
-                  <Button x:Name="Run" Click="ToggleRuntime"/>
-                  <Button Content="选择配置" Tag="3" Click="Jump"/>
-                </StackPanel>
-              </StackPanel>
+                <Button Grid.Column="2" x:Name="Run" Click="ToggleRuntime" VerticalAlignment="Center"/>
+              </Grid>
             </Border>
-            <Grid ColumnSpacing="12">
-              <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="3*"/>
-                <ColumnDefinition Width="2*"/>
-              </Grid.ColumnDefinitions>
-              <Border Style="{StaticResource Module}">
-                <StackPanel Spacing="8">
-                  <TextBlock Text="实时流量" Style="{StaticResource Section}"/>
+            <Grid x:Name="HomeGrid" RowSpacing="12" ColumnSpacing="12">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="3*"/><ColumnDefinition x:Name="RightTrack" Width="2*"/></Grid.ColumnDefinitions>
+              <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+              <Border x:Name="RateCard" Style="{StaticResource Module}">
+                <StackPanel Spacing="6">
+                  <TextBlock Text="实时吞吐速率" Style="{StaticResource Section}"/>
                   <TextBlock x:Name="Traffic" Style="{StaticResource Reading}"/>
-                  <Viewbox Height="88" Stretch="Fill">
-                    <Grid Width="400" Height="88">
-                      <Polyline x:Name="Upload" Stroke="{ThemeResource AccentBrush}" StrokeThickness="2"/>
+                  <Grid Height="104" Background="{ThemeResource CanvasBrush}" CornerRadius="5">
+                    <Viewbox Stretch="Fill"><Grid Width="400" Height="88">
+                      <Path Data="M0,21 H400 M0,43 H400 M0,65 H400 M0,86 H400" Stroke="{ThemeResource LineBrush}"/>
+                      <Polygon x:Name="DownloadArea" Fill="{ThemeResource HealthyBrush}" Opacity="0.13"/>
                       <Polyline x:Name="Download" Stroke="{ThemeResource HealthyBrush}" StrokeThickness="2"/>
-                    </Grid>
-                  </Viewbox>
-                  <TextBlock x:Name="ChartLegend" Text="↑ 上传　↓ 下载" Style="{StaticResource Caption}"/>
+                      <Polyline x:Name="Upload" Stroke="{ThemeResource AccentBrush}" StrokeThickness="2"/>
+                    </Grid></Viewbox>
+                    <TextBlock x:Name="ChartEmpty" Style="{StaticResource Caption}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                  </Grid>
+                  <TextBlock x:Name="ChartLegend" Style="{StaticResource Caption}"/>
                   <TextBlock x:Name="Totals" TextWrapping="Wrap" Style="{StaticResource Caption}"/>
+                  <TextBlock x:Name="Inbound" Style="{StaticResource Caption}"/>
                 </StackPanel>
               </Border>
-              <Border Grid.Column="1" Style="{StaticResource Module}">
+              <Border x:Name="TakeoverCard" Grid.Column="1" Style="{StaticResource Module}">
                 <StackPanel Spacing="6">
-                  <TextBlock Text="规则与连接" Style="{StaticResource Section}"/>
-                  <TextBlock x:Name="Rules"/>
-                  <TextBlock x:Name="Inbound"/>
-                  <TextBlock Text="活动链路" Style="{StaticResource Caption}"/>
-                  <TextBlock x:Name="Chain" TextWrapping="Wrap"/>
+                  <TextBlock Text="网络接管" Style="{StaticResource Section}"/>
+                  <TextBlock Text="系统代理 · WinINet" FontWeight="SemiBold"/>
+                  <TextBlock x:Name="Integration" TextWrapping="Wrap" Style="{StaticResource Caption}"/>
+                  <Button x:Name="SystemControl" Click="ToggleSystem"/>
+                  <Border Height="1" Background="{ThemeResource LineBrush}" Margin="0,3"/>
+                  <TextBlock Text="虚拟网卡 TUN" FontWeight="SemiBold"/>
+                  <TextBlock Text="此发行版仅支持本地代理" Style="{StaticResource Caption}"/>
+                </StackPanel>
+              </Border>
+              <Border x:Name="GroupCard" Grid.Row="1" Style="{StaticResource Module}">
+                <StackPanel Spacing="6">
+                  <TextBlock Text="快捷策略组" Style="{StaticResource Section}"/>
+                  <TextBlock x:Name="HomeGroups" TextWrapping="Wrap"/>
                   <Button Content="查看策略组 →" Tag="1" Click="Jump"/>
                 </StackPanel>
               </Border>
+              <Border x:Name="ExitCard" Grid.Row="1" Grid.Column="1" Style="{StaticResource Module}">
+                <StackPanel Spacing="6">
+                  <TextBlock Text="当前观测出口" Style="{StaticResource Section}"/>
+                  <TextBlock x:Name="ExitReading" Style="{StaticResource Reading}"/>
+                  <TextBlock x:Name="Chain" TextWrapping="Wrap" Style="{StaticResource Caption}"/>
+                </StackPanel>
+              </Border>
             </Grid>
-            <Border Style="{StaticResource Module}">
-              <StackPanel Spacing="8">
-                <TextBlock Text="网络接管" Style="{StaticResource Section}"/>
-                <TextBlock x:Name="Integration" TextWrapping="Wrap"/>
-                <Button x:Name="SystemControl" Click="ToggleSystem"/>
-                <TextBlock Text="TUN · 此 Windows 发行版仅支持本地代理" Style="{StaticResource Caption}"/>
-              </StackPanel>
-            </Border>
-            <Border Style="{StaticResource Module}">
-              <StackPanel Spacing="6">
-                <TextBlock Text="当前策略组的出口观测" Style="{StaticResource Section}"/>
-                <TextBlock x:Name="ExitReading" Style="{StaticResource Reading}"/>
-              </StackPanel>
-            </Border>
           </StackPanel>
           <StackPanel x:Name="Policy" Spacing="12" Visibility="Collapsed">
             <Border Style="{StaticResource Module}">

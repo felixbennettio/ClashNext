@@ -30,7 +30,7 @@ public sealed partial class MainWindow
             {
                 Target.Text = "localhost";
                 Route.Text = ClashNext.Windows.Presentation.Trace(await runtime.Trace(Target.Text));
-                if (!Route.Text.Contains("direct") || !Status.Text.Contains("Listening")) throw new InvalidDataException();
+                if (!Route.Text.Contains("direct") || !Status.Text.Contains("监听中")) throw new InvalidDataException();
                 await Capture(Surface, "console", theme, commit, output);
                 tray.ShowAtTray();
                 await Capture(tray.Root, "flyout", theme, commit, output);

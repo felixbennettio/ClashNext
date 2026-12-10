@@ -40,15 +40,14 @@ final class InspectorTests: XCTestCase {
         try selectTab("配置", in: app)
         let openProfile = app.buttons["open-profile-button"].firstMatch
         let cancelButton = app.buttons["Cancel"].firstMatch
-        for attempt in 0..<2 {
-            XCTAssertTrue(openProfile.waitForExistence(timeout: 15))
-            // The first simulator tap can finish without presenting the picker.
-            // Retry only while the profile button is still visible and actionable.
-            guard openProfile.isHittable else { break }
+        tapMakingVisible(openProfile, in: app)
+        if !cancelButton.waitForExistence(timeout: 8), openProfile.isHittable {
+            // A tap can miss before the profile page finishes its transition.
             openProfile.tap()
-            if cancelButton.waitForExistence(timeout: attempt == 0 ? 8 : 15) { break }
         }
-        guard cancelButton.exists else {
+        // The system Files view can cover the app before it exposes its Cancel button.
+        guard cancelButton.waitForExistence(timeout: 40) else {
+            capture("Document-picker-timeout", app: app)
             XCTFail("Missing document picker Cancel button\n\(app.debugDescription)")
             return
         }

@@ -729,13 +729,23 @@ final class ClashNextStore {
     }
 
     func updateTunnelStatus() {
-        vpnStatus = installedTunnelManager?.connection.status
+        let connection = installedTunnelManager?.connection
+        vpnStatus = connection?.status
         ensurePollingState()
         if isSystemTunnelConnected {
+            tunnelNotice = nil
             Task { await refreshLiveSnapshot() }
+        } else if vpnStatus == .disconnected, let connection {
+            connection.fetchLastDisconnectError { [weak self] error in
+                guard let error else { return }
+                let description = error.localizedDescription
+                Task { @MainActor [weak self] in
+                    guard let self, self.vpnStatus == .disconnected else { return }
+                    self.tunnelNotice = "Tunnel disconnected: \(description)"
+                }
+            }
         }
     }
-
     func refreshTunnelPreferences() async {
         guard let providerBundleID else {
             tunnelPreferences = .unavailable
@@ -832,10 +842,9 @@ final class ClashNextStore {
                 continuation.resume(returning: error?.localizedDescription)
             }
         }
-        if saveError != nil {
+        if let saveError {
             _ = await Task.detached { keychain.removeUnreferenced(keychainItem) }.value
-            vpnEntitlementRequired = true
-            tunnelNotice = "VPN Entitlement Required for System Tunnel."
+            tunnelNotice = "Couldn’t save VPN configuration: \(saveError)"
             return
         }
 
@@ -854,8 +863,7 @@ final class ClashNextStore {
             updateTunnelStatus()
             tunnelNotice = "System Tunnel start requested."
         } catch {
-            vpnEntitlementRequired = true
-            tunnelNotice = "VPN Entitlement Required for System Tunnel."
+            tunnelNotice = "Couldn’t start System Tunnel: \(error.localizedDescription)"
         }
     }
 

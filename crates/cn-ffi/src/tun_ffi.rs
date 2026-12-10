@@ -206,11 +206,6 @@ pub unsafe extern "C" fn cn_tun_open_with_protect(
         #[cfg(not(unix))]
         let _ = (protect_fn, protect_ctx);
 
-        let mut entries = sessions().lock().ok()?;
-        if entries.by_handle.len() == MAX_SESSIONS {
-            return None;
-        }
-        let handle = entries.last_handle.checked_add(1)?;
         let executor = Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -222,6 +217,17 @@ pub unsafe extern "C" fn cn_tun_open_with_protect(
                 executor.shutdown_background();
                 return None;
             }
+        };
+        let mut entries = sessions().lock().ok()?;
+        if entries.by_handle.len() == MAX_SESSIONS {
+            drop(engine);
+            executor.shutdown_background();
+            return None;
+        }
+        let Some(handle) = entries.last_handle.checked_add(1) else {
+            drop(engine);
+            executor.shutdown_background();
+            return None;
         };
         entries.by_handle.insert(
             handle,

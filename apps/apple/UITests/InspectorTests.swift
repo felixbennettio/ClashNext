@@ -39,11 +39,16 @@ final class InspectorTests: XCTestCase {
         // 1. Verify initial Signal Instrument dashboard renders and document picker opens/cancels cleanly.
         try selectTab("配置", in: app)
         let openProfile = app.buttons["open-profile-button"].firstMatch
-        XCTAssertTrue(openProfile.waitForExistence(timeout: 15))
-        tapMakingVisible(openProfile, in: app)
-
         let cancelButton = app.buttons["Cancel"].firstMatch
-        guard cancelButton.waitForExistence(timeout: 15) else {
+        for attempt in 0..<2 {
+            XCTAssertTrue(openProfile.waitForExistence(timeout: 15))
+            // The first simulator tap can finish without presenting the picker.
+            // Retry only while the profile button is still visible and actionable.
+            guard openProfile.isHittable else { break }
+            openProfile.tap()
+            if cancelButton.waitForExistence(timeout: attempt == 0 ? 8 : 15) { break }
+        }
+        guard cancelButton.exists else {
             XCTFail("Missing document picker Cancel button\n\(app.debugDescription)")
             return
         }

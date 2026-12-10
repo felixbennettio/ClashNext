@@ -44,6 +44,7 @@ targetTemplates:
       properties:
         CNKeychainGroup: $(AppIdentifierPrefix)zone.routeforge.clashnext.tunnel
         CNAppGroup: group.zone.routeforge.clashnext
+        ITSAppUsesNonExemptEncryption: false
     settings:
       base:
         CODE_SIGN_ENTITLEMENTS: Tunnel/ios.entitlements

@@ -6,8 +6,11 @@ use cn_dataplane::{
     runtime::ProxyRuntime,
     tun::{QueueError, UserspaceTunEngine},
 };
-use cn_dns::configured::SharedDns;
-use cn_ir::model::{IrProfile, RoutingMode};
+use cn_dns::{
+    configured::SharedDns,
+    resolver::{tls_connector_from_roots, webpki_root_store, UpstreamEndpoint},
+};
+use cn_ir::model::{DnsConfig, IrProfile, RoutingMode};
 use std::{
     collections::HashMap,
     ffi::{c_char, c_void},
@@ -90,6 +93,51 @@ fn parse_tun_profile(text: &str) -> Option<IrProfile> {
     }
 }
 
+fn first_valid_dns_upstream(raw: &[String], fallback: &str) -> String {
+    if let Ok(tls) = tls_connector_from_roots(webpki_root_store()) {
+        for entry in raw {
+            let trimmed = entry.trim();
+            if !trimmed.is_empty() && UpstreamEndpoint::parse(trimmed, &tls).is_ok() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    fallback.to_owned()
+}
+
+fn build_tun_dns(cfg: &DnsConfig) -> Option<SharedDns> {
+    if let Ok(dns) = SharedDns::from_config(cfg) {
+        return Some(dns);
+    }
+    let mut sanitized = cfg.clone();
+    sanitized.hosts.clear();
+    let listen_ok = sanitized
+        .listen
+        .parse::<std::net::SocketAddr>()
+        .map(|addr| addr.ip().is_loopback())
+        .unwrap_or(false);
+    if !listen_ok {
+        sanitized.listen = "127.0.0.1:1053".to_owned();
+    }
+    sanitized.proxy_nameservers = vec![first_valid_dns_upstream(
+        &cfg.proxy_nameservers,
+        "https://1.1.1.1/dns-query",
+    )];
+    sanitized.direct_nameservers = vec![first_valid_dns_upstream(
+        &cfg.direct_nameservers,
+        "https://223.5.5.5/dns-query",
+    )];
+    if let Some(magic) = sanitized.magic_nameserver.as_deref() {
+        let valid = tls_connector_from_roots(webpki_root_store())
+            .ok()
+            .is_some_and(|tls| UpstreamEndpoint::parse(magic.trim(), &tls).is_ok());
+        if !valid {
+            sanitized.magic_nameserver = None;
+        }
+    }
+    SharedDns::from_config(&sanitized).ok()
+}
+
 /// # Safety
 /// Non-null input pointers must reference the stated lengths for this call.
 /// When `protect_fn` is non-null on Unix targets, `protect_fn(protect_ctx, fd)` must be
@@ -117,7 +165,9 @@ pub unsafe extern "C" fn cn_tun_open_with_protect(
     catch_unwind(AssertUnwindSafe(|| {
         let profile =
             str::from_utf8(unsafe { slice::from_raw_parts(profile, profile_len) }).ok()?;
-        let profile = parse_tun_profile(profile)?;
+        let mut profile = parse_tun_profile(profile)?;
+        // TUN mode terminates L3 packets in userspace and binds no proxy listener.
+        profile.allow_lan = false;
         let runtime = if cnrb_path.is_null() {
             ProxyRuntime::from_profile(&profile).ok()?
         } else {
@@ -129,10 +179,11 @@ pub unsafe extern "C" fn cn_tun_open_with_protect(
             ProxyRuntime::from_profile_and_cnrb_mmap(&profile, Path::new(path_str), true).ok()?
         };
         if profile.dns.enable {
-            runtime.attach_dns(Some(SharedDns::from_config(&profile.dns).ok()?));
+            if let Some(dns) = build_tun_dns(&profile.dns) {
+                runtime.attach_dns(Some(dns));
+            }
         }
         runtime.set_sniff_enabled(sniff == 1);
-
         #[cfg(unix)]
         if let Some(cb) = protect_fn {
             let ctx_addr = protect_ctx as usize;
@@ -522,6 +573,38 @@ mod tests {
             assert_eq!(cn_tun_memory_warning(stale), INVALID);
             assert_eq!(cn_tun_set_mode(stale, CN_MODE_RULE), INVALID);
             assert!(cn_tun_snapshot_json(stale).is_null());
+        }
+    }
+
+    #[test]
+    fn tun_open_accepts_default_dns_multiple_nameservers_and_allow_lan() {
+        unsafe {
+            let profiles: &[&[u8]] = &[
+                // Profile omitting `dns:` (uses DnsConfig::default() with 2 nameservers)
+                b"allow-lan: true\nproxies:\n  - {name: s1, type: socks5, server: 127.0.0.1, port: 1080}\nrules:\n  - MATCH,s1\n",
+                // Profile with multiple DNS nameservers and non-loopback dns.listen
+                b"proxies:\n  - {name: s1, type: socks5, server: 127.0.0.1, port: 1080}\ndns:\n  enable: true\n  listen: '0.0.0.0:1053'\n  nameserver: ['https://dns.google/dns-query', '1.1.1.1:53']\n  direct-nameserver: ['https://doh.pub/dns-query', '223.5.5.5:53']\nrules:\n  - MATCH,s1\n",
+            ];
+            for profile in profiles {
+                let mut handle = cn_tun_open(
+                    profile.as_ptr(),
+                    profile.len(),
+                    ptr::null(),
+                    0,
+                    1500,
+                    1,
+                );
+                assert_ne!(handle, 0, "expected TUN session to open for real-world profile");
+                let snap_ptr = cn_tun_snapshot_json(handle);
+                assert!(!snap_ptr.is_null());
+                let snap: serde_json::Value =
+                    serde_json::from_str(std::ffi::CStr::from_ptr(snap_ptr).to_str().unwrap())
+                        .unwrap();
+                crate::cn_json_free(snap_ptr);
+                assert_eq!(snap["takeover"]["tun_active"], true);
+                assert_eq!(snap["takeover"]["dns_enabled"], true);
+                assert_eq!(cn_tun_close(&mut handle), OK);
+            }
         }
     }
 }

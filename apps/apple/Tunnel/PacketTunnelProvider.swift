@@ -3,16 +3,26 @@ import Darwin
 import Dispatch
 import Foundation
 import NetworkExtension
+import OSLog
 import Security
 
-private enum Failure: Error {
-    case configuration
-    case credential
+private enum Failure: LocalizedError {
+    case configuration(String)
+    case credential(OSStatus)
     case session
     case stopped
     case packetFlow
-}
 
+    var errorDescription: String? {
+        switch self {
+        case .configuration(let reason): return "Tunnel configuration error: \(reason)"
+        case .credential(let status): return "Tunnel could not read profile from Keychain (OSStatus \(status))"
+        case .session: return "Rust UserspaceTunEngine failed to open profile"
+        case .stopped: return "Tunnel stopped during startup"
+        case .packetFlow: return "Packet flow terminated"
+        }
+    }
+}
 private enum PacketResult {
     case ok
     case again
@@ -28,6 +38,7 @@ private enum PacketResult {
 }
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
+    private let logger = Logger(subsystem: "io.routeforge.clashnext.tunnel", category: "PacketTunnel")
     private let queue = DispatchQueue(label: "zone.routeforge.clashnext.packet-flow")
     private var tunHandle: CNTunHandle = 0
     private var compiledCnrbURL: URL?
@@ -40,35 +51,52 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func loadProfile(_ reference: Data) throws -> Data {
         guard let group = Bundle.main.object(forInfoDictionaryKey: "CNKeychainGroup") as? String,
               !group.isEmpty else {
-            throw Failure.configuration
+            throw Failure.configuration("missing CNKeychainGroup")
         }
-        var query: [String: Any] = [
+        var strictQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrAccessGroup as String: group,
             kSecAttrService as String: "zone.routeforge.clashnext.tunnel.profile",
             kSecValuePersistentRef as String: reference,
-            kSecReturnData as String: true,
-            kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail
+            kSecReturnData as String: true
         ]
         #if os(macOS)
-        query[kSecUseDataProtectionKeychain as String] = true
+        strictQuery[kSecUseDataProtectionKeychain as String] = true
         #endif
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+        var status = SecItemCopyMatching(strictQuery as CFDictionary, &item)
+        if status != errSecSuccess {
+            // Fallback: persistent references uniquely identify the keychain item on iOS.
+            var minimalQuery: [String: Any] = [
+                kSecValuePersistentRef as String: reference,
+                kSecReturnData as String: true
+            ]
+            #if os(macOS)
+            minimalQuery[kSecUseDataProtectionKeychain as String] = true
+            #endif
+            item = nil
+            status = SecItemCopyMatching(minimalQuery as CFDictionary, &item)
+        }
+        guard status == errSecSuccess,
               let bytes = item as? Data,
               !bytes.isEmpty,
               bytes.count <= Int(CN_MAX_PROFILE_BYTES) else {
-            throw Failure.credential
+            logger.error("Keychain profile lookup failed with OSStatus \(status, privacy: .public)")
+            throw Failure.credential(status)
         }
         return bytes
     }
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         queue.async {
-            guard self.tunHandle == 0,
-                  let proto = self.protocolConfiguration as? NETunnelProviderProtocol,
+            guard self.tunHandle == 0 else {
+                completionHandler(Failure.configuration("tunnel already running"))
+                return
+            }
+            guard let proto = self.protocolConfiguration as? NETunnelProviderProtocol,
                   let reference = proto.passwordReference else {
-                completionHandler(Failure.configuration)
+                self.logger.error("Missing NETunnelProviderProtocol or passwordReference")
+                completionHandler(Failure.configuration("missing profile reference"))
                 return
             }
             do {
@@ -104,6 +132,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     }
                 }
             } catch {
+                self.logger.error("startTunnel failed: \(error.localizedDescription, privacy: .public)")
                 self.closeSession()
                 completionHandler(error)
             }
@@ -157,14 +186,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let mtuNumber = (options?["mtu"] as? NSNumber) ?? (config?["mtu"] as? NSNumber)
         let mtuInt = mtuNumber?.intValue ?? 1500
         guard (1280...9000).contains(mtuInt) else {
-            throw Failure.configuration
+            throw Failure.configuration("invalid MTU")
         }
         let mtu = UInt16(mtuInt)
 
         let sniffNumber = (options?["sniff"] as? NSNumber) ?? (config?["sniff"] as? NSNumber)
         let sniffInt = sniffNumber?.intValue ?? 1
         guard sniffInt == 0 || sniffInt == 1 else {
-            throw Failure.configuration
+            throw Failure.configuration("invalid sniff flag")
         }
         let sniff = UInt8(sniffInt)
 

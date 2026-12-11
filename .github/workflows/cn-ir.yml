@@ -8,7 +8,12 @@ on:
 permissions:
   contents: read
 jobs:
+  scope:
+    uses: ./.github/workflows/ci-scope.yml
+    if: github.event_name != 'workflow_dispatch'
   test:
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.workspace != 'false') }}
     name: Rust workspace
     runs-on: ubuntu-latest
     steps:
@@ -31,32 +36,30 @@ jobs:
           cargo +stable update -p idna_adapter --precise 1.2.0
           cargo +1.82.0 check --workspace --locked
           cargo +1.82.0 check -p cn --features direct_edition --locked
-  apple-core:
-    name: Apple / ${{ matrix.target }}
+  apple-darwin:
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.apple != 'false') }}
+    name: Apple / aarch64-apple-darwin
     runs-on: macos-15
     env:
-      # Match apps/apple/project.yml for both Rust and native dependencies.
+      APPLE_TARGET: aarch64-apple-darwin
       IPHONEOS_DEPLOYMENT_TARGET: '17.0'
       MACOSX_DEPLOYMENT_TARGET: '14.0'
-    strategy:
-      matrix:
-        target: [aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-apple-darwin]
-    steps:
+    steps: &apple_steps
       - uses: actions/checkout@v4
-      - run: rustup target add --toolchain stable ${{ matrix.target }}
-      - run: cargo +stable build --workspace --target ${{ matrix.target }}
+      - run: rustup target add --toolchain stable ${{ env.APPLE_TARGET }}
+      - run: cargo +stable build --workspace --target ${{ env.APPLE_TARGET }}
       - name: Exercise signed rule updates and diagnostics on macOS
-        if: matrix.target == 'aarch64-apple-darwin'
+        if: env.APPLE_TARGET == 'aarch64-apple-darwin'
         run: cargo +stable test -p cn --test doctor --test update_rules
       - name: Exercise the Swift-to-Rust ABI
-        if: matrix.target == 'aarch64-apple-darwin'
+        if: env.APPLE_TARGET == 'aarch64-apple-darwin'
         run: |
           xcrun swiftc -target arm64-apple-macos14.0 -I crates/cn-ffi/include -L target/aarch64-apple-darwin/debug -lcn_ffi -lz crates/cn-ffi/ProfileSummarySmoke.swift -o "$RUNNER_TEMP/profile-smoke"
           "$RUNNER_TEMP/profile-smoke" fixtures/client-contract/cases.json
       - name: Generate and build the native application
-        env:
-          TARGET: ${{ matrix.target }}
         run: |
+          TARGET="$APPLE_TARGET"
           command -v xcodegen || brew install xcodegen
           xcodegen generate --spec apps/apple/project.yml
           case "$TARGET" in
@@ -83,7 +86,7 @@ jobs:
           test "$group" = "$(plutil -extract CNKeychainGroup raw "$ext")"
           printf 'APP=%s\n' "$app" >> "$GITHUB_ENV"
       - name: Compile and inspect the unsigned macOS Direct Edition
-        if: matrix.target == 'aarch64-apple-darwin'
+        if: env.APPLE_TARGET == 'aarch64-apple-darwin'
         run: |
           target=aarch64-apple-darwin
           cargo +stable build --target "$target" -p cn-ffi --no-default-features --features direct_edition
@@ -96,7 +99,7 @@ jobs:
           provider=$(plutil -extract CFBundleExecutable raw "$extension/Contents/Info.plist")
           test -x "$extension/Contents/MacOS/$provider"
       - name: Launch macOS app
-        if: matrix.target == 'aarch64-apple-darwin'
+        if: env.APPLE_TARGET == 'aarch64-apple-darwin'
         run: |
           installed="$HOME/Applications/ClashNext-macOS.app"
           mkdir -p "$HOME/Applications"
@@ -117,14 +120,14 @@ jobs:
             done
           done
       - uses: actions/upload-artifact@v4
-        if: matrix.target == 'aarch64-apple-darwin'
+        if: env.APPLE_TARGET == 'aarch64-apple-darwin'
         with:
           name: macos-inspector
           path: ${{ runner.temp }}/macos-screens/
           if-no-files-found: error
           retention-days: 7
       - name: Launch iOS app in simulator
-        if: matrix.target == 'aarch64-apple-ios-sim'
+        if: env.APPLE_TARGET == 'aarch64-apple-ios-sim'
         run: |
           mkdir -p "$RUNNER_TEMP/screens"
           for family in iPhone iPad; do
@@ -141,9 +144,31 @@ jobs:
             xcrun simctl shutdown "$device"
           done
       - uses: actions/upload-artifact@v4
-        if: matrix.target == 'aarch64-apple-ios-sim'
+        if: env.APPLE_TARGET == 'aarch64-apple-ios-sim'
         with:
           name: ios-inspector-home
           path: ${{ runner.temp }}/screens
           if-no-files-found: error
           retention-days: 7
+
+  apple-ios:
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.apple != 'false') }}
+    name: Apple / aarch64-apple-ios
+    runs-on: macos-15
+    env:
+      APPLE_TARGET: aarch64-apple-ios
+      IPHONEOS_DEPLOYMENT_TARGET: '17.0'
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+    steps: *apple_steps
+
+  apple-ios-sim:
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.apple != 'false') }}
+    name: Apple / aarch64-apple-ios-sim
+    runs-on: macos-15
+    env:
+      APPLE_TARGET: aarch64-apple-ios-sim
+      IPHONEOS_DEPLOYMENT_TARGET: '17.0'
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+    steps: *apple_steps

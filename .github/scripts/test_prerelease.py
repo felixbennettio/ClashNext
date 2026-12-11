@@ -95,10 +95,12 @@ class Publication:
         return run
 
     def main_run(self, workflow):
-        query = f"event=push&branch=main&head_sha={self.commit}&per_page=100"
-        runs = items(f"{self.repo}/actions/workflows/{workflow}/runs?{query}", "workflow_runs")
-        require(runs, f"Missing main push run for {workflow} at {self.commit}")
-        return self.check_run(max(runs, key=lambda run: run["run_number"]), "push", "main")
+        query = f"branch=main&head_sha={self.commit}&per_page=100"
+        runs = [run for run in items(f"{self.repo}/actions/workflows/{workflow}/runs?{query}", "workflow_runs")
+                if run["event"] in {"push", "workflow_dispatch"}]
+        require(runs, f"Missing main build for {workflow} at {self.commit}; dispatch it on this main SHA")
+        run = max(runs, key=lambda run: run["run_number"])
+        return self.check_run(run, run["event"], "main")
 
     def distribution_run(self, run_id, workflow_name):
         run = api(f"{self.repo}/actions/runs/{run_id}")

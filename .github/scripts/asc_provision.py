@@ -265,9 +265,14 @@ def valid_direct_profile(content: bytes, team: str, bundle: str, certificates: s
     )
 
 
-def ensure_direct_profiles(client: AscClient, bundles: dict[str, str], team: str, dest: pathlib.Path) -> None:
+def ensure_direct_profiles(client: AscClient, bundles: dict[str, str], team: str, dest: pathlib.Path,
+                           signing_certificate: bytes | None = None) -> None:
     certs = direct_certificates(client, team)
     print(f"ASC listed {len(certs)} active Developer ID Application certificate(s) for this team", flush=True)
+    if signing_certificate is not None:
+        certs = {resource_id: der for resource_id, der in certs.items() if der == signing_certificate}
+        if not certs:
+            raise RuntimeError("The imported Developer ID Application identity does not match an active certificate in ASC")
     if not certs:
         raise RuntimeError("No active Developer ID Application certificate available through the Apple API")
 
@@ -309,7 +314,8 @@ def cmd_provision_macos(args: argparse.Namespace) -> int:
             f"{DIRECT_HOST_ID}.tunnel": {"NETWORK_EXTENSIONS"},
         })
         if args.developer_id_profiles_dir:
-            ensure_direct_profiles(client, bundles, os.environ["APPLE_TEAM_ID"], args.developer_id_profiles_dir)
+            cert = args.developer_id_certificate.read_bytes() if args.developer_id_certificate else None
+            ensure_direct_profiles(client, bundles, os.environ["APPLE_TEAM_ID"], args.developer_id_profiles_dir, cert)
     except RuntimeError as error:
         print(f"::error::{error}. Check the existing team API key's Certificates, Identifiers & Profiles "
               "access and the Direct Edition App IDs in apps/apple/DEVELOPER-ID.md.", file=sys.stderr)
@@ -377,6 +383,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.set_defaults(func=handler)
         if name == "provision-macos":
             p.add_argument("--developer-id-profiles-dir", type=pathlib.Path)
+            p.add_argument("--developer-id-certificate", type=pathlib.Path, help="DER leaf from the imported signing identity")
 
     verify = sub.add_parser("verify-testflight")
     verify.add_argument("--issuer-id", required=True)

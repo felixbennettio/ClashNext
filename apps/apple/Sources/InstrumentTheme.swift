@@ -32,7 +32,6 @@ struct InstrumentPalette: Sendable {
 
 enum SignalTone: Sendable {
     case neutral, healthy, degraded, blocked
-    case neutral, healthy, degraded
 }
 enum InstrumentLayout {
     static let cut: CGFloat = 6

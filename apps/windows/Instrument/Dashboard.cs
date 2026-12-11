@@ -28,8 +28,9 @@ public sealed partial class MainWindow
         for (int i = 0; i < Nav.Children.Count; i++)
         {
             Nav.ColumnDefinitions[i].Width = i < columns ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
-            Grid.SetColumn(Nav.Children[i], i % columns);
-            Grid.SetRow(Nav.Children[i], i / columns);
+            var item = (FrameworkElement)Nav.Children[i];
+            Grid.SetColumn(item, i % columns);
+            Grid.SetRow(item, i / columns);
         }
     }
 

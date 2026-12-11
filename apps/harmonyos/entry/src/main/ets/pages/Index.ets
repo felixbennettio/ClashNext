@@ -79,7 +79,7 @@ struct EfCounter {
 @Component
 struct EfAction {
   @Prop label: string = '';
-  @Prop enabled: boolean = true;
+  @Prop actionEnabled: boolean = true;
   @Prop primary: boolean = false;
   @Prop selected: boolean = false;
   onPress: () => void = () => {};
@@ -89,10 +89,10 @@ struct EfAction {
       Button(this.label, { type: ButtonType.Normal })
         .width('100%').constraintSize({ minHeight: 48 }).padding({ left: 12, right: 12, top: 8, bottom: 8 })
         .borderRadius(0).fontSize(14).fontWeight(this.primary || this.selected ? FontWeight.Bold : FontWeight.Medium)
-        .backgroundColor(this.enabled && (this.primary || this.selected) ? $r('app.color.accent') : $r('app.color.tint'))
-        .fontColor(this.enabled && (this.primary || this.selected) ? $r('app.color.command') : $r('app.color.ink'))
+        .backgroundColor(this.actionEnabled && (this.primary || this.selected) ? $r('app.color.accent') : $r('app.color.tint'))
+        .fontColor(this.actionEnabled && (this.primary || this.selected) ? $r('app.color.command') : $r('app.color.ink'))
         .accessibilityText(this.label + (this.selected ? '，已选中' : ''))
-        .enabled(this.enabled).onClick(() => this.onPress())
+        .enabled(this.actionEnabled).onClick(() => this.onPress())
       cutCorner()
     }
   }
@@ -348,9 +348,9 @@ struct Index {
           EfCounter({ label: '生效规则', value: this.count(this.view?.rules) }).layoutWeight(1)
         }.width('100%').alignItems(VerticalAlign.Top)
         Row({ space: 8 }) {
-          EfAction({ label: '启动 VPN', enabled: this.imported && !this.busy, primary: !this.view,
+          EfAction({ label: '启动 VPN', actionEnabled: this.imported && !this.busy, primary: !this.view,
             onPress: () => { this.changeVpn(true); } }).layoutWeight(1)
-          EfAction({ label: '停止', enabled: !this.busy, onPress: () => { this.changeVpn(false); } }).layoutWeight(1)
+          EfAction({ label: '停止', actionEnabled: !this.busy, onPress: () => { this.changeVpn(false); } }).layoutWeight(1)
         }.width('100%')
         Detail({ value: this.imported ? '本地配置已就绪。' : '请先在「配置」导入 Clash YAML。' })
         if (this.request) { Detail({ value: this.request }) }
@@ -411,7 +411,7 @@ struct Index {
                   Detail({ value: `${m.protocol || '策略成员'} / RTT ${this.latency(m.probe)}` })
                   Detail({ value: `握手 ${this.latency(m.handshake)} / EWMA ${this.latency(m.ewma)}` })
                   if (m.name !== g.now && g.kind === 'select') {
-                    EfAction({ label: '选择', enabled: !this.pending, onPress: () => this.send('select', g.name, m.name, 0) })
+                    EfAction({ label: '选择', actionEnabled: !this.pending, onPress: () => this.send('select', g.name, m.name, 0) })
                   }
                 }.alignItems(HorizontalAlign.Start).record()
               })
@@ -451,7 +451,7 @@ struct Index {
               Detail({ value: `连接链 / ${c.chains.join(' ← ') || '—'}` })
               Detail({ value: `节点出口观测 / ${c.exit}` })
               Detail({ value: `↑ ${c.upload} B / ↓ ${c.download} B` })
-              EfAction({ label: '查看建立时路由', enabled: !this.pending, onPress: () => this.send('trace', '', '', c.id) })
+              EfAction({ label: '查看建立时路由', actionEnabled: !this.pending, onPress: () => this.send('trace', '', '', c.id) })
             }.alignItems(HorizontalAlign.Start).record()
           })
         }.alignItems(HorizontalAlign.Start).panel()
@@ -475,7 +475,7 @@ struct Index {
           this.emptyState('通过检查的本地配置会显示在这里。')
         }
         Detail({ value: '从设备选择文件，上限为 8 MiB。通过检查后将替换当前配置。' })
-        EfAction({ label: '导入配置', enabled: !this.busy, primary: true, onPress: () => { this.choose(); } })
+        EfAction({ label: '导入配置', actionEnabled: !this.busy, primary: true, onPress: () => { this.choose(); } })
         if (this.feedback) { Detail({ value: this.feedback }) }
       }.alignItems(HorizontalAlign.Start).panel()
     }.width('100%').constraintSize({ maxWidth: 720 }).padding(16)
@@ -505,7 +505,7 @@ struct Index {
             this.host = value;
             this.decision = '';
           })
-        EfAction({ label: '模拟路由', enabled: this.imported && this.host.trim().length > 0,
+        EfAction({ label: '模拟路由', actionEnabled: this.imported && this.host.trim().length > 0,
           primary: true, onPress: () => this.trace() })
         if (this.decision) {
           Text(this.decision).fontFamily('monospace').fontSize(14).fontColor($r('app.color.ink')).width('100%')

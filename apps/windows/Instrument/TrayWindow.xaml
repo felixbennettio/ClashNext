@@ -1,34 +1,38 @@
-<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" x:Class="ClashNext.Instrument.TrayWindow" Title="ClashNext · 快捷控制">
-  <Grid x:Name="Surface" Background="{ThemeResource CanvasBrush}" Padding="12">
-    <ScrollViewer>
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" x:Class="ClashNext.Instrument.TrayWindow" Title="ClashNext / 快捷控制">
+  <Grid x:Name="Surface" Background="{ThemeResource CanvasBrush}" Language="zh-CN">
+    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+    <StackPanel Background="{ThemeResource CommandBrush}" Padding="16,10" Spacing="2">
+      <TextBlock Text="// QUICK CONTROLS" Style="{StaticResource Eyebrow}" Foreground="{ThemeResource CommandInkBrush}"/>
+      <TextBlock x:Name="Brand" Text="快捷控制" Foreground="{ThemeResource CommandInkBrush}" FontSize="22" FontWeight="Bold" AutomationProperties.HeadingLevel="Level1"/>
+    </StackPanel>
+    <ScrollViewer Grid.Row="1">
       <Border Style="{StaticResource Module}">
         <StackPanel Spacing="8">
-          <TextBlock x:Name="Brand" Text="ClashNext" FontSize="22" FontWeight="SemiBold"/>
           <TextBlock x:Name="Reading" Style="{StaticResource Reading}"/>
           <StackPanel Orientation="Horizontal" Spacing="6" x:Name="ModeButtons">
-            <Button Content="规则" Tag="rule" Click="ModeClick"/>
-            <Button Content="全局" Tag="global" Click="ModeClick"/>
-            <Button Content="直连" Tag="direct" Click="ModeClick"/>
+            <Button Content="规则" Style="{StaticResource CutButton}" Tag="rule" Click="ModeClick"/>
+            <Button Content="全局" Style="{StaticResource CutButton}" Tag="global" Click="ModeClick"/>
+            <Button Content="直连" Style="{StaticResource CutButton}" Tag="direct" Click="ModeClick"/>
           </StackPanel>
           <StackPanel Orientation="Horizontal" Spacing="6">
-            <Button x:Name="RuntimeButton" Click="Toggle"/>
-            <Button x:Name="ProxyButton" Click="SystemToggle"/>
+            <Button x:Name="RuntimeButton" Style="{StaticResource PrimaryButton}" Click="Toggle"/>
+            <Button x:Name="ProxyButton" Style="{StaticResource CutButton}" Click="SystemToggle"/>
           </StackPanel>
-          <TextBlock Text="TUN · 此发行版不支持" Style="{StaticResource Caption}"/>
-          <Expander Header="切换当前组成员" HorizontalAlignment="Stretch">
+          <TextBlock Text="TUN / 此发行版不支持" Style="{StaticResource Caption}"/>
+          <Expander Header="切换当前组成员" HorizontalAlignment="Stretch" CornerRadius="0">
             <StackPanel x:Name="Choices" Spacing="4"/>
           </Expander>
-          <Expander Header="打开页面" HorizontalAlignment="Stretch">
+          <Expander Header="打开页面" HorizontalAlignment="Stretch" CornerRadius="0">
             <StackPanel Spacing="4">
-              <Button Content="首页" Tag="0" Click="PageClick"/>
-              <Button Content="策略" Tag="1" Click="PageClick"/>
-              <Button Content="连接" Tag="2" Click="PageClick"/>
-              <Button Content="配置" Tag="3" Click="PageClick"/>
-              <Button Content="高级功能" Tag="4" Click="PageClick"/>
-              <Button Content="设置" Tag="5" Click="PageClick"/>
+              <Button Content="首页" Style="{StaticResource CutButton}" Tag="0" Click="PageClick"/>
+              <Button Content="策略" Style="{StaticResource CutButton}" Tag="1" Click="PageClick"/>
+              <Button Content="连接" Style="{StaticResource CutButton}" Tag="2" Click="PageClick"/>
+              <Button Content="配置" Style="{StaticResource CutButton}" Tag="3" Click="PageClick"/>
+              <Button Content="高级功能" Style="{StaticResource CutButton}" Tag="4" Click="PageClick"/>
+              <Button Content="设置" Style="{StaticResource CutButton}" Tag="5" Click="PageClick"/>
             </StackPanel>
           </Expander>
-          <Button Content="退出 ClashNext" Click="ExitClick"/>
+          <Button Content="退出 ClashNext" Style="{StaticResource CutButton}" Click="ExitClick"/>
         </StackPanel>
       </Border>
     </ScrollViewer>

@@ -12,7 +12,7 @@ import android_inspect as fixture
 
 
 def capture(name, dark):
-    colors = [(13, 17, 23), (22, 28, 38)] if dark else [(244, 246, 250), (255, 255, 255)]
+    colors = [(25, 25, 25), (34, 34, 34)] if dark else [(244, 244, 242), (255, 255, 255)]
     for _ in range(10):
         png = subprocess.check_output(['adb', '-e', 'exec-out', 'screencap', '-p'], timeout=30)
         with Image.open(io.BytesIO(png)) as image:

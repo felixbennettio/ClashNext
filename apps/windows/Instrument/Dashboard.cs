@@ -15,6 +15,24 @@ namespace ClashNext.Instrument;
 
 public sealed partial class MainWindow
 {
+    private static readonly string[] PageLabels = ["// OVERVIEW", "// ROUTING", "// CONNECTIONS", "// PROFILES", "// ADVANCED", "// SETTINGS"];
+    private bool themeReady;
+    private int navigationColumns = 6;
+
+    private void ResizeNavigation(object sender, SizeChangedEventArgs e)
+    {
+        if (Nav == null) return;
+        int columns = e.NewSize.Width < 640 ? 3 : 6;
+        if (columns == navigationColumns) return;
+        navigationColumns = columns;
+        for (int i = 0; i < Nav.Children.Count; i++)
+        {
+            Nav.ColumnDefinitions[i].Width = i < columns ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
+            Grid.SetColumn(Nav.Children[i], i % columns);
+            Grid.SetRow(Nav.Children[i], i / columns);
+        }
+    }
+
     private void ResizeHome(object sender, SizeChangedEventArgs e)
     {
         bool narrow = e.NewSize.Width < 560;
@@ -32,19 +50,20 @@ public sealed partial class MainWindow
 
     internal void OpenPage(int index)
     {
-        Nav.SelectedItem = Nav.MenuItems[index];
+        ((RadioButton)Nav.Children[index]).IsChecked = true;
         AppWindow.Show(); Activate();
     }
 
     private void Jump(object sender, RoutedEventArgs e) => OpenPage(int.Parse((string)((Button)sender).Tag));
 
-    private void Navigate(NavigationView sender, NavigationViewSelectionChangedEventArgs e)
+    private void Navigate(object sender, RoutedEventArgs e)
     {
-        if (SettingsPage == null || e.SelectedItem is not NavigationViewItem item) return;
+        if (SettingsPage == null || sender is not RadioButton item) return;
         FrameworkElement[] pages = [Home, Policy, ConnectionsPage, Config, Advanced, SettingsPage];
-        int selected = sender.MenuItems.IndexOf(item);
+        int selected = int.Parse((string)item.Tag);
         for (int i = 0; i < pages.Length; i++) pages[i].Visibility = i == selected ? Visibility.Visible : Visibility.Collapsed;
         Heading.Text = (string)item.Content;
+        PageLabel.Text = PageLabels[selected];
         HomeSubtitle.Visibility = Home.Visibility;
         Scroller.ChangeView(null, 0, null, true);
         PaintNodes(); PaintSessions();
@@ -57,34 +76,25 @@ public sealed partial class MainWindow
         try { if (!smoke && File.Exists(ThemeFile)) int.TryParse(File.ReadAllText(ThemeFile), out index); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
         ThemeChoice.SelectedIndex = Math.Clamp(index, 0, 2);
-        int accent = 0;
-        try { if (!smoke && File.Exists(ThemeFile + ".accent")) int.TryParse(File.ReadAllText(ThemeFile + ".accent"), out accent); }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
-        AccentChoice.SelectedIndex = Math.Clamp(accent, 0, 2);
+        ApplyTheme(ThemeChoice.SelectedIndex);
+        themeReady = true;
     }
     private void ChangeTheme(object sender, SelectionChangedEventArgs e)
     {
-        if (tray == null) return;
+        if (!themeReady || ThemeChoice.SelectedIndex < 0) return;
         int index = ThemeChoice.SelectedIndex;
-        Surface.RequestedTheme = tray.Root.RequestedTheme = index switch { 1 => ElementTheme.Light, 2 => ElementTheme.Dark, _ => ElementTheme.Default };
+        ApplyTheme(index);
         try { if (!smoke) File.WriteAllText(ThemeFile, index.ToString()); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { Notice.Text = "本次主题已应用，无法保存偏好。"; }
     }
 
-    private void ChangeAccent(object sender, SelectionChangedEventArgs e)
-    {
-        var (color, name) = AccentChoice.SelectedIndex switch
+    private void ApplyTheme(int index) =>
+        Surface.RequestedTheme = tray.Root.RequestedTheme = index switch
         {
-            1 => (Microsoft.UI.Colors.MediumPurple, "紫色"),
-            2 => (Microsoft.UI.Colors.DarkCyan, "青色"),
-            _ => (Microsoft.UI.Colors.RoyalBlue, "蓝色")
+            1 => ElementTheme.Light,
+            2 => ElementTheme.Dark,
+            _ => ElementTheme.Default
         };
-        var brush = new SolidColorBrush(color);
-        Upload.Stroke = brush;
-        tray.SetAccent(brush); ChartLegend.Text = $"{name} ↑ 上传　绿色 ↓ 下载";
-        try { if (!smoke) File.WriteAllText(ThemeFile + ".accent", AccentChoice.SelectedIndex.ToString()); }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { Notice.Text = "本次强调色已应用，无法保存偏好。"; }
-    }
 
     private static string EndpointObservation(JsonNode? node)
     {
@@ -114,12 +124,15 @@ public sealed partial class MainWindow
             area.Add(new Point(400, 86));
         }
         DownloadArea.Points = area;
-        ChartEmpty.Text = history.Length < 2 ? "等待速率采样" : peak == 0 ? "当前无流量" : "";
+        ChartEmpty.Text = history.Length < 2 ? "有足够的采样后将在此显示速率。" : peak == 0 ? "当前无流量" : "";
         CoreState.Text = runtime.Running ? "本地核心运行中" : "本地核心已停止";
         var groups = sample?["group_order"]?.AsArray();
-        HomeGroups.Text = groups is { Count: > 0 }
-            ? string.Join("\n", groups.Take(3).Select(g => $"{Alias((string?)g, "Group")}   →   {Alias((string?)sample?["groups"]?[(string)g!]?["now"], "Node")}"))
-            : "暂无策略组";
+        string[] groupRows = groups is { Count: > 0 }
+            ? groups.Take(3).Select(g => $"{Alias((string?)g, "Group")}   →   {Alias((string?)sample?["groups"]?[(string)g!]?["now"], "Node")}").ToArray()
+            : ["加载包含策略组的配置后将在此显示当前选择。"];
+        HomeGroups.Children.Clear();
+        foreach (var text in groupRows)
+            HomeGroups.Children.Add(RecordRow(new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap }));
         var takeover = sample?["takeover"]; var pool = takeover?["fake_ip_pool"];
         Diagnostics.Text = $"DNS · {((bool?)takeover?["dns_enabled"] switch { true => "已启用", false => "已关闭", _ => "—" })}\nIPv4 · {Number(pool?["ipv4_used"])} / {Number(pool?["ipv4_capacity"])}\nIPv6 · {Number(pool?["ipv6_used"])} / {Number(pool?["ipv6_capacity"])}";
         ListenerInfo.Text = "监听地址　" + (runtime.Listener ?? "—");
@@ -135,21 +148,25 @@ public sealed partial class MainWindow
             .Where(n => (n.Label + " " + (string?)n.Data["protocol"]).Contains(Search.Text, StringComparison.OrdinalIgnoreCase));
         if (Sort.IsChecked == true) nodes = nodes.OrderBy(n => (ulong?)n.Data["probe_rtt_ms"] ?? ulong.MaxValue);
         var visible = nodes.Take(90).ToArray();
-        NodeCount.Text = $"匹配 {nodes.Count()} 个节点 · 显示 {visible.Length} 个";
-        NodeCards.Children.Clear(); NodeCards.RowDefinitions.Clear();
-        if (NodeCards.ColumnDefinitions.Count == 0) for (int i = 0; i < 3; i++) NodeCards.ColumnDefinitions.Add(new ColumnDefinition());
-        for (int i = 0; i < visible.Length; i++)
+        NodeCount.Text = sample == null ? "本地核心运行后将在此显示策略组的节点。"
+            : visible.Length == 0 ? "当前策略组没有匹配的节点。" : $"匹配 {nodes.Count()} 个节点 / 显示 {visible.Length} 个";
+        NodeCards.Children.Clear();
+        var current = Groups.SelectedItem is Choice group ? (string?)sample?["groups"]?[group.Key]?["now"] : null;
+        foreach (var (key, label, data) in visible)
         {
-            var (key, label, data) = visible[i];
-            var panel = new StackPanel { Spacing = 5 };
-            panel.Children.Add(new TextBlock { Text = label, Style = (Style)Application.Current.Resources["Section"] });
-            panel.Children.Add(new TextBlock { Text = ((string?)data["protocol"] ?? "—").ToUpperInvariant() });
-            panel.Children.Add(new TextBlock { Text = $"端到端 {Number(data["probe_rtt_ms"])} ms\n握手 {Number(data["handshake_rtt_ms"])} ms\nEWMA {Number(data["ewma_rtt_ms"])} ms" });
-            var card = new Border { Style = (Style)Application.Current.Resources["Module"], Child = panel };
-            if (i % 3 == 0) NodeCards.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            Grid.SetRow(card, i / 3); Grid.SetColumn(card, i % 3); NodeCards.Children.Add(card);
+            var panel = new Grid { ColumnSpacing = 12 };
+            panel.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            panel.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2, GridUnitType.Star) });
+            panel.Children.Add(new TextBlock { Text = $"{label}{key == current ? " / 当前" : ""}\n{((string?)data["protocol"] ?? "—").ToUpperInvariant()}", TextWrapping = TextWrapping.Wrap });
+            var figures = new TextBlock { Text = $"端到端 {Number(data["probe_rtt_ms"])} ms / 握手 {Number(data["handshake_rtt_ms"])} ms / EWMA {Number(data["ewma_rtt_ms"])} ms", Style = (Style)Application.Current.Resources["Reading"] };
+            Grid.SetColumn(figures, 1); panel.Children.Add(figures);
+            NodeCards.Children.Add(RecordRow(panel));
         }
     }
+    private static Border RecordRow(UIElement content) => new()
+    {
+        Style = (Style)Application.Current.Resources["Record"], Child = content
+    };
     private async void ProbeNodes(object sender, RoutedEventArgs e) => await Action(async () =>
     {
         var nodes = GroupNodes(); int failed = 0;
@@ -174,14 +191,14 @@ public sealed partial class MainWindow
         var rows = sample?["connections"]?.AsArray().OfType<JsonObject>().Select(c => new Session((ulong)c["id"]!,
             $"{Host(c)}:{Number(c["destination_port"])}  ·  {c["network"]}\n规则 #{Number(c["rule_index"])}   ↑ {Number(c["upload"])} B   ↓ {Number(c["download"])} B", c)).ToArray() ?? [];
         Sessions.ItemsSource = rows; Sessions.SelectedItem = rows.FirstOrDefault(r => r.Id == selected) ?? rows.FirstOrDefault();
-        SessionHint.Text = sample == null ? "暂无实时快照" : $"{rows.Length} 个活动连接";
+        SessionHint.Text = rows.Length == 0 ? "有活动连接时将在此显示连接记录。" : $"{rows.Length} 个活动连接";
         PaintDetail();
     }
     private void Inspect(object sender, SelectionChangedEventArgs e) => PaintDetail();
     private void PaintDetail()
     {
         if (Detail == null) return;
-        if (Sessions.SelectedItem is not Session row) { Detail.Text = "等待活动连接"; return; }
+        if (Sessions.SelectedItem is not Session row) { Detail.Text = "选择活动连接以查看路由详情。"; return; }
         var c = row.Data; var chain = c["chains"]?.AsArray().Select(n => (string)n!).ToArray() ?? [];
         var hops = c["group_hops"]?.AsArray().Select(h => Alias((string?)h?["group"], "Group")) ?? Enumerable.Empty<string>();
         var route = string.Join(" → ", hops.Concat(chain.Select(n => Alias(n, "Node"))));

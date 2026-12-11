@@ -6,47 +6,163 @@
       </ResourceDictionary.MergedDictionaries>
       <ResourceDictionary.ThemeDictionaries>
         <ResourceDictionary x:Key="Light">
-          <SolidColorBrush x:Key="CanvasBrush" Color="#F4F6FA"/>
+          <SolidColorBrush x:Key="CanvasBrush" Color="#F4F4F2"/>
           <SolidColorBrush x:Key="PlaneBrush" Color="#FFFFFF"/>
-          <SolidColorBrush x:Key="LineBrush" Color="#E5E8EE"/>
-          <SolidColorBrush x:Key="InkBrush" Color="#11161F"/>
-          <SolidColorBrush x:Key="MutedBrush" Color="#5C6678"/>
-          <SolidColorBrush x:Key="AccentBrush" Color="#2563EB"/>
-          <SolidColorBrush x:Key="HealthyBrush" Color="#0E9F6E"/>
-          <SolidColorBrush x:Key="StaleBrush" Color="#D97706"/>
-          <SolidColorBrush x:Key="StoppedBrush" Color="#E11D48"/>
+          <SolidColorBrush x:Key="LineBrush" Color="#D9D9D6"/>
+          <SolidColorBrush x:Key="ChipBrush" Color="#E4E4E0"/>
+          <SolidColorBrush x:Key="InkBrush" Color="#161616"/>
+          <SolidColorBrush x:Key="MutedBrush" Color="#5C5C5C"/>
+          <SolidColorBrush x:Key="AccentBrush" Color="#FFFA00"/>
+          <SolidColorBrush x:Key="OnAccentBrush" Color="#161616"/>
+          <SolidColorBrush x:Key="CommandBrush" Color="#161616"/>
+          <SolidColorBrush x:Key="CommandInkBrush" Color="#EDEDED"/>
+          <SolidColorBrush x:Key="CommandChipBrush" Color="#2E2E2E"/>
         </ResourceDictionary>
         <ResourceDictionary x:Key="Default">
-          <SolidColorBrush x:Key="CanvasBrush" Color="#0D1117"/>
-          <SolidColorBrush x:Key="PlaneBrush" Color="#161C26"/>
-          <SolidColorBrush x:Key="LineBrush" Color="#232B38"/>
-          <SolidColorBrush x:Key="InkBrush" Color="#EDF1F7"/>
-          <SolidColorBrush x:Key="MutedBrush" Color="#8A96AA"/>
-          <SolidColorBrush x:Key="AccentBrush" Color="#3B82F6"/>
-          <SolidColorBrush x:Key="HealthyBrush" Color="#10B981"/>
-          <SolidColorBrush x:Key="StaleBrush" Color="#F59E0B"/>
-          <SolidColorBrush x:Key="StoppedBrush" Color="#F43F5E"/>
+          <SolidColorBrush x:Key="CanvasBrush" Color="#191919"/>
+          <SolidColorBrush x:Key="PlaneBrush" Color="#222222"/>
+          <SolidColorBrush x:Key="LineBrush" Color="#353535"/>
+          <SolidColorBrush x:Key="ChipBrush" Color="#2E2E2E"/>
+          <SolidColorBrush x:Key="InkBrush" Color="#EDEDED"/>
+          <SolidColorBrush x:Key="MutedBrush" Color="#A3A3A3"/>
+          <SolidColorBrush x:Key="AccentBrush" Color="#FFFA00"/>
+          <SolidColorBrush x:Key="OnAccentBrush" Color="#161616"/>
+          <SolidColorBrush x:Key="CommandBrush" Color="#161616"/>
+          <SolidColorBrush x:Key="CommandInkBrush" Color="#EDEDED"/>
+          <SolidColorBrush x:Key="CommandChipBrush" Color="#2E2E2E"/>
+        </ResourceDictionary>
+        <ResourceDictionary x:Key="HighContrast">
+          <SolidColorBrush x:Key="CanvasBrush" Color="{ThemeResource SystemColorWindowColor}"/>
+          <SolidColorBrush x:Key="PlaneBrush" Color="{ThemeResource SystemColorWindowColor}"/>
+          <SolidColorBrush x:Key="LineBrush" Color="{ThemeResource SystemColorWindowTextColor}"/>
+          <SolidColorBrush x:Key="ChipBrush" Color="{ThemeResource SystemColorWindowColor}"/>
+          <SolidColorBrush x:Key="InkBrush" Color="{ThemeResource SystemColorWindowTextColor}"/>
+          <SolidColorBrush x:Key="MutedBrush" Color="{ThemeResource SystemColorWindowTextColor}"/>
+          <SolidColorBrush x:Key="AccentBrush" Color="{ThemeResource SystemColorHighlightColor}"/>
+          <SolidColorBrush x:Key="OnAccentBrush" Color="{ThemeResource SystemColorHighlightTextColor}"/>
+          <SolidColorBrush x:Key="CommandBrush" Color="{ThemeResource SystemColorWindowColor}"/>
+          <SolidColorBrush x:Key="CommandInkBrush" Color="{ThemeResource SystemColorWindowTextColor}"/>
+          <SolidColorBrush x:Key="CommandChipBrush" Color="{ThemeResource SystemColorWindowColor}"/>
         </ResourceDictionary>
       </ResourceDictionary.ThemeDictionaries>
       <Style x:Key="Module" TargetType="Border">
         <Setter Property="Background" Value="{ThemeResource PlaneBrush}"/>
         <Setter Property="BorderBrush" Value="{ThemeResource LineBrush}"/>
-        <Setter Property="BorderThickness" Value="1"/>
-        <Setter Property="CornerRadius" Value="14"/>
-        <Setter Property="Padding" Value="16"/>
+        <Setter Property="BorderThickness" Value="0,1,0,0"/>
+        <Setter Property="Padding" Value="20,16"/>
+      </Style>
+      <Style x:Key="Record" TargetType="Border">
+        <Setter Property="BorderBrush" Value="{ThemeResource LineBrush}"/>
+        <Setter Property="BorderThickness" Value="0,1,0,0"/>
+        <Setter Property="Padding" Value="0,10"/>
+      </Style>
+      <Style x:Key="Eyebrow" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="11"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="CharacterSpacing" Value="145"/>
+        <Setter Property="Foreground" Value="{ThemeResource MutedBrush}"/>
       </Style>
       <Style x:Key="Section" TargetType="TextBlock">
-        <Setter Property="FontSize" Value="18"/>
-        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="FontSize" Value="20"/>
+        <Setter Property="FontWeight" Value="Bold"/>
+        <Setter Property="TextWrapping" Value="Wrap"/>
+        <Setter Property="Foreground" Value="{ThemeResource InkBrush}"/>
+        <Setter Property="AutomationProperties.HeadingLevel" Value="Level2"/>
       </Style>
       <Style x:Key="Caption" TargetType="TextBlock">
-        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="FontSize" Value="13"/>
         <Setter Property="Foreground" Value="{ThemeResource MutedBrush}"/>
+        <Setter Property="TextWrapping" Value="Wrap"/>
       </Style>
       <Style x:Key="Reading" TargetType="TextBlock">
         <Setter Property="FontFamily" Value="Consolas"/>
         <Setter Property="FontSize" Value="15"/>
         <Setter Property="TextWrapping" Value="Wrap"/>
+        <Setter Property="Foreground" Value="{ThemeResource InkBrush}"/>
+      </Style>
+      <Style x:Key="Metric" TargetType="TextBlock" BasedOn="{StaticResource Reading}">
+        <Setter Property="FontSize" Value="29"/>
+        <Setter Property="FontWeight" Value="Bold"/>
+      </Style>
+      <Style x:Key="SessionRow" TargetType="ListViewItem">
+        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+        <Setter Property="CornerRadius" Value="0"/>
+        <Setter Property="Padding" Value="8,0"/>
+      </Style>
+      <!-- The rightmost six pixels are filled only above the diagonal. The control keeps its full focus and pointer bounds. -->
+      <ControlTemplate x:Key="CutButtonTemplate" TargetType="ContentControl">
+        <Grid Background="Transparent">
+          <VisualStateManager.VisualStateGroups>
+            <VisualStateGroup x:Name="CommonStates">
+              <VisualState x:Name="Normal"/>
+              <VisualState x:Name="PointerOver"><VisualState.Setters><Setter Target="Plate.Opacity" Value="0.83"/><Setter Target="CutBase.Opacity" Value="0.83"/><Setter Target="CutTip.Opacity" Value="0.83"/></VisualState.Setters></VisualState>
+              <VisualState x:Name="Pressed"><VisualState.Setters><Setter Target="Plate.Opacity" Value="0.64"/><Setter Target="CutBase.Opacity" Value="0.64"/><Setter Target="CutTip.Opacity" Value="0.64"/></VisualState.Setters></VisualState>
+              <VisualState x:Name="Disabled"><VisualState.Setters><Setter Target="Face.Opacity" Value="0.48"/></VisualState.Setters></VisualState>
+            </VisualStateGroup>
+            <VisualStateGroup x:Name="CheckStates">
+              <VisualState x:Name="Unchecked"/>
+              <VisualState x:Name="Checked">
+                <VisualState.Setters>
+                  <Setter Target="Plate.Background" Value="{ThemeResource AccentBrush}"/>
+                  <Setter Target="Label.Foreground" Value="{ThemeResource OnAccentBrush}"/>
+                </VisualState.Setters>
+              </VisualState>
+            </VisualStateGroup>
+          </VisualStateManager.VisualStateGroups>
+          <Grid x:Name="Face">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="6"/></Grid.ColumnDefinitions>
+            <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="6"/></Grid.RowDefinitions>
+            <Border x:Name="Plate" Grid.ColumnSpan="2" Background="{TemplateBinding Background}"/>
+            <Border x:Name="CutBase" Grid.Row="1" Background="{Binding Background, ElementName=Plate}"/>
+            <Path x:Name="CutTip" Grid.Row="1" Grid.Column="1" Data="M0,0 H6 L0,6 Z" Fill="{Binding Background, ElementName=Plate}"/>
+            <ContentPresenter x:Name="Label" Grid.RowSpan="2" Grid.ColumnSpan="2" Padding="{TemplateBinding Padding}"
+                              HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalContentAlignment="Center"
+                              Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}"
+                              Foreground="{TemplateBinding Foreground}"/>
+          </Grid>
+        </Grid>
+      </ControlTemplate>
+      <Style x:Key="CutButton" TargetType="Button">
+        <Setter Property="Template" Value="{StaticResource CutButtonTemplate}"/>
+        <Setter Property="Background" Value="{ThemeResource ChipBrush}"/>
+        <Setter Property="Foreground" Value="{ThemeResource InkBrush}"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="MinHeight" Value="44"/>
+        <Setter Property="Padding" Value="13,6,16,6"/>
+        <Setter Property="UseSystemFocusVisuals" Value="True"/>
+      </Style>
+      <Style x:Key="PrimaryButton" TargetType="Button" BasedOn="{StaticResource CutButton}">
+        <Setter Property="Background" Value="{ThemeResource AccentBrush}"/>
+        <Setter Property="Foreground" Value="{ThemeResource OnAccentBrush}"/>
+      </Style>
+      <Style x:Key="CommandButton" TargetType="Button" BasedOn="{StaticResource CutButton}">
+        <Setter Property="Background" Value="{ThemeResource CommandChipBrush}"/>
+        <Setter Property="Foreground" Value="{ThemeResource CommandInkBrush}"/>
+        <Setter Property="FocusVisualPrimaryBrush" Value="{ThemeResource CommandInkBrush}"/>
+        <Setter Property="FocusVisualSecondaryBrush" Value="{ThemeResource CommandBrush}"/>
+      </Style>
+      <Style x:Key="CutToggle" TargetType="ToggleButton">
+        <Setter Property="Template" Value="{StaticResource CutButtonTemplate}"/>
+        <Setter Property="Background" Value="{ThemeResource ChipBrush}"/>
+        <Setter Property="Foreground" Value="{ThemeResource InkBrush}"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="MinHeight" Value="44"/>
+        <Setter Property="Padding" Value="13,6,16,6"/>
+        <Setter Property="UseSystemFocusVisuals" Value="True"/>
+      </Style>
+      <Style x:Key="CommandTab" TargetType="RadioButton">
+        <Setter Property="Template" Value="{StaticResource CutButtonTemplate}"/>
+        <Setter Property="Background" Value="{ThemeResource CommandChipBrush}"/>
+        <Setter Property="Foreground" Value="{ThemeResource CommandInkBrush}"/>
+        <Setter Property="FocusVisualPrimaryBrush" Value="{ThemeResource CommandInkBrush}"/>
+        <Setter Property="FocusVisualSecondaryBrush" Value="{ThemeResource CommandBrush}"/>
+        <Setter Property="FontWeight" Value="Bold"/>
+        <Setter Property="MinWidth" Value="0"/>
+        <Setter Property="MinHeight" Value="44"/>
+        <Setter Property="Padding" Value="9,5,11,5"/>
+        <Setter Property="HorizontalAlignment" Value="Stretch"/>
+        <Setter Property="HorizontalContentAlignment" Value="Center"/>
+        <Setter Property="UseSystemFocusVisuals" Value="True"/>
       </Style>
     </ResourceDictionary>
   </Application.Resources>

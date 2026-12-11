@@ -44,6 +44,7 @@ struct ClashNextRootView: View {
             )
             #endif
         }
+        .foregroundStyle(palette.inkPrimary)
         .background(palette.canvas.ignoresSafeArea())
         .fileImporter(
             isPresented: $showingImporter,
@@ -88,8 +89,9 @@ struct ClashNextRootView: View {
     }
 }
 
-// MARK: - Desktop & iPad Live Workbench (Prototype B)
+// MARK: - Workbench and command bar
 
+#if os(macOS)
 @MainActor
 struct DesktopWorkbenchView: View {
     @Bindable var store: ClashNextStore
@@ -103,427 +105,211 @@ struct DesktopWorkbenchView: View {
         let palette = InstrumentPalette(isDark: colorScheme == .dark)
         VStack(spacing: 0) {
             TopSignalHeaderView(store: store, onOpenProfile: onOpenProfile)
-            Rectangle()
-                .fill(palette.hairline)
-                .frame(height: 1)
-
             HStack(spacing: 0) {
-                sidebarRail(palette: palette)
-                    .frame(width: 220)
-                Rectangle()
-                    .fill(palette.hairline)
-                    .frame(width: 1)
-
+                sidebarRail
+                    .frame(width: 186)
+                    .background(palette.plane)
+                palette.hairline.frame(width: 1).accessibilityHidden(true)
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 20) {
+                        InstrumentHeading(eyebrow: store.selectedSection.eyebrow, title: store.selectedSection.title, page: true)
                         if store.selectedSection != .overview {
                             StatusBannersView(store: store)
                             PendingDiffBannerView(store: store)
                         }
-
-                        Text(store.selectedSection.rawValue).font(.largeTitle.bold())
-                        switch store.selectedSection {
-                        case .overview:
-                            CoreStatusCard(store: store)
-                            HStack(alignment: .top, spacing: 14) {
-                                ThroughputCard(store: store)
-                                TakeoverControlPlaneView(store: store)
-                            }
-                            StatusBannersView(store: store)
-                            PendingDiffBannerView(store: store)
-                            RuntimeSummaryCard(store: store)
-                            Button("查看策略组") { store.selectedSection = .policies }
-                        case .policies:
-                            PolicyGroupsPlaneView(store: store)
-                        case .connections:
-                            LiveConnectionsPlaneView(store: store)
-                        case .profiles:
-                            ProfileControlPlaneView(store: store, onOpenProfile: onOpenProfile)
-                            ProfileDiffPlaneView(store: store, onOpenDiffFile: onOpenDiffFile)
-                        case .advanced:
-                            RouteTracePlaneView(store: store)
-                            DoctorDiagnosticsPlaneView(store: store, onExportDiagnostics: onExportDiagnostics)
-                        case .settings:
-                            ClientSettingsView(store: store)
-                        }
+                        sectionContent
                     }
-                    .padding(16)
+                    .frame(maxWidth: store.selectedSection.isWide ? 1100 : InstrumentLayout.readingWidth, alignment: .leading)
+                    .padding(.horizontal, 28)
+                    .padding(.vertical, 24)
+                    .frame(maxWidth: .infinity)
                 }
-                .background(palette.canvas)
+                .id(store.selectedSection)
             }
         }
-        .background(palette.canvas)
+        .frame(minWidth: 640, minHeight: 440)
     }
 
-    @ViewBuilder
-    private func sidebarRail(palette: InstrumentPalette) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("工作区")
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .foregroundStyle(palette.inkMuted)
-                .padding(.horizontal, 10)
-                .padding(.top, 12)
-                .padding(.bottom, 4)
+    @ViewBuilder private var sectionContent: some View {
+        switch store.selectedSection {
+        case .overview:
+            OverviewConsole(store: store) {
+                Button("查看策略组") { store.selectedSection = .policies }
+                    .buttonStyle(InstrumentButtonStyle())
+            }
+        case .policies:
+            RoutingModeSelectorStrip(store: store)
+            PolicyGroupsPlaneView(store: store)
+        case .connections:
+            LiveConnectionsPlaneView(store: store)
+        case .profiles:
+            ProfileControlPlaneView(store: store, onOpenProfile: onOpenProfile)
+            ProfileDiffPlaneView(store: store, onOpenDiffFile: onOpenDiffFile)
+        case .advanced:
+            RouteTracePlaneView(store: store)
+            DoctorDiagnosticsPlaneView(store: store, onExportDiagnostics: onExportDiagnostics)
+        case .settings:
+            ClientSettingsView(store: store)
+        }
+    }
 
-            ForEach(WorkbenchSection.allCases) { section in
-                let active = store.selectedSection == section
-                Button {
-                    store.selectedSection = section
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: section.symbol)
-                            .font(.system(size: 12, weight: .semibold))
-                            .frame(width: 18)
-                        Text(section.rawValue)
-                            .font(.system(size: 13, weight: active ? .semibold : .regular))
-                        Spacer()
-                        if section == .connections, let count = store.snapshot?.counts.active_connections, count > 0 {
-                            Text("\(count)")
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundStyle(active ? InstrumentPalette.focus : palette.inkMuted)
+    private var sidebarRail: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 2) {
+                InstrumentHeading(eyebrow: "WORKSPACE", title: "工作区")
+                    .padding(.horizontal, 9)
+                    .padding(.bottom, 12)
+                ForEach(WorkbenchSection.allCases) { section in
+                    let selected = section == store.selectedSection
+                    Button {
+                        store.selectedSection = section
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: section.symbol).frame(width: 18)
+                            Text(section.rawValue)
+                            Spacer(minLength: 2)
+                            if section == .connections, let count = store.snapshot?.counts.active_connections, count > 0 {
+                                Text("\(count)").monospacedDigit()
+                            }
                         }
                     }
-                    .foregroundStyle(active ? InstrumentPalette.focus : palette.inkPrimary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(active ? InstrumentPalette.focus.opacity(0.12) : Color.clear)
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(active ? InstrumentPalette.focus.opacity(0.35) : Color.clear, lineWidth: 1)
-                    )
+                    .buttonStyle(InstrumentButtonStyle(treatment: .navigation, selected: selected, horizontalPadding: 9))
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    InstrumentRule()
                 }
-                .buttonStyle(.plain)
             }
-
-            Spacer()
-
-            VStack(alignment: .leading, spacing: 6) {
-                SignalWaveformView(
-                    samples: store.snapshot?.traffic.history ?? [],
-                    filterPeaksOnly: store.peakWaveformOnly
-                )
-                Toggle("Peak Filter (≥25%)", isOn: $store.peakWaveformOnly)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(palette.inkSecondary)
-                    .toggleStyle(.switch)
-                    .controlSize(.mini)
-            }
-            .padding(.top, 8)
+            .padding(12)
         }
-        .padding(10)
-        .frame(maxHeight: .infinity, alignment: .topLeading)
-        .background(palette.recessed)
+        .frame(maxHeight: .infinity, alignment: .top)
     }
 }
 
-// MARK: - Top Signal Header (3-Stage Signal Flow + Mode Switch + Throughput)
+private extension WorkbenchSection {
+    var isWide: Bool { self == .overview || self == .connections }
+    var title: String { self == .overview ? "运行总览" : rawValue }
+    var eyebrow: String {
+        switch self {
+        case .overview: "OVERVIEW"
+        case .policies: "POLICIES"
+        case .connections: "CONNECTIONS"
+        case .profiles: "PROFILES"
+        case .advanced: "ADVANCED"
+        case .settings: "SETTINGS"
+        }
+    }
+}
+#endif
 
 @MainActor
 struct TopSignalHeaderView: View {
-    @Bindable var store: ClashNextStore
-    let onOpenProfile: () -> Void
-    @Environment(\.colorScheme) private var colorScheme
+    let store: ClashNextStore
+    var onOpenProfile: (() -> Void)? = nil
 
     var body: some View {
-        let palette = InstrumentPalette(isDark: colorScheme == .dark)
-        HStack(spacing: 14) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    Image(systemName: "waveform.path.ecg")
-                        .foregroundStyle(InstrumentPalette.focus)
-                        .font(.system(size: 15, weight: .semibold))
-                    Text("ClashNext")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(palette.inkPrimary)
-                    InstrumentBadge(
-                        label: store.snapshot?.engine.uppercased() ?? "等待快照",
-                        tone: .focus,
-                        showDot: false
-                    )
+        HStack(spacing: 12) {
+            Text("ClashNext")
+                .font(.headline.weight(.heavy).width(.expanded))
+                .tracking(0.8)
+                .lineLimit(1)
+                .foregroundStyle(InstrumentPalette.commandInk)
+                .layoutPriority(1)
+            Spacer(minLength: 0)
+            Label(status, systemImage: running ? "checkmark.square" : "square")
+                .font(.caption.weight(.semibold))
+                .lineLimit(1)
+                .foregroundStyle(InstrumentPalette.commandInk)
+            #if os(macOS)
+            if store.selectedSection != .overview && store.selectedSection != .policies {
+                RoutingModeSelectorStrip(store: store, command: true)
+            }
+            if let onOpenProfile {
+                Button(action: onOpenProfile) {
+                    Label("打开配置…", systemImage: "folder")
                 }
-                SignalFlowThreeStageStrip(store: store)
+                .buttonStyle(InstrumentButtonStyle(treatment: .command))
+                .keyboardShortcut("o", modifiers: .command)
+                .accessibilityIdentifier("header-open-profile-button")
             }
-
-            Spacer(minLength: 8)
-
-            RoutingModeSelectorStrip(store: store)
-
-            VStack(alignment: .trailing, spacing: 3) {
-                HStack(spacing: 10) {
-                    Text("▲ \(InstrumentFormat.rate(store.snapshot?.traffic.up_bps))")
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(InstrumentPalette.healthy)
-                    Text("▼ \(InstrumentFormat.rate(store.snapshot?.traffic.down_bps))")
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(InstrumentPalette.focus)
-                }
-                Text(
-                    "TOT ▲ \(InstrumentFormat.bytes(store.snapshot?.traffic.bytes_uploaded)) · ▼ \(InstrumentFormat.bytes(store.snapshot?.traffic.bytes_downloaded))"
-                )
-                .font(.system(size: 10, design: .monospaced))
-                .monospacedDigit()
-                .foregroundStyle(palette.inkMuted)
-            }
-
-            Button(action: onOpenProfile) {
-                Label("Open Profile…", systemImage: "folder")
-            }
-            .buttonStyle(.bordered)
-            .keyboardShortcut("o", modifiers: .command)
-            .accessibilityIdentifier("header-open-profile-button")
+            #endif
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(palette.plane)
+        .padding(.vertical, 6)
+        .frame(minHeight: InstrumentLayout.minimumTarget)
+        .background { InstrumentPalette.command }
+        .environment(\.colorScheme, .dark)
+        .overlay(alignment: .bottom) { InstrumentPalette.commandRule.frame(height: 1).allowsHitTesting(false) }
     }
-}
 
-@MainActor
-struct SignalFlowThreeStageStrip: View {
-    let store: ClashNextStore
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        let palette = InstrumentPalette(isDark: colorScheme == .dark)
-        let ingressLabel: String = {
-            if store.isSystemTunnelConnected {
-                return "TUN L3"
-            }
-            if store.isLocalRuntimeRunning {
-                return "MIXED 127.0.0.1:\(store.localProxyPort)"
-            }
-            return "STANDBY"
-        }()
-        let policyLabel = "\(store.activeMode.upperLabel) · \(store.currentProfile?.report.counts?.rules ?? 0)R"
-        let egressLabel: String = {
-            if store.activeMode == .direct { return "DIRECT" }
-            if let firstGroup = store.snapshot?.orderedGroups.first {
-                return "\(firstGroup.name) → \(firstGroup.now)"
-            }
-            return store.currentProfile != nil ? "STATIC IR" : "NO PROFILE"
-        }()
-
-        HStack(spacing: 6) {
-            Text(ingressLabel)
-                .foregroundStyle(
-                    (store.isSystemTunnelConnected || store.isLocalRuntimeRunning)
-                        ? InstrumentPalette.healthy
-                        : palette.inkMuted
-                )
-            Text("→").foregroundStyle(palette.inkMuted)
-            Text(policyLabel)
-                .foregroundStyle(InstrumentPalette.focus)
-            Text("→").foregroundStyle(palette.inkMuted)
-            Text(egressLabel)
-                .foregroundStyle(palette.inkSecondary)
-                .lineLimit(1)
-        }
-        .font(.system(size: 11, weight: .medium, design: .monospaced))
-        .monospacedDigit()
+    private var running: Bool { store.isSystemTunnelConnected || store.isLocalRuntimeRunning }
+    private var status: String {
+        if store.isSystemTunnelConnected { return "系统隧道已连接" }
+        if store.isLocalRuntimeRunning { return "本地代理运行中" }
+        return "代理未运行"
     }
 }
 
 @MainActor
 struct RoutingModeSelectorStrip: View {
     let store: ClashNextStore
-    @Environment(\.colorScheme) private var colorScheme
+    var command = false
 
     var body: some View {
-        let palette = InstrumentPalette(isDark: colorScheme == .dark)
-        HStack(spacing: 4) {
+        InstrumentActionRow {
             ForEach(RoutingModeOption.allCases) { option in
                 let selected = store.activeMode == option
                 Button {
                     Task { await store.setRoutingMode(option) }
                 } label: {
-                    Text(option.title)
-                        .font(.system(size: 12, weight: selected ? .semibold : .medium, design: .monospaced))
-                        .foregroundStyle(selected ? .white : palette.inkPrimary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(selected ? InstrumentPalette.focus : Color.clear)
-                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    HStack(spacing: 5) {
+                        if selected { Image(systemName: "checkmark").accessibilityHidden(true) }
+                        Text(option.title)
+                    }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(InstrumentButtonStyle(treatment: command ? .command : .secondary, selected: selected))
+                .accessibilityAddTraits(selected ? .isSelected : [])
                 .accessibilityIdentifier(option.accessibilityID)
             }
         }
-        .padding(3)
-        .background(palette.recessed)
-        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .strokeBorder(palette.hairline, lineWidth: 1)
-        )
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("路由模式")
     }
 }
 
-// MARK: - Banners & Pre-Import Diff Preview
+
+
+// MARK: - Runtime console
 
 @MainActor
-struct StatusBannersView: View {
+struct OverviewConsole<Shortcut: View>: View {
     let store: ClashNextStore
-    @Environment(\.colorScheme) private var colorScheme
+    @ViewBuilder let shortcut: () -> Shortcut
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        let palette = InstrumentPalette(isDark: colorScheme == .dark)
-        if let error = store.errorBanner {
-            HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(InstrumentPalette.blocked)
-                Text(error)
-                    .font(.system(size: 12))
-                    .foregroundStyle(palette.inkPrimary)
-                Spacer()
-            }
-            .padding(10)
-            .background(palette.recessed)
-            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(InstrumentPalette.blocked.opacity(0.45), lineWidth: 1)
-            )
-        } else if let status = store.statusBanner {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(InstrumentPalette.healthy)
-                    .frame(width: 7, height: 7)
-                Text(status)
-                    .font(.system(size: 12))
-                    .foregroundStyle(palette.inkSecondary)
-                Spacer()
-            }
-            .padding(9)
-            .background(palette.recessed)
-            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(palette.hairline, lineWidth: 1)
-            )
-        }
-    }
-}
-
-@MainActor
-struct PendingDiffBannerView: View {
-    let store: ClashNextStore
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        if let next = store.pendingReplacementProfile, let diff = store.pendingReplacementDiff {
-            let palette = InstrumentPalette(isDark: colorScheme == .dark)
-            InstrumentPlane {
-                HStack {
-                    InstrumentBadge(label: "PRE-IMPORT DIFF PREVIEW", tone: .degraded)
-                    Text(next.sourceName)
-                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(palette.inkPrimary)
-                    Spacer()
-                    Button("Discard") {
-                        store.discardPendingReplacement()
-                    }
-                    .buttonStyle(.bordered)
-                    .accessibilityIdentifier("discard-import-replacement")
-
-                    Button("Apply Replacement") {
-                        Task { await store.confirmPendingReplacement() }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(InstrumentPalette.focus)
-                    .accessibilityIdentifier("confirm-import-replacement")
-                }
-
-                let addedNodes = diff.nodes?.added.count ?? 0
-                let removedNodes = diff.nodes?.removed.count ?? 0
-                let changedNodes = diff.nodes?.changed.count ?? 0
-                let routeShifts = diff.target_changes.count
-                Text(
-                    "Nodes +\(addedNodes) / -\(removedNodes) / Δ\(changedNodes) · Rules \(diff.rules?.old_count ?? 0) → \(diff.rules?.new_count ?? 0) · \(routeShifts)/\(diff.evaluated_targets) sample target routes changed"
-                )
-                .font(.system(size: 12, design: .monospaced))
-                .monospacedDigit()
-                .foregroundStyle(palette.inkSecondary)
-            }
-        }
-    }
-}
-
-// MARK: - Profile & Takeover Control Planes
-
-@MainActor
-struct ProfileControlPlaneView: View {
-    let store: ClashNextStore
-    let onOpenProfile: () -> Void
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        let palette = InstrumentPalette(isDark: colorScheme == .dark)
-        InstrumentPlane {
-            HStack {
-                Text("配置来源")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(palette.inkMuted)
-                Spacer()
-                if let fmt = store.currentProfile?.format {
-                    InstrumentBadge(label: fmt.shortBadge, tone: .focus, showDot: false)
-                }
-            }
-
-            if let profile = store.currentProfile {
-                Text(profile.sourceName)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(palette.inkPrimary)
-                    .lineLimit(1)
-
-                if let counts = profile.report.counts {
-                    Text("\(counts.nodes) Nodes · \(counts.groups) Groups · \(counts.rules) Rules")
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(InstrumentPalette.focus)
-                        .accessibilityIdentifier("profile-counts-summary")
-                }
-
-                if let sha = profile.report.profile_id {
-                    Text("SHA-256 \(sha.prefix(20))…")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(palette.inkSecondary)
-                        .textSelection(.enabled)
-                }
-
-                if let cnrbRules = profile.compiledRuleCount {
-                    InstrumentBadge(label: "CNRB MMAP READY · \(cnrbRules) RULES", tone: .healthy)
-                }
+        VStack(alignment: .leading, spacing: 16) {
+            if typeSize.isAccessibilitySize {
+                stackedHero
             } else {
-                Text("No active subscription loaded")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(palette.inkPrimary)
-                Text("Import a Clash .yaml/.yml, Sing-box .json, or Surge .conf profile up to \(ProfileInspector.maximumSizeMiB) MiB, or load the sanitized sample subscription.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(palette.inkSecondary)
-            }
-
-            HStack(spacing: 8) {
-                Button(action: onOpenProfile) {
-                    Label("Open Profile…", systemImage: "folder")
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .top, spacing: 1) {
+                        CoreStatusCard(store: store).frame(minWidth: 310)
+                        ThroughputCard(store: store).frame(minWidth: 290)
+                    }
+                    stackedHero
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(InstrumentPalette.focus)
-                .disabled(store.isCheckingProfile)
-                .accessibilityIdentifier("open-profile-button")
-
-                Button {
-                    Task { await store.loadSampleProfile() }
-                } label: {
-                    Label("Load Sample", systemImage: "waveform.badge.plus")
-                }
-                .buttonStyle(.bordered)
-                .disabled(store.isCheckingProfile)
-                .accessibilityIdentifier("load-sample-profile")
             }
+            StatusBannersView(store: store)
+            PendingDiffBannerView(store: store)
+            TakeoverControlPlaneView(store: store)
+            RuntimeSummaryCard(store: store)
+            shortcut()
+        }
+    }
+
+    private var stackedHero: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            CoreStatusCard(store: store)
+            ThroughputCard(store: store)
         }
     }
 }
@@ -531,60 +317,70 @@ struct ProfileControlPlaneView: View {
 @MainActor
 struct CoreStatusCard: View {
     let store: ClashNextStore
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
+        let palette = InstrumentPalette(isDark: scheme == .dark)
         let running = store.isLocalRuntimeRunning
-        let accent = running ? InstrumentPalette.healthy : InstrumentPalette.focus
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Image(systemName: "power.circle.fill").foregroundStyle(accent)
-                Text(running ? "本地核心运行中" : "本地核心已停止").font(.title2.bold())
-                Spacer()
-                Button(running ? "停止核心" : "启动核心") {
-                    Task { await store.toggleLocalRuntime() }
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(accent)
-                .disabled(store.isLocalRuntimeBusy)
-                .accessibilityIdentifier("toggle-local-runtime")
-            }
-            Label(store.systemTunnelStatusLabel, systemImage: "shield")
-                .font(.subheadline)
+        InstrumentPlane(strongRule: true, padding: 16) {
+            InstrumentEyebrow("LOCAL RUNTIME")
+            Text(running ? "本地核心运行中" : "本地核心已停止")
+                .font(.title2.bold())
+                .foregroundStyle(palette.inkPrimary)
+                .accessibilityAddTraits(.isHeader)
             if running {
                 Text("LISTENING 127.0.0.1:\(store.localProxyPort)")
-                    .font(.caption.monospacedDigit())
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(palette.inkSecondary)
                     .accessibilityIdentifier("local-runtime-active-badge")
             }
+            Button(running ? "停止核心" : "启动核心") {
+                Task { await store.toggleLocalRuntime() }
+            }
+            .buttonStyle(InstrumentButtonStyle(treatment: .primary))
+            .disabled(store.isLocalRuntimeBusy)
+            .accessibilityIdentifier("toggle-local-runtime")
+
+            InstrumentRule()
+            VStack(alignment: .leading, spacing: 5) {
+                Text("路由模式").font(.subheadline.weight(.semibold))
+                RoutingModeSelectorStrip(store: store)
+                Text("MODE: \(store.activeMode.upperLabel)")
+                    .font(.caption.weight(.semibold).width(.expanded))
+                    .foregroundStyle(palette.inkSecondary)
+                    .accessibilityIdentifier("active-mode-readout")
+                if store.activeMode != .direct, let group = store.snapshot?.orderedGroups.first {
+                    Text("首个策略组 / \(group.name) → \(group.now)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(palette.inkSecondary)
+                }
+            }
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(accent.opacity(0.35)))
     }
 }
 
 @MainActor
 struct ThroughputCard: View {
-    let store: ClashNextStore
+    @Bindable var store: ClashNextStore
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         let traffic = store.snapshot?.traffic
-        InstrumentPlane {
-            Text("实时吞吐速率").font(.headline)
-            HStack {
-                Label(InstrumentFormat.rate(traffic?.down_bps), systemImage: "arrow.down")
-                    .foregroundStyle(InstrumentPalette.focus)
-                Spacer()
-                Label(InstrumentFormat.rate(traffic?.up_bps), systemImage: "arrow.up")
-                    .foregroundStyle(InstrumentPalette.healthy)
+        InstrumentPlane(strongRule: true, padding: 16) {
+            InstrumentHeading(eyebrow: "TRAFFIC", title: "实时流量")
+            let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(alignment: .top, spacing: 8))
+            layout {
+                InstrumentFigure(label: "下载速率", value: InstrumentFormat.rate(traffic?.down_bps), prominent: true)
+                InstrumentFigure(label: "上传速率", value: InstrumentFormat.rate(traffic?.up_bps), prominent: true)
             }
-            .font(.title3.bold().monospacedDigit())
-            SignalWaveformView(samples: traffic?.history ?? [], filterPeaksOnly: store.peakWaveformOnly)
-            Text("本次下行 \(InstrumentFormat.bytes(traffic?.bytes_downloaded)) · 上行 \(InstrumentFormat.bytes(traffic?.bytes_uploaded))")
+            InstrumentRule()
+            LabeledContent("累计下载 / 上传", value: "\(InstrumentFormat.bytes(traffic?.bytes_downloaded)) / \(InstrumentFormat.bytes(traffic?.bytes_uploaded))")
                 .font(.caption.monospacedDigit())
-            if let counts = store.snapshot?.counts {
-                Text("活跃连接 \(counts.active_connections)").font(.caption.monospacedDigit())
-            }
+            LabeledContent("活跃连接", value: store.snapshot.map { String($0.counts.active_connections) } ?? "—")
+                .font(.caption.monospacedDigit())
+            SignalWaveformView(samples: traffic?.history ?? [], filterPeaksOnly: store.peakWaveformOnly)
+            Toggle("仅显示峰值（≥25%）", isOn: $store.peakWaveformOnly)
+                .toggleStyle(InstrumentToggleStyle())
         }
     }
 }
@@ -592,226 +388,214 @@ struct ThroughputCard: View {
 @MainActor
 struct TakeoverControlPlaneView: View {
     let store: ClashNextStore
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let palette = InstrumentPalette(isDark: colorScheme == .dark)
         InstrumentPlane {
-            HStack {
-                Text("网络接管")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(palette.inkMuted)
-                Spacer()
-                Text("MODE: \(store.activeMode.upperLabel)")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(InstrumentPalette.focus)
-                    .accessibilityIdentifier("active-mode-readout")
-            }
-
-            // Layer 1: Local Mixed Proxy (`CNRuntimeHandle`)
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("本地混合代理")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(palette.inkPrimary)
-                    Spacer()
-                    if store.isLocalRuntimeRunning {
-                        Text("127.0.0.1:\(store.localProxyPort)")
-                            .font(.caption.monospacedDigit())
-                    } else {
-                        InstrumentBadge(label: "OFFLINE", tone: .neutral)
-                    }
-                }
-                Text("HTTP / SOCKS5").font(.caption).foregroundStyle(palette.inkSecondary)
-
+            InstrumentHeading(eyebrow: "NETWORK TAKEOVER", title: "网络接管")
+            InstrumentRule()
+            VStack(alignment: .leading, spacing: 8) {
+                LabeledContent("本地混合代理", value: store.isLocalRuntimeRunning ? "127.0.0.1:\(store.localProxyPort)" : "未运行")
+                    .font(.subheadline.monospacedDigit())
+                Text("HTTP / SOCKS5").font(.caption).foregroundStyle(.secondary)
                 if let pool = store.snapshot?.takeover.fake_ip_pool {
-                    Text("Fake-IP Pool v4 \(pool.ipv4_used)/\(pool.ipv4_capacity) · v6 \(pool.ipv6_used)/\(pool.ipv6_capacity)")
-                        .font(.system(size: 11, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(palette.inkMuted)
+                    Text("Fake-IP / IPv4 \(pool.ipv4_used)/\(pool.ipv4_capacity) / IPv6 \(pool.ipv6_used)/\(pool.ipv6_capacity)")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
-
-                HStack(spacing: 8) {
-                    Button("Copy Proxy Env") {
-                        InstrumentFormat.copyToClipboard(store.proxyEnvCommand)
-                    }
-                    .buttonStyle(.bordered)
-                }
+                Button("复制代理环境变量") { InstrumentFormat.copyToClipboard(store.proxyEnvCommand) }
+                    .buttonStyle(InstrumentButtonStyle())
             }
-            .padding(10)
-            .background(palette.recessed)
-            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-
-            // Layer 2: System VPN Tunnel (`NEPacketTunnelProvider`)
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("系统 VPN 隧道")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(palette.inkPrimary)
-                    Spacer()
-                    InstrumentBadge(
-                        label: store.isSystemTunnelConnected ? "TUN ACTIVE" : (store.vpnEntitlementRequired ? "ENTITLEMENT REQ" : "IDLE"),
-                        tone: store.isSystemTunnelConnected ? .healthy : (store.vpnEntitlementRequired ? .degraded : .neutral)
-                    )
-                }
-                Text(store.systemTunnelStatusLabel)
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(store.vpnEntitlementRequired ? InstrumentPalette.degraded : palette.inkSecondary)
-
+            InstrumentRule()
+            VStack(alignment: .leading, spacing: 8) {
+                Text("系统 VPN 隧道").font(.subheadline.bold())
+                Text(store.systemTunnelStatusLabel).font(.subheadline).foregroundStyle(.secondary)
                 if let notice = store.tunnelNotice {
-                    Text(notice)
-                        .font(.system(size: 11))
-                        .foregroundStyle(InstrumentPalette.degraded)
+                    Text(notice).font(.caption).foregroundStyle(.secondary)
                 }
-
-                HStack(spacing: 8) {
-                    Button("Start System Tunnel") {
-                        Task { await store.startSystemTunnel() }
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(!store.canStartSystemTunnel)
-
+                InstrumentActionRow {
+                    Button("启动系统隧道") { Task { await store.startSystemTunnel() } }
+                        .buttonStyle(InstrumentButtonStyle())
+                        .disabled(!store.canStartSystemTunnel)
                     if store.canStopSystemTunnel {
-                        Button("Stop Tunnel") {
-                            store.stopSystemTunnel()
-                        }
-                        .buttonStyle(.bordered)
+                        Button("停止系统隧道") { store.stopSystemTunnel() }
+                            .buttonStyle(InstrumentButtonStyle())
                     }
                 }
             }
-            .padding(10)
-            .background(palette.recessed)
-            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-
             #if os(macOS)
-            // Layer 3: macOS System Proxy Helper
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("系统代理命令")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(palette.inkPrimary)
-                    Spacer()
-                    Button("Copy networksetup") {
-                        InstrumentFormat.copyToClipboard(store.macOSSystemProxyCommand)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-                Text(store.macOSSystemProxyCommand)
-                    .font(.system(size: 10, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(palette.inkMuted)
-                    .lineLimit(2)
-                    .textSelection(.enabled)
-            }
-            .padding(10)
-            .background(palette.recessed)
-            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            InstrumentRule()
+            Text("系统代理命令").font(.subheadline.bold())
+            Text(store.macOSSystemProxyCommand)
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+            Button("复制 networksetup 命令") { InstrumentFormat.copyToClipboard(store.macOSSystemProxyCommand) }
+                .buttonStyle(InstrumentButtonStyle())
             #endif
         }
     }
 }
-
-// MARK: - Policy Groups & 4-Metric Outbound Nodes Plane
-
 @MainActor
-struct PolicyGroupsPlaneView: View {
-    @State private var query = ""
-    @State private var sortByRTT = false
+struct StatusBannersView: View {
     let store: ClashNextStore
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let palette = InstrumentPalette(isDark: colorScheme == .dark)
-        VStack(alignment: .leading, spacing: 14) {
+        if let message = store.errorBanner ?? store.statusBanner {
+            let warning = store.errorBanner != nil
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: warning ? "exclamationmark" : "info")
+                    .font(.caption.weight(.bold))
+                    .frame(width: 24, height: 24)
+                    .foregroundStyle(warning ? InstrumentPalette.onSignal : palette.inkPrimary)
+                    .background(warning ? InstrumentPalette.signal : palette.recessed)
+                    .accessibilityHidden(true)
+                Text(message).font(.subheadline).foregroundStyle(palette.inkPrimary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(10)
+            .background(palette.plane)
+            .overlay(alignment: .bottom) { InstrumentRule() }
+            .accessibilityElement(children: .combine)
+        }
+    }
+}
+
+@MainActor
+struct PendingDiffBannerView: View {
+    let store: ClashNextStore
+
+    var body: some View {
+        if let next = store.pendingReplacementProfile, let diff = store.pendingReplacementDiff {
             InstrumentPlane {
-                HStack {
-                    Text("策略组")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(palette.inkMuted)
-                    Spacer()
-                    if let snap = store.snapshot {
-                        Text("\(snap.orderedGroups.count) ACTIVE GROUPS")
-                            .font(.system(size: 11, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(palette.inkSecondary)
-                    }
-                }
-
-                if let snap = store.snapshot, !snap.orderedGroups.isEmpty {
-                    ForEach(snap.orderedGroups) { group in
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text(group.name)
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(palette.inkPrimary)
-                                InstrumentBadge(label: group.kind.uppercased(), tone: .neutral, showDot: false)
-                                Spacer()
-                                Text("NOW → \(group.now)")
-                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(InstrumentPalette.focus)
-                            }
-
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 6) {
-                                    ForEach(group.all, id: \.self) { member in
-                                        let isCurrent = group.now == member
-                                        Button {
-                                            guard group.isSelectable else { return }
-                                            Task { await store.selectGroupMember(group: group.name, member: member) }
-                                        } label: {
-                                            HStack(spacing: 4) {
-                                                Text(member)
-                                                    .font(.system(size: 11, weight: isCurrent ? .semibold : .regular, design: .monospaced))
-                                                if let node = snap.nodes[member], let rtt = node.ewma_rtt_ms ?? node.last_rtt_ms {
-                                                    Text("\(rtt)ms")
-                                                        .font(.system(size: 10, design: .monospaced))
-                                                        .monospacedDigit()
-                                                        .foregroundStyle(InstrumentFormat.rttTone(rtt, healthy: node.healthy).color(in: palette))
-                                                }
-                                            }
-                                            .foregroundStyle(isCurrent ? .white : palette.inkPrimary)
-                                            .padding(.horizontal, 9)
-                                            .padding(.vertical, 5)
-                                            .background(isCurrent ? InstrumentPalette.focus : palette.plane)
-                                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                                    .strokeBorder(isCurrent ? InstrumentPalette.focus : palette.hairline, lineWidth: 1)
-                                            )
-                                        }
-                                        .buttonStyle(.plain)
-                                        .disabled(!group.isSelectable)
-                                    }
-                                }
-                            }
-                        }
-                        .padding(10)
-                        .background(palette.recessed)
-                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    }
-                } else {
-                    Text("Start Local Mixed Proxy (or System Tunnel) to inspect live policy group selections and switch outbound members.")
-                        .font(.system(size: 12))
-                        .foregroundStyle(palette.inkSecondary)
+                InstrumentHeading(eyebrow: "REPLACEMENT PREVIEW", title: "替换预览")
+                Text(next.sourceName).font(.headline)
+                let addedNodes = diff.nodes?.added.count ?? 0
+                let removedNodes = diff.nodes?.removed.count ?? 0
+                let changedNodes = diff.nodes?.changed.count ?? 0
+                let routeShifts = diff.target_changes.count
+                Text("节点 +\(addedNodes) / −\(removedNodes) / Δ\(changedNodes) │ 规则 \(diff.rules?.old_count ?? 0) → \(diff.rules?.new_count ?? 0) │ 样本路由变化 \(routeShifts)/\(diff.evaluated_targets)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                InstrumentActionRow {
+                    Button("应用替换") { Task { await store.confirmPendingReplacement() } }
+                        .buttonStyle(InstrumentButtonStyle(treatment: .primary))
+                        .accessibilityIdentifier("confirm-import-replacement")
+                    Button("放弃替换") { store.discardPendingReplacement() }
+                        .buttonStyle(InstrumentButtonStyle())
+                        .accessibilityIdentifier("discard-import-replacement")
                 }
             }
+        }
+    }
+}
+@MainActor
+struct ProfileControlPlaneView: View {
+    let store: ClashNextStore
+    let onOpenProfile: () -> Void
 
-            InstrumentPlane {
-                HStack {
-                    Text("节点")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(palette.inkMuted)
-                    Spacer()
-                    Text("运行时遥测")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(palette.inkMuted)
+    var body: some View {
+        InstrumentPlane {
+            InstrumentHeading(eyebrow: "PROFILE SOURCE", title: "配置来源")
+            if let profile = store.currentProfile {
+                Text(profile.sourceName).font(.headline).textSelection(.enabled)
+                InstrumentBadge(label: profile.format.shortBadge, tone: .neutral, showDot: false)
+                if let counts = profile.report.counts {
+                    Text("\(counts.nodes) Nodes / \(counts.groups) Groups / \(counts.rules) Rules")
+                        .font(.subheadline.weight(.semibold).width(.expanded).monospacedDigit())
+                        .accessibilityLabel("\(counts.nodes) Nodes · \(counts.groups) Groups · \(counts.rules) Rules")
+                        .accessibilityIdentifier("profile-counts-summary")
                 }
+                if let sha = profile.report.profile_id {
+                    Text("SHA-256 \(sha.prefix(20))…").font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+                if let rules = profile.compiledRuleCount {
+                    InstrumentBadge(label: "CNRB / \(rules) 条已编译规则", tone: .healthy)
+                }
+            } else {
+                InstrumentEmpty(message: "导入 Clash（.yaml / .yml）、Sing-box（.json）或 Surge（.conf）配置（上限 \(ProfileInspector.maximumSizeMiB) MiB），或加载示例。")
+            }
+            InstrumentActionRow {
+                Button(action: onOpenProfile) {
+                    Label("打开配置…", systemImage: "folder")
+                }
+                .buttonStyle(InstrumentButtonStyle(treatment: .primary))
+                .disabled(store.isCheckingProfile)
+                .accessibilityIdentifier("open-profile-button")
 
-                if let snap = store.snapshot, !snap.nodes.isEmpty {
-                    TextField("搜索节点或协议", text: $query).textFieldStyle(.roundedBorder)
-                    Toggle("按探测延迟排序", isOn: $sortByRTT)
-                    let nodes = snap.nodes.values.filter {
+                Button {
+                    Task { await store.loadSampleProfile() }
+                } label: {
+                    Label("加载示例", systemImage: "doc.badge.plus")
+                }
+                .buttonStyle(InstrumentButtonStyle())
+                .disabled(store.isCheckingProfile)
+                .accessibilityIdentifier("load-sample-profile")
+            }
+        }
+    }
+}
+
+// MARK: - Policies and connections
+
+@MainActor
+struct PolicyGroupsPlaneView: View {
+    let store: ClashNextStore
+    @State private var query = ""
+    @State private var sortByRTT = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            InstrumentPlane {
+                InstrumentHeading(eyebrow: "POLICY GROUPS", title: "策略组")
+                if let snapshot = store.snapshot, !snapshot.orderedGroups.isEmpty {
+                    Text("\(snapshot.orderedGroups.count) 个运行中策略组")
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    ForEach(snapshot.orderedGroups) { group in
+                        InstrumentRule()
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(group.name).font(.headline).accessibilityAddTraits(.isHeader)
+                            Text("\(group.kind.uppercased()) │ 当前 \(group.now)")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                            ScrollView(.horizontal) {
+                                HStack(spacing: 6) {
+                                    ForEach(group.all, id: \.self) { member in
+                                        let selected = member == group.now
+                                        let node = snapshot.nodes[member]
+                                        let latency = node?.ewma_rtt_ms ?? node?.last_rtt_ms
+                                        if group.isSelectable {
+                                            Button {
+                                                Task { await store.selectGroupMember(group: group.name, member: member) }
+                                            } label: {
+                                                Text(memberLabel(member, latency: latency, healthy: node?.healthy))
+                                                    .monospacedDigit()
+                                            }
+                                            .buttonStyle(InstrumentButtonStyle(selected: selected))
+                                            .accessibilityAddTraits(selected ? .isSelected : [])
+                                        } else {
+                                            InstrumentBadge(label: memberLabel(member, latency: latency, healthy: node?.healthy),
+                                                            tone: selected ? .healthy : .neutral, showDot: selected)
+                                        }
+                                    }
+                                }
+                                .padding(2)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                } else {
+                    InstrumentEmpty(message: "启动本地混合代理或系统隧道后，这里会显示运行中的策略组及其成员。")
+                }
+            }
+            InstrumentPlane {
+                InstrumentHeading(eyebrow: "OUTBOUND NODES", title: "出站节点")
+                if let snapshot = store.snapshot, !snapshot.nodes.isEmpty {
+                    TextField("搜索节点或协议", text: $query).instrumentField()
+                    Toggle("按探测延迟排序", isOn: $sortByRTT).toggleStyle(InstrumentToggleStyle())
+                    let nodes = snapshot.nodes.values.filter {
                         query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.protocolName.localizedCaseInsensitiveContains(query)
                     }.sorted { lhs, rhs in
                         if sortByRTT, lhs.probe_rtt_ms != rhs.probe_rtt_ms {
@@ -819,111 +603,104 @@ struct PolicyGroupsPlaneView: View {
                         }
                         return lhs.name < rhs.name
                     }
-                    if nodes.isEmpty { Text("没有匹配的节点").foregroundStyle(.secondary) }
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 215), spacing: 10)], spacing: 10) {
-                        ForEach(nodes) { node in NodeFourMetricRow(node: node) }
+                    if nodes.isEmpty {
+                        InstrumentEmpty(message: "没有匹配的节点。请试试其他搜索词。")
+                    }
+                    ForEach(nodes) { node in
+                        InstrumentRule()
+                        NodeFourMetricRow(node: node)
                     }
                 } else {
-                    Text("No live outbound node telemetry yet. Load a profile and start the Local Mixed Proxy to observe 4-metric node health.")
-                        .font(.system(size: 12))
-                        .foregroundStyle(palette.inkSecondary)
+                    InstrumentEmpty(message: "配置生效并启动代理后，这里会显示节点延迟、连接计数和观测出口。")
                 }
             }
         }
+    }
+
+    private func memberLabel(_ name: String, latency: UInt64?, healthy: Bool?) -> String {
+        let rate = latency.map { " / \($0) ms" } ?? ""
+        if healthy == false { return name + rate + " / 不健康" }
+        if let latency, latency > 180 { return name + rate + " / 高延迟" }
+        if let latency, latency >= 80 { return name + rate + " / 延迟偏高" }
+        return name + rate
     }
 }
 
 @MainActor
 struct NodeFourMetricRow: View {
     let node: RuntimeNodeSnapshotV2
-    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        let palette = InstrumentPalette(isDark: colorScheme == .dark)
-        let tone = InstrumentFormat.rttTone(node.ewma_rtt_ms ?? node.last_rtt_ms, healthy: node.healthy)
-
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(tone.color(in: palette))
-                    .frame(width: 7, height: 7)
-                Text(node.name)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(palette.inkPrimary)
-                InstrumentBadge(label: node.protocolName.uppercased(), tone: .neutral, showDot: false)
-            }
-            Text("ACT \(node.active_connections) · OK \(node.success_count) · ERR \(node.failure_count)")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(palette.inkMuted)
-            if node.udp { Text("UDP").font(.caption) }
-            if let via = node.dialer_proxy { Text("VIA \(via)").font(.caption) }
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading) {
-                metricCell(title: "握手 RTT", value: InstrumentFormat.rtt(node.handshake_rtt_ms), palette: palette)
-                metricCell(title: "探测 RTT", value: InstrumentFormat.rtt(node.probe_rtt_ms), palette: palette)
-                metricCell(title: "EWMA", value: InstrumentFormat.rtt(node.ewma_rtt_ms ?? node.last_rtt_ms), palette: palette)
-                metricCell(
-                    title: "观测出口",
-                    value: exitSummary(node.exit_observation),
-                    palette: palette
-                )
+        VStack(alignment: .leading, spacing: 8) {
+            Text(node.name).font(.headline)
+            Text("\(node.protocolName.uppercased()) │ \(healthLabel)")
+                .font(.caption).foregroundStyle(.secondary)
+            Text("活跃 \(node.active_connections) / 成功 \(node.success_count) / 失败 \(node.failure_count)")
+                .font(.subheadline.monospacedDigit())
+            if node.udp { Text("支持 UDP").font(.caption) }
+            if let via = node.dialer_proxy { Text("经由 \(via)").font(.caption) }
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                if typeSize.isAccessibilitySize {
+                    GridRow { handshake }
+                    GridRow { probe }
+                    GridRow { average }
+                    GridRow { exit }
+                } else {
+                    GridRow { handshake; probe }
+                    GridRow { average; exit }
+                }
             }
         }
-        .padding(10)
-        .background(palette.recessed)
-        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .padding(.vertical, 5)
     }
 
-    @ViewBuilder
-    private func metricCell(title: String, value: String, palette: InstrumentPalette) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                .foregroundStyle(palette.inkMuted)
-            Text(value)
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .monospacedDigit()
-                .foregroundStyle(palette.inkPrimary)
-                .lineLimit(1)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
+    private var healthLabel: String { node.healthy ? "健康" : "不健康" }
 
-    private func exitSummary(_ obs: ExitObservationV2?) -> String {
-        guard let obs else { return "Unobserved" }
-        let cc = obs.country_code.map { " \($0)" } ?? ""
-        return "\(obs.exit_ip)\(cc)"
+    private var handshake: some View { InstrumentFigure(label: "握手 RTT", value: InstrumentFormat.rtt(node.handshake_rtt_ms)) }
+    private var probe: some View { InstrumentFigure(label: "探测 RTT", value: InstrumentFormat.rtt(node.probe_rtt_ms)) }
+    private var average: some View { InstrumentFigure(label: "EWMA", value: InstrumentFormat.rtt(node.ewma_rtt_ms ?? node.last_rtt_ms)) }
+    private var exit: some View {
+        let observation = node.exit_observation
+        let value = observation.map { info in info.exit_ip + (info.country_code.map { " \($0)" } ?? "") } ?? "未观测"
+        return InstrumentFigure(label: "观测出口", value: value)
     }
 }
-
-// MARK: - Live Connections Plane
 
 @MainActor
 struct LiveConnectionsPlaneView: View {
     @Bindable var store: ClashNextStore
-    @Environment(\.colorScheme) private var colorScheme
     @State private var selectedID: UInt64?
     @FocusState private var searchFocused: Bool
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        let palette = InstrumentPalette(isDark: colorScheme == .dark)
-        #if os(macOS)
-        HStack(alignment: .top, spacing: 12) {
-            connectionList(palette: palette)
-            connectionDetail.frame(width: 230)
+        if typeSize.isAccessibilitySize {
+            stackedConnections
+        } else {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: 14) {
+                    connectionList.frame(minWidth: 410)
+                    connectionDetail.frame(width: 235)
+                }
+                stackedConnections
+            }
         }
-        #else
-        VStack(spacing: 12) {
-            connectionList(palette: palette)
+    }
+
+    private var stackedConnections: some View {
+        VStack(spacing: 14) {
+            connectionList
             connectionDetail
         }
-        #endif
     }
 
     private var connectionDetail: some View {
         InstrumentPlane {
-            Label("路由详情", systemImage: "arrow.triangle.branch").font(.headline)
+            InstrumentHeading(eyebrow: "ROUTE DETAILS", title: "路由详情")
             if let id = selectedID, let conn = store.snapshot?.connections.first(where: { $0.id == id }) {
                 Text(conn.displayDestination).font(.headline).textSelection(.enabled)
+                InstrumentRule()
                 LabeledContent("协议", value: conn.network.uppercased())
                 LabeledContent("规则", value: conn.rule)
                 Text(conn.chains.joined(separator: " → ")).foregroundStyle(.secondary)
@@ -937,383 +714,262 @@ struct LiveConnectionsPlaneView: View {
                         store.selectedCompactTab = 4
                     }
                 }
+                .buttonStyle(InstrumentButtonStyle(treatment: .primary))
             } else {
-                Text(selectedID == nil ? "选择连接以查看链路" : "连接已结束或快照不可用")
-                    .foregroundStyle(.secondary)
+                InstrumentEmpty(message: selectedID == nil ? "选择连接后，这里会显示它的路由和观测出口。" : "此连接已结束或快照不可用。")
             }
         }
     }
 
-    private func connectionList(palette: InstrumentPalette) -> some View {
+    private var connectionList: some View {
         InstrumentPlane {
-            HStack(spacing: 10) {
-                Text("实时连接")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(palette.inkMuted)
-                Spacer()
-                if let counts = store.snapshot?.counts {
-                    Text(
-                        "ACTIVE \(counts.active_connections) · PROXY \(counts.proxied_connections) · DIRECT \(counts.direct_connections) · REJECT \(counts.rejected_connections)"
-                    )
-                    .font(.system(size: 11, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(palette.inkSecondary)
-                }
+            InstrumentHeading(eyebrow: "LIVE CONNECTIONS", title: "实时连接")
+            if let counts = store.snapshot?.counts {
+                Text("活跃 \(counts.active_connections) / 代理 \(counts.proxied_connections) / 直连 \(counts.direct_connections) / 拒绝 \(counts.rejected_connections)")
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(.secondary)
             }
-
-            HStack(spacing: 8) {
-                TextField("Filter host, IP, port, rule, or chain (press ⌘F / /)…", text: $store.connectionSearch)
-                    .textFieldStyle(.roundedBorder)
-                    .focused($searchFocused)
-                    .autocorrectionDisabled()
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    #endif
-
-                #if os(macOS)
-                Button("/") {
-                    searchFocused = true
-                }
-                .keyboardShortcut("/", modifiers: [])
-                .opacity(0.01)
-                .frame(width: 1, height: 1)
+            TextField("筛选主机、IP、端口、规则或链路", text: $store.connectionSearch)
+                .focused($searchFocused)
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
                 #endif
-
-                Picker("Sort", selection: $store.connectionSort) {
-                    ForEach(ConnectionSortOrder.allCases) { order in
-                        Text(order.rawValue).tag(order)
-                    }
+                .instrumentField()
+            #if os(macOS)
+            Button("搜索连接") { searchFocused = true }
+                .keyboardShortcut("f", modifiers: .command)
+                .accessibilityHidden(true)
+                .frame(width: 0, height: 0)
+                .opacity(0)
+            Button("筛选连接") { searchFocused = true }
+                .keyboardShortcut("/", modifiers: [])
+                .accessibilityHidden(true)
+                .frame(width: 1, height: 1)
+                .opacity(0.01)
+            #endif
+            InstrumentActionRow {
+                ForEach(ConnectionSortOrder.allCases) { order in
+                    let selected = order == store.connectionSort
+                    Button(sortLabel(order)) { store.connectionSort = order }
+                        .buttonStyle(InstrumentButtonStyle(selected: selected))
+                        .accessibilityAddTraits(selected ? .isSelected : [])
                 }
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 240)
             }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("连接排序")
 
-            Text("已有连接沿用建立时出口").font(.caption).foregroundStyle(.secondary)
+            Text("已建立的连接保留原有出口。").font(.caption).foregroundStyle(.secondary)
             let items = store.filteredConnections
             if items.isEmpty {
-                Text(
-                    store.snapshot != nil
-                        ? "0 active sessions matching filter."
-                        : "等待本地代理或系统隧道的连接快照。"
-                )
-                .font(.system(size: 12, design: .monospaced))
-                .monospacedDigit()
-                .foregroundStyle(palette.inkSecondary)
-                .padding(.vertical, 8)
+                InstrumentEmpty(message: store.snapshot != nil
+                    ? "当前没有符合筛选条件的活跃连接。"
+                    : "本地代理或系统隧道提供快照后，这里会显示活跃连接。")
             } else {
-                ForEach(items) { conn in
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text("#\(conn.id)")
-                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                    .monospacedDigit()
-                                    .foregroundStyle(InstrumentPalette.focus)
-                                Text(conn.network.uppercased())
-                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(palette.inkMuted)
-                                Text(conn.displayDestination)
-                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                    .monospacedDigit()
-                                    .foregroundStyle(palette.inkPrimary)
-                                    .lineLimit(1)
-                            }
-                            Text(
-                                "Rule: \(conn.rule) · Chain: \(conn.chains.joined(separator: " → ")) · DNS: \(conn.dns_status ?? "passthrough")"
-                            )
-                            .font(.system(size: 11, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(palette.inkSecondary)
-                            .lineLimit(1)
-                        }
-                        Spacer()
-                        VStack(alignment: .trailing, spacing: 2) {
-                            Text("▲ \(InstrumentFormat.rate(conn.upload_bps)) · ▼ \(InstrumentFormat.rate(conn.download_bps))")
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundStyle(palette.inkPrimary)
-                            Text("TOT \(InstrumentFormat.bytes(conn.upload + conn.download))")
-                                .font(.system(size: 10, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundStyle(palette.inkMuted)
-                        }
-                        Button("详情") { selectedID = conn.id }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                    .padding(9)
-                    .background(palette.recessed)
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                ForEach(items) { connection in
+                    InstrumentRule()
+                    connectionRow(connection)
                 }
             }
         }
+    }
+
+    private func sortLabel(_ order: ConnectionSortOrder) -> String {
+        switch order {
+        case .throughput: "实时速率"
+        case .download: "累计下载"
+        case .newest: "最新"
+        }
+    }
+
+    private func connectionRow(_ conn: ConnectionSnapshotV2) -> some View {
+        let selected = selectedID == conn.id
+        return HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("#\(conn.id) / \(conn.network.uppercased())").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Text(conn.displayDestination).font(.subheadline.bold()).textSelection(.enabled)
+                Text("规则 \(conn.rule) │ 链路 \(conn.chains.joined(separator: " → ")) │ DNS \(conn.dns_status ?? "passthrough")")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text("上传 \(InstrumentFormat.rate(conn.upload_bps)) / 下载 \(InstrumentFormat.rate(conn.download_bps)) / 总计 \(InstrumentFormat.bytes(conn.upload + conn.download))")
+                    .font(.caption.monospacedDigit())
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button("详情") { selectedID = conn.id }
+                .buttonStyle(InstrumentButtonStyle(selected: selected, horizontalPadding: 8))
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityLabel("查看 \(conn.displayDestination) 的路由详情")
+        }
+        .padding(.vertical, 4)
     }
 }
 
-// MARK: - Hop-by-Hop Route Trace & Simulator Plane
+// MARK: - Route trace, profile comparison, and diagnostics
 
 @MainActor
 struct RouteTracePlaneView: View {
     @Bindable var store: ClashNextStore
-    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     private let presets = ["api.anthropic.com", "github.com", "ads.example.test", "192.168.1.1"]
 
     var body: some View {
-        let palette = InstrumentPalette(isDark: colorScheme == .dark)
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 16) {
             InstrumentPlane {
-                HStack {
-                    Text("路由模拟")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(palette.inkMuted)
-                    Spacer()
-                    if let trace = store.lastTrace {
-                        Text(trace.originBadgeText)
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(trace.isLiveObserved ? InstrumentPalette.healthy : InstrumentPalette.degraded)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(palette.recessed)
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                            .accessibilityIdentifier("trace-origin-badge")
-                    }
-                }
-
-                HStack(spacing: 8) {
-                    TextField("Domain or IP address", text: $store.traceTarget)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 13, design: .monospaced))
+                InstrumentHeading(eyebrow: "ROUTE TRACE", title: "路由追踪")
+                let fields = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
+                fields {
+                    TextField("域名或 IP 地址", text: $store.traceTarget)
                         .autocorrectionDisabled()
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
                         #endif
+                        .instrumentField()
                         .accessibilityIdentifier("trace-target-field")
-
-                    TextField("Port", text: $store.tracePortText)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 13, design: .monospaced))
+                    TextField("端口", text: $store.tracePortText)
                         .monospacedDigit()
-                        .frame(width: 72)
-
-                    Toggle("UDP", isOn: $store.traceIsUDP)
-                        .toggleStyle(.button)
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-
-                    Button {
+                        .instrumentField()
+                        .frame(width: typeSize.isAccessibilitySize ? nil : 80)
+                }
+                InstrumentActionRow {
+                    Button(store.isTracing ? "正在追踪…" : "执行追踪") {
                         Task { await store.runTrace() }
-                    } label: {
-                        Text("Evaluate Trace")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(InstrumentPalette.focus)
+                    .buttonStyle(InstrumentButtonStyle(treatment: .primary))
                     .disabled(store.isTracing || (store.currentProfile == nil && !store.isLocalRuntimeRunning && !store.isSystemTunnelConnected))
                     .accessibilityIdentifier("run-trace-button")
+                    Toggle("UDP", isOn: $store.traceIsUDP).toggleStyle(InstrumentToggleStyle())
                 }
-
-                ScrollView(.horizontal, showsIndicators: false) {
+                ScrollView(.horizontal) {
                     HStack(spacing: 6) {
                         ForEach(presets, id: \.self) { sample in
                             Button(sample) {
                                 store.traceTarget = sample
                                 Task { await store.runTrace() }
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .font(.system(size: 11, design: .monospaced))
+                            .buttonStyle(InstrumentButtonStyle())
                         }
                     }
+                    .padding(2)
                 }
             }
 
-            if let trace = store.lastTrace {
-                InstrumentPlane {
-                    if let err = trace.error {
-                        HStack(spacing: 8) {
-                            InstrumentBadge(label: "TRACE ERROR", tone: .blocked)
-                            Text(err.category)
-                                .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(InstrumentPalette.blocked)
-                        }
+            InstrumentPlane {
+                InstrumentHeading(eyebrow: "TRACE RESULT", title: "追踪结果")
+                if let trace = store.lastTrace {
+                    InstrumentBadge(label: trace.originBadgeText, tone: trace.isLiveObserved ? .healthy : .degraded,
+                                    showDot: false, textIdentifier: "trace-origin-badge")
+                    if let error = trace.error {
+                        InstrumentRule()
+                        Label("追踪失败 / \(error.category)", systemImage: "exclamationmark.square")
+                            .font(.subheadline.weight(.semibold))
                     } else {
-                        HStack {
-                            Text("HOP-BY-HOP RESOLUTION")
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(palette.inkMuted)
-                            Spacer()
-                            let action = (trace.final_action ?? "pending").uppercased()
-                            Text("FINAL: \(action)")
-                                .font(.system(size: 12, weight: .bold, design: .monospaced))
-                                .foregroundStyle(finalActionTone(trace.final_action).color(in: palette))
-                                .accessibilityIdentifier("trace-final-action")
-                        }
-
-                        // Step 1: DNS
-                        if let dns = trace.dns_step {
-                            traceRow(
-                                step: "1 · DNS STEP",
-                                detail: "status=\(dns.status)"
-                                    + (dns.mapped_fake_ip.map { " · fake_ip=\($0)" } ?? "")
-                                    + (dns.recovered_domain.map { " · domain=\($0)" } ?? "")
-                                    + (dns.resolved_ip.map { " · ip=\($0)" } ?? ""),
-                                palette: palette
-                            )
-                        }
-
-                        // Step 2: Rule Match
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("2 · RULE ENGINE")
-                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(palette.inkMuted)
-                            Text(trace.ruleSummaryLine)
-                                .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundStyle(InstrumentPalette.focus)
-                                .accessibilityIdentifier("trace-rule-summary")
-                        }
-                        .padding(9)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(palette.recessed)
-                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-
-                        // Step 3: Policy Group Hops
-                        if !trace.group_hops.isEmpty {
-                            let chain = trace.group_hops.map { "\($0.group) [\($0.kind)] → \($0.selected)" }.joined(separator: "  ▸  ")
-                            traceRow(step: "3 · POLICY GROUP HOPS", detail: chain, palette: palette)
-                        }
-
-                        // Step 4: Outbound Dialer Chain
-                        if !trace.outbound_chain.isEmpty {
-                            let hops = trace.outbound_chain.map { hop in
-                                let rtt = hop.ewma_rtt_ms ?? hop.rtt_ms
-                                let rttSuffix = rtt.map { " (\($0)ms)" } ?? ""
-                                return "\(hop.node) <\(hop.protocolName)>\(rttSuffix)"
-                            }.joined(separator: "  ⟹  ")
-                            traceRow(step: "4 · OUTBOUND DIALER CHAIN", detail: hops, palette: palette)
-                        }
+                        traceSteps(trace)
                     }
+                } else {
+                    InstrumentEmpty(message: "执行追踪后，这里会显示 DNS、匹配规则和出站链路。")
                 }
             }
         }
     }
 
-    @ViewBuilder
-    private func traceRow(step: String, detail: String, palette: InstrumentPalette) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(step)
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .foregroundStyle(palette.inkMuted)
-            Text(detail)
-                .font(.system(size: 12, design: .monospaced))
-                .monospacedDigit()
-                .foregroundStyle(palette.inkPrimary)
-                .textSelection(.enabled)
+    @ViewBuilder private func traceSteps(_ trace: RouteTraceV2) -> some View {
+        let action = (trace.final_action ?? "pending").uppercased()
+        Text("FINAL: \(action)")
+            .font(.subheadline.weight(.bold).width(.expanded))
+            .accessibilityIdentifier("trace-final-action")
+        if let dns = trace.dns_step {
+            traceRow("01 / DNS", detail: "status=\(dns.status)"
+                     + (dns.mapped_fake_ip.map { " / fake_ip=\($0)" } ?? "")
+                     + (dns.recovered_domain.map { " / domain=\($0)" } ?? "")
+                     + (dns.resolved_ip.map { " / ip=\($0)" } ?? ""))
         }
-        .padding(9)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.recessed)
-        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        InstrumentRule()
+        VStack(alignment: .leading, spacing: 4) {
+            Text("02 / 匹配规则").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            Text(trace.ruleSummaryLine)
+                .font(.subheadline.weight(.semibold))
+                .monospacedDigit()
+                .accessibilityIdentifier("trace-rule-summary")
+        }
+        if !trace.group_hops.isEmpty {
+            let chain = trace.group_hops.map { "\($0.group) [\($0.kind)] → \($0.selected)" }.joined(separator: "  /  ")
+            traceRow("03 / 策略组", detail: chain)
+        }
+        if !trace.outbound_chain.isEmpty {
+            let hops = trace.outbound_chain.map { hop in
+                let latency = (hop.ewma_rtt_ms ?? hop.rtt_ms).map { " (\($0) ms)" } ?? ""
+                return "\(hop.node) <\(hop.protocolName)>\(latency)"
+            }.joined(separator: "  →  ")
+            traceRow("04 / 出站链路", detail: hops)
+        }
     }
 
-    private func finalActionTone(_ action: String?) -> SignalTone {
-        switch action {
-        case "proxy": .focus
-        case "direct": .healthy
-        case "reject", "reject_drop": .blocked
-        default: .degraded
+    @ViewBuilder private func traceRow(_ title: String, detail: String) -> some View {
+        InstrumentRule()
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            Text(detail).font(.subheadline.monospacedDigit()).textSelection(.enabled)
         }
     }
 }
-
-// MARK: - Profile Diff & Redacted Diagnostics Planes
 
 @MainActor
 struct ProfileDiffPlaneView: View {
     let store: ClashNextStore
     let onOpenDiffFile: () -> Void
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let palette = InstrumentPalette(isDark: colorScheme == .dark)
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 16) {
             InstrumentPlane {
-                HStack {
-                    Text("STATIC PROFILE DIFF (SECRET-REDACTED)")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(palette.inkMuted)
-                    Spacer()
-                    InstrumentBadge(label: "ESTIMATED · offline_profile", tone: .degraded)
-                }
-
-                Text("Compare the active subscription against a candidate revision before applying. Credentials, UUIDs, and private keys are never echoed.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(palette.inkSecondary)
-
-                HStack(spacing: 8) {
-                    Button(action: onOpenDiffFile) {
-                        Label("Compare File…", systemImage: "doc.badge.gearshape")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(InstrumentPalette.focus)
-
+                InstrumentHeading(eyebrow: "PROFILE COMPARISON", title: "配置对比")
+                Text("在应用候选配置前，与当前配置进行离线对比。结果不会显示凭据、UUID 或私钥。")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                InstrumentActionRow {
+                    Button(action: onOpenDiffFile) { Label("对比文件…", systemImage: "doc.badge.gearshape") }
+                        .buttonStyle(InstrumentButtonStyle(treatment: .primary))
                     Button {
                         Task { await store.compareWithSampleCanary() }
                     } label: {
-                        Label("Compare Sample Canary", systemImage: "arrow.left.arrow.right")
+                        Label("对比示例变更", systemImage: "arrow.left.arrow.right")
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(InstrumentButtonStyle())
                 }
             }
-
             if let diff = store.lastProfileDiff {
-                InstrumentPlane {
-                    HStack {
-                        Text(
-                            "SHA-256 \((diff.old_profile_id ?? "-").prefix(12))… → \((diff.new_profile_id ?? "-").prefix(12))…"
-                        )
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(palette.inkPrimary)
-                        Spacer()
-                        InstrumentBadge(
-                            label: diff.mode_changed ? "MODE CHANGED" : "MODE \(diff.new_mode?.uppercased() ?? "RULE")",
-                            tone: diff.mode_changed ? .degraded : .healthy
-                        )
-                    }
+                diffResult(diff)
+            }
+        }
+    }
 
-                    if let nodes = diff.nodes, let groups = diff.groups, let rules = diff.rules {
-                        Text(
-                            "Nodes: +\(nodes.added.count) / -\(nodes.removed.count) / Δ\(nodes.changed.count) (\(nodes.unchanged_count) unchanged) · Groups: +\(groups.added.count) / -\(groups.removed.count) / Δ\(groups.changed.count) · Rules: \(rules.old_count) → \(rules.new_count)"
-                        )
-                        .font(.system(size: 12, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(palette.inkSecondary)
-                    }
-
-                    if !diff.target_changes.isEmpty {
-                        Text("SAMPLE TARGET ROUTE SHIFTS (\(diff.target_changes.count)/\(diff.evaluated_targets))")
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(palette.inkMuted)
-
-                        ForEach(diff.target_changes) { shift in
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(shift.target)
-                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(palette.inkPrimary)
-                                Text(
-                                    "\(shift.old_rule_target ?? shift.old_rule_status) (\(shift.old_final_action ?? "-"))  →  \(shift.new_rule_target ?? shift.new_rule_status) (\(shift.new_final_action ?? "-"))"
-                                )
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(InstrumentPalette.degraded)
-                            }
-                            .padding(8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(palette.recessed)
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                        }
+    private func diffResult(_ diff: ProfileDiffV2) -> some View {
+        InstrumentPlane {
+            InstrumentHeading(eyebrow: "COMPARISON RESULT", title: "对比结果")
+            Text("SHA-256 \((diff.old_profile_id ?? "—").prefix(12))… → \((diff.new_profile_id ?? "—").prefix(12))…")
+                .font(.caption.monospaced()).textSelection(.enabled)
+            if diff.mode_changed {
+                InstrumentBadge(label: "路由模式已变更", tone: .degraded)
+            } else if let mode = diff.new_mode {
+                InstrumentBadge(label: "路由模式 / \(mode.uppercased())", tone: .neutral, showDot: false)
+            }
+            if let nodes = diff.nodes, let groups = diff.groups, let rules = diff.rules {
+                InstrumentRule()
+                Text("节点 +\(nodes.added.count) / −\(nodes.removed.count) / Δ\(nodes.changed.count) / \(nodes.unchanged_count) 项未变")
+                Text("策略组 +\(groups.added.count) / −\(groups.removed.count) / Δ\(groups.changed.count) │ 规则 \(rules.old_count) → \(rules.new_count)")
+            }
+            if !diff.target_changes.isEmpty {
+                InstrumentRule()
+                Text("样本路由变化 \(diff.target_changes.count)/\(diff.evaluated_targets)").font(.subheadline.bold())
+                ForEach(diff.target_changes) { shift in
+                    InstrumentRule()
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(shift.target).font(.subheadline.weight(.semibold))
+                        Text("\(shift.old_rule_target ?? shift.old_rule_status) (\(shift.old_final_action ?? "—")) → \(shift.new_rule_target ?? shift.new_rule_status) (\(shift.new_final_action ?? "—"))")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
             }
         }
+        .font(.subheadline.monospacedDigit())
     }
 }
 
@@ -1321,84 +977,57 @@ struct ProfileDiffPlaneView: View {
 struct DoctorDiagnosticsPlaneView: View {
     let store: ClashNextStore
     let onExportDiagnostics: () -> Void
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let palette = InstrumentPalette(isDark: colorScheme == .dark)
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 16) {
             InstrumentPlane {
-                HStack {
-                    Text("内核运行诊断")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(palette.inkMuted)
-                    Spacer()
-                }
-
-                Text("Compiled CNRB rules use a read-only memory map. Trim releases dynamic cache entries in active runtimes.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(palette.inkSecondary)
-
+                InstrumentHeading(eyebrow: "RUNTIME DIAGNOSTICS", title: "运行诊断")
+                Text("已编译的 CNRB 规则使用只读内存映射。清理缓存会释放运行时的动态缓存条目。")
+                    .font(.subheadline).foregroundStyle(.secondary)
                 if let summary = store.lastMemoryTrimSummary {
-                    Text(summary)
-                        .font(.system(size: 11, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(InstrumentPalette.focus)
+                    Text(summary).font(.caption.monospacedDigit())
                 }
-
-                HStack(spacing: 8) {
-                    Button {
-                        Task { await store.triggerMemoryWarningTrim() }
-                    } label: {
-                        Label("Trim Dynamic Caches", systemImage: "memorychip")
-                    }
-                    .buttonStyle(.bordered)
-
+                InstrumentActionRow {
+                    Button(action: onExportDiagnostics) { Label("导出脱敏 JSON…", systemImage: "square.and.arrow.up") }
+                        .buttonStyle(InstrumentButtonStyle(treatment: .primary))
                     Button {
                         InstrumentFormat.copyToClipboard(store.redactedDiagnosticsString())
                     } label: {
-                        Label("Copy Redacted JSON", systemImage: "doc.on.doc")
+                        Label("复制脱敏 JSON", systemImage: "doc.on.doc")
                     }
-                    .buttonStyle(.bordered)
-
-                    Button(action: onExportDiagnostics) {
-                        Label("Export Redacted JSON…", systemImage: "square.and.arrow.up")
+                    .buttonStyle(InstrumentButtonStyle())
+                    Button {
+                        Task { await store.triggerMemoryWarningTrim() }
+                    } label: {
+                        Label("清理动态缓存", systemImage: "memorychip")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(InstrumentPalette.focus)
+                    .buttonStyle(InstrumentButtonStyle())
                 }
             }
 
             InstrumentPlane {
-                Label("DNS 与 Fake-IP", systemImage: "network").font(.headline)
+                InstrumentHeading(eyebrow: "DNS AND FAKE-IP", title: "DNS 与 Fake-IP")
                 LabeledContent("DNS", value: store.snapshot.map { $0.takeover.dns_enabled ? "已启用" : "已关闭" } ?? "等待快照")
                 if let pool = store.snapshot?.takeover.fake_ip_pool {
+                    InstrumentRule()
                     LabeledContent("IPv4 地址池", value: "\(pool.ipv4_used) / \(pool.ipv4_capacity)")
                     LabeledContent("IPv6 地址池", value: "\(pool.ipv6_used) / \(pool.ipv6_capacity)")
                 }
             }
-            if let events = store.snapshot?.events, !events.isEmpty {
-                InstrumentPlane {
-                    Text("REDACTED RUNTIME EVENT RING (\(events.count))")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(palette.inkMuted)
-
+            InstrumentPlane {
+                InstrumentHeading(eyebrow: "RUNTIME EVENTS", title: "运行事件")
+                if let events = store.snapshot?.events, !events.isEmpty {
+                    Text("已脱敏 / 显示最近 \(min(events.count, 12)) 条，共 \(events.count) 条")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     ForEach(events.suffix(12).reversed()) { event in
-                        HStack(spacing: 8) {
-                            Text("#\(event.seq)")
-                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundStyle(InstrumentPalette.focus)
-                            Text(event.kind)
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(palette.inkPrimary)
-                            Text("\(event.subject) · \(event.detail)")
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(palette.inkSecondary)
-                                .lineLimit(1)
-                            Spacer()
+                        InstrumentRule()
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("#\(event.seq) / \(event.kind)").font(.subheadline.bold()).monospacedDigit()
+                            Text("\(event.subject) │ \(event.detail)").font(.subheadline).foregroundStyle(.secondary)
                         }
-                        .padding(.vertical, 3)
                     }
+                } else {
+                    InstrumentEmpty(message: "运行时记录事件后，这里会显示最近的脱敏事件。")
                 }
             }
         }
@@ -1408,28 +1037,38 @@ struct DoctorDiagnosticsPlaneView: View {
 @MainActor
 struct ClientSettingsView: View {
     let store: ClashNextStore
-    @AppStorage("client.accent") private var accent = ClientAccent.blue
+    @AppStorage("client.appearance") private var appearance = ClientAppearance.system
     #if os(macOS)
     @AppStorage("client.menuRate") private var menuRate = false
     #endif
-    @AppStorage("client.appearance") private var appearance = ClientAppearance.system
 
     var body: some View {
-        InstrumentPlane {
-            Label("外观", systemImage: "circle.lefthalf.filled").font(.headline)
-            Picker("主题", selection: $appearance) {
-                ForEach(ClientAppearance.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }.pickerStyle(.segmented)
-            Divider()
-            Picker("控件强调色", selection: $accent) {
-                ForEach(ClientAccent.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        VStack(alignment: .leading, spacing: 16) {
+            InstrumentPlane {
+                InstrumentHeading(eyebrow: "APPEARANCE", title: "外观")
+                InstrumentActionRow {
+                    ForEach(ClientAppearance.allCases, id: \.self) { option in
+                        let selected = appearance == option
+                        Button(option.rawValue) { appearance = option }
+                            .buttonStyle(InstrumentButtonStyle(selected: selected))
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("主题")
+                #if os(macOS)
+                InstrumentRule()
+                Toggle("菜单栏显示下载速率", isOn: $menuRate).toggleStyle(InstrumentToggleStyle())
+                #endif
             }
-            #if os(macOS)
-            Toggle("菜单栏显示下载速率", isOn: $menuRate)
-            #endif
-            LabeledContent("监听地址", value: store.snapshot?.takeover.listen_addr ?? "未观测")
-            LabeledContent("系统隧道", value: store.systemTunnelStatusLabel)
-            LabeledContent("网络范围", value: store.snapshot?.takeover.network_scope ?? "未观测")
+            InstrumentPlane {
+                InstrumentHeading(eyebrow: "NETWORK STATUS", title: "网络状态")
+                LabeledContent("监听地址", value: store.snapshot?.takeover.listen_addr ?? "未观测")
+                InstrumentRule()
+                LabeledContent("系统隧道", value: store.systemTunnelStatusLabel)
+                InstrumentRule()
+                LabeledContent("网络范围", value: store.snapshot?.takeover.network_scope ?? "未观测")
+            }
         }
     }
 }
@@ -1440,12 +1079,18 @@ struct RuntimeSummaryCard: View {
 
     var body: some View {
         InstrumentPlane {
-            Label("运行概览", systemImage: "chart.xyaxis.line").font(.headline)
+            InstrumentHeading(eyebrow: "RUNTIME SNAPSHOT", title: "运行时快照")
             let exit = store.snapshot?.nodes.values.compactMap(\.exit_observation).max { $0.observed_unix_ms < $1.observed_unix_ms }
+            LabeledContent("运行引擎", value: store.snapshot?.engine ?? "等待快照")
+            InstrumentRule()
             LabeledContent("最近观测出口", value: exit?.exit_ip ?? "未观测")
+            InstrumentRule()
             LabeledContent("ASN", value: exit?.asn ?? "未观测")
+            InstrumentRule()
             LabeledContent("运行规则", value: store.snapshot.map { String($0.rule_count) } ?? "等待快照")
+            InstrumentRule()
             LabeledContent("活跃连接", value: store.snapshot.map { String($0.counts.active_connections) } ?? "等待快照")
         }
+        .monospacedDigit()
     }
 }

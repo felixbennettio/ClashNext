@@ -1,75 +1,85 @@
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" x:Class="ClashNext.Instrument.MainWindow" Title="ClashNext">
-  <Grid x:Name="Surface" Background="{ThemeResource CanvasBrush}">
-    <NavigationView x:Name="Nav" PaneDisplayMode="Auto" OpenPaneLength="222" ExpandedModeThresholdWidth="880" IsSettingsVisible="False" IsBackButtonVisible="Collapsed" PaneTitle="" SelectionChanged="Navigate">
-      <NavigationView.PaneHeader>
-        <StackPanel Orientation="Horizontal" Spacing="10" Margin="14,4,0,12">
-          <Border Background="{ThemeResource AccentBrush}" Width="32" Height="32" CornerRadius="9">
-            <Path Data="M 6,22 L 12,22 L 20,10 L 26,10 M 6,10 L 10,10 L 18,22 L 26,22" Stroke="White" StrokeThickness="2"/>
-          </Border><StackPanel><TextBlock Text="ClashNext" FontWeight="SemiBold"/><TextBlock Text="Windows · 本地代理" Style="{StaticResource Caption}"/></StackPanel>
+  <Grid x:Name="Surface" Background="{ThemeResource CanvasBrush}" SizeChanged="ResizeNavigation" Language="zh-CN">
+    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+    <StackPanel Background="{ThemeResource CommandBrush}" Padding="20,12" Spacing="8">
+      <Grid ColumnSpacing="12">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <StackPanel VerticalAlignment="Center">
+          <TextBlock Text="// LOCAL PROXY" Style="{StaticResource Eyebrow}" Foreground="{ThemeResource CommandInkBrush}"/>
+          <TextBlock Text="ClashNext" FontSize="22" FontWeight="Bold" Foreground="{ThemeResource CommandInkBrush}"/>
         </StackPanel>
-      </NavigationView.PaneHeader>
-      <NavigationView.MenuItems>
-        <NavigationViewItem Content="首页"><NavigationViewItem.Icon><SymbolIcon Symbol="Home"/></NavigationViewItem.Icon></NavigationViewItem>
-        <NavigationViewItem Content="策略"><NavigationViewItem.Icon><SymbolIcon Symbol="Shuffle"/></NavigationViewItem.Icon></NavigationViewItem>
-        <NavigationViewItem Content="连接"><NavigationViewItem.Icon><SymbolIcon Symbol="Link"/></NavigationViewItem.Icon></NavigationViewItem>
-        <NavigationViewItem Content="配置"><NavigationViewItem.Icon><SymbolIcon Symbol="Document"/></NavigationViewItem.Icon></NavigationViewItem>
-        <NavigationViewItem Content="高级功能"><NavigationViewItem.Icon><SymbolIcon Symbol="Repair"/></NavigationViewItem.Icon></NavigationViewItem>
-        <NavigationViewItem Content="设置"><NavigationViewItem.Icon><SymbolIcon Symbol="Setting"/></NavigationViewItem.Icon></NavigationViewItem>
-      </NavigationView.MenuItems>
-      <NavigationView.PaneFooter>
-        <Button Content="收起到托盘" Margin="12" Click="ShowTray"/>
-      </NavigationView.PaneFooter>
-      <ScrollViewer x:Name="Scroller" Background="{ThemeResource CanvasBrush}">
-        <StackPanel Padding="20,16" Spacing="12" MaxWidth="1260">
-          <StackPanel Spacing="2">
-            <TextBlock x:Name="Heading" FontSize="28" FontWeight="SemiBold" Foreground="{ThemeResource InkBrush}"/>
-            <TextBlock x:Name="HomeSubtitle" Text="本地核心监听、系统接管与实时链路状态总览" Style="{StaticResource Caption}"/>
-            <TextBlock x:Name="Notice" TextWrapping="Wrap" Foreground="{ThemeResource StaleBrush}"/>
-          </StackPanel>
-          <StackPanel x:Name="Home" Spacing="12" SizeChanged="ResizeHome">
-            <Border Style="{StaticResource Module}">
+        <Button Grid.Column="1" Content="收起到托盘" Style="{StaticResource CommandButton}" Click="ShowTray"/>
+      </Grid>
+      <Grid x:Name="Nav" ColumnSpacing="4" RowSpacing="4" AutomationProperties.Name="主导航">
+        <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/><ColumnDefinition/><ColumnDefinition/><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <RadioButton Style="{StaticResource CommandTab}" GroupName="Destination" Tag="0" Content="首页" Checked="Navigate"/>
+        <RadioButton Style="{StaticResource CommandTab}" GroupName="Destination" Tag="1" Grid.Column="1" Content="策略" Checked="Navigate"/>
+        <RadioButton Style="{StaticResource CommandTab}" GroupName="Destination" Tag="2" Grid.Column="2" Content="连接" Checked="Navigate"/>
+        <RadioButton Style="{StaticResource CommandTab}" GroupName="Destination" Tag="3" Grid.Column="3" Content="配置" Checked="Navigate"/>
+        <RadioButton Style="{StaticResource CommandTab}" GroupName="Destination" Tag="4" Grid.Column="4" Content="高级功能" Checked="Navigate"/>
+        <RadioButton Style="{StaticResource CommandTab}" GroupName="Destination" Tag="5" Grid.Column="5" Content="设置" Checked="Navigate"/>
+      </Grid>
+    </StackPanel>
+    <ScrollViewer Grid.Row="1" x:Name="Scroller" Background="{ThemeResource CanvasBrush}">
+      <StackPanel Padding="24,20" Spacing="12" MaxWidth="1260">
+        <StackPanel Spacing="3">
+          <TextBlock x:Name="PageLabel" Style="{StaticResource Eyebrow}"/>
+          <TextBlock x:Name="Heading" FontSize="32" FontWeight="Bold" Foreground="{ThemeResource InkBrush}" AutomationProperties.HeadingLevel="Level1"/>
+          <TextBlock x:Name="HomeSubtitle" Text="本地核心监听、系统接管与实时链路状态总览" Style="{StaticResource Caption}"/>
+          <TextBlock x:Name="Notice" Style="{StaticResource Caption}" Foreground="{ThemeResource InkBrush}" AutomationProperties.LiveSetting="Polite"/>
+        </StackPanel>
+        <StackPanel x:Name="Home" Spacing="12" SizeChanged="ResizeHome">
+          <Border Style="{StaticResource Module}">
+            <StackPanel Spacing="9">
               <Grid ColumnSpacing="10">
-                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                <Grid Width="12">
-                  <Ellipse x:Name="Healthy" Height="12" Fill="{ThemeResource HealthyBrush}"/>
-                  <Ellipse x:Name="Stale" Height="12" Fill="{ThemeResource StaleBrush}"/>
-                  <Ellipse x:Name="Stopped" Height="12" Fill="{ThemeResource StoppedBrush}"/>
-                </Grid>
-                <StackPanel Grid.Column="1" Spacing="2">
-                  <TextBlock x:Name="CoreState" Style="{StaticResource Section}"/>
-                  <TextBlock x:Name="Status" Style="{StaticResource Caption}" TextWrapping="Wrap"/>
-                  <TextBlock x:Name="Rules" Style="{StaticResource Caption}" TextWrapping="Wrap"/>
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <StackPanel Spacing="4">
+                  <TextBlock Text="// RUNTIME" Style="{StaticResource Eyebrow}"/>
+                  <TextBlock x:Name="CoreState" Style="{StaticResource Section}" FontSize="28"/>
+                  <TextBlock x:Name="Status" Style="{StaticResource Caption}"/>
                 </StackPanel>
-                <Button Grid.Column="2" x:Name="Run" Click="ToggleRuntime" VerticalAlignment="Center"/>
+                <Button Grid.Column="1" x:Name="Run" Style="{StaticResource PrimaryButton}" Click="ToggleRuntime" VerticalAlignment="Center"/>
               </Grid>
-            </Border>
-            <Grid x:Name="HomeGrid" RowSpacing="12" ColumnSpacing="12">
-              <Grid.ColumnDefinitions><ColumnDefinition Width="3*"/><ColumnDefinition x:Name="RightTrack" Width="2*"/></Grid.ColumnDefinitions>
+              <Border Style="{StaticResource Record}">
+                <Grid ColumnSpacing="12">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="2*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                  <StackPanel Spacing="4"><TextBlock Text="路由模式" Style="{StaticResource Caption}"/><TextBlock x:Name="HeroMode" Style="{StaticResource Metric}"/></StackPanel>
+                  <StackPanel Grid.Column="1" Spacing="4"><TextBlock Text="活动连接" Style="{StaticResource Caption}"/><TextBlock x:Name="HeroConnections" Style="{StaticResource Metric}"/></StackPanel>
+                  <StackPanel Grid.Column="2" Spacing="4"><TextBlock Text="规则" Style="{StaticResource Caption}"/><TextBlock x:Name="HeroRules" Style="{StaticResource Metric}"/></StackPanel>
+                </Grid>
+              </Border>
+              <TextBlock x:Name="Chain" Style="{StaticResource Caption}"/>
+            </StackPanel>
+          </Border>
+          <Grid x:Name="HomeGrid" RowSpacing="12" ColumnSpacing="12">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="3*"/><ColumnDefinition x:Name="RightTrack" Width="2*"/></Grid.ColumnDefinitions>
               <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
               <Border x:Name="RateCard" Style="{StaticResource Module}">
                 <StackPanel Spacing="6">
+                  <TextBlock Text="// THROUGHPUT" Style="{StaticResource Eyebrow}"/>
                   <TextBlock Text="实时吞吐速率" Style="{StaticResource Section}"/>
-                  <TextBlock x:Name="Traffic" Style="{StaticResource Reading}"/>
-                  <Grid Height="104" Background="{ThemeResource CanvasBrush}" CornerRadius="5">
+                  <TextBlock x:Name="Traffic" Style="{StaticResource Metric}"/>
+                  <Grid Height="104" Background="{ThemeResource CanvasBrush}" AutomationProperties.AccessibilityView="Raw">
                     <Viewbox Stretch="Fill"><Grid Width="400" Height="88">
                       <Path Data="M0,21 H400 M0,43 H400 M0,65 H400 M0,86 H400" Stroke="{ThemeResource LineBrush}"/>
-                      <Polygon x:Name="DownloadArea" Fill="{ThemeResource HealthyBrush}" Opacity="0.13"/>
-                      <Polyline x:Name="Download" Stroke="{ThemeResource HealthyBrush}" StrokeThickness="2"/>
-                      <Polyline x:Name="Upload" Stroke="{ThemeResource AccentBrush}" StrokeThickness="2"/>
+                      <Polygon x:Name="DownloadArea" Fill="{ThemeResource InkBrush}" Opacity="0.10"/>
+                      <Polyline x:Name="Download" Stroke="{ThemeResource InkBrush}" StrokeThickness="2"/>
+                      <Polyline x:Name="Upload" Stroke="{ThemeResource MutedBrush}" StrokeThickness="2" StrokeDashArray="4,3"/>
                     </Grid></Viewbox>
                     <TextBlock x:Name="ChartEmpty" Style="{StaticResource Caption}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                   </Grid>
-                  <TextBlock x:Name="ChartLegend" Style="{StaticResource Caption}"/>
-                  <TextBlock x:Name="Totals" TextWrapping="Wrap" Style="{StaticResource Caption}"/>
-                  <TextBlock x:Name="Inbound" Style="{StaticResource Caption}"/>
+                  <TextBlock x:Name="ChartLegend" Text="虚线 ↑ 上传 / 实线 ↓ 下载" Style="{StaticResource Caption}"/>
+                  <TextBlock x:Name="Totals" Style="{StaticResource Caption}"/>
                 </StackPanel>
               </Border>
               <Border x:Name="TakeoverCard" Grid.Column="1" Style="{StaticResource Module}">
                 <StackPanel Spacing="6">
+                  <TextBlock Text="// NETWORK TAKEOVER" Style="{StaticResource Eyebrow}"/>
                   <TextBlock Text="网络接管" Style="{StaticResource Section}"/>
-                  <TextBlock Text="系统代理 · WinINet" FontWeight="SemiBold"/>
+                  <TextBlock Text="系统代理 / WinINet" FontWeight="SemiBold"/>
                   <TextBlock x:Name="Integration" TextWrapping="Wrap" Style="{StaticResource Caption}"/>
-                  <Button x:Name="SystemControl" Click="ToggleSystem"/>
+                  <Button x:Name="SystemControl" Style="{StaticResource CutButton}" Click="ToggleSystem"/>
                   <Border Height="1" Background="{ThemeResource LineBrush}" Margin="0,3"/>
                   <TextBlock Text="虚拟网卡 TUN" FontWeight="SemiBold"/>
                   <TextBlock Text="此发行版仅支持本地代理" Style="{StaticResource Caption}"/>
@@ -77,16 +87,17 @@
               </Border>
               <Border x:Name="GroupCard" Grid.Row="1" Style="{StaticResource Module}">
                 <StackPanel Spacing="6">
+                  <TextBlock Text="// POLICY GROUPS" Style="{StaticResource Eyebrow}"/>
                   <TextBlock Text="快捷策略组" Style="{StaticResource Section}"/>
-                  <TextBlock x:Name="HomeGroups" TextWrapping="Wrap"/>
-                  <Button Content="查看策略组 →" Tag="1" Click="Jump"/>
+                  <StackPanel x:Name="HomeGroups"/>
+                  <Button Content="查看策略组 →" Style="{StaticResource CutButton}" Tag="1" Click="Jump"/>
                 </StackPanel>
               </Border>
               <Border x:Name="ExitCard" Grid.Row="1" Grid.Column="1" Style="{StaticResource Module}">
                 <StackPanel Spacing="6">
-                  <TextBlock Text="当前观测出口" Style="{StaticResource Section}"/>
+                  <TextBlock Text="// OBSERVED EXIT" Style="{StaticResource Eyebrow}"/>
+                  <TextBlock Text="所选节点的出口观测" Style="{StaticResource Section}"/>
                   <TextBlock x:Name="ExitReading" Style="{StaticResource Reading}"/>
-                  <TextBlock x:Name="Chain" TextWrapping="Wrap" Style="{StaticResource Caption}"/>
                 </StackPanel>
               </Border>
             </Grid>
@@ -94,15 +105,16 @@
           <StackPanel x:Name="Policy" Spacing="12" Visibility="Collapsed">
             <Border Style="{StaticResource Module}">
               <StackPanel x:Name="RoutingControls" Spacing="10">
+                <TextBlock Text="// ROUTING POLICY" Style="{StaticResource Eyebrow}"/>
                 <TextBlock Text="路由策略" Style="{StaticResource Section}"/>
                 <StackPanel Orientation="Horizontal" Spacing="8">
                   <ComboBox x:Name="Modes" Header="模式"/>
-                  <Button x:Name="ApplyMode" Content="应用模式" Click="ChangeMode" VerticalAlignment="Bottom"/>
+                  <Button x:Name="ApplyMode" Content="应用模式" Style="{StaticResource CutButton}" Click="ChangeMode" VerticalAlignment="Bottom"/>
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" Spacing="8">
-                  <ComboBox x:Name="Groups" Header="策略组" SelectionChanged="GroupChanged"/>
-                  <ComboBox x:Name="Members" Header="成员"/>
-                  <Button x:Name="ApplyMember" Content="切换节点" VerticalAlignment="Bottom" Click="SelectMember"/>
+                  <ComboBox x:Name="Groups" Header="策略组" MaxWidth="115" SelectionChanged="GroupChanged"/>
+                  <ComboBox x:Name="Members" Header="成员" MaxWidth="115"/>
+                  <Button x:Name="ApplyMember" Content="切换节点" Style="{StaticResource CutButton}" VerticalAlignment="Bottom" Click="SelectMember"/>
                 </StackPanel>
                 <TextBlock x:Name="Metrics" Style="{StaticResource Reading}"/>
               </StackPanel>
@@ -113,12 +125,12 @@
                 <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="Auto"/>
               </Grid.ColumnDefinitions>
-              <TextBox x:Name="Search" PlaceholderText="搜索节点别名或协议" TextChanged="FilterNodes"/>
-              <ToggleButton Grid.Column="1" x:Name="Sort" Content="延迟排序" Click="SortNodes"/>
-              <Button Grid.Column="2" x:Name="Probe" Content="测试组内节点" Click="ProbeNodes"/>
+              <TextBox x:Name="Search" PlaceholderText="搜索节点别名或协议" AutomationProperties.Name="搜索节点别名或协议" TextChanged="FilterNodes"/>
+              <ToggleButton Grid.Column="1" x:Name="Sort" Content="延迟排序" Style="{StaticResource CutToggle}" Click="SortNodes"/>
+              <Button Grid.Column="2" x:Name="Probe" Content="测试组内节点" Style="{StaticResource CutButton}" Click="ProbeNodes"/>
             </Grid>
             <TextBlock x:Name="NodeCount" Style="{StaticResource Caption}"/>
-            <Grid x:Name="NodeCards" ColumnSpacing="10" RowSpacing="10"/>
+            <StackPanel x:Name="NodeCards"/>
           </StackPanel>
           <StackPanel x:Name="ConnectionsPage" Spacing="10" Visibility="Collapsed">
             <TextBlock Text="已有连接沿用建立时出口" Style="{StaticResource Caption}"/>
@@ -129,13 +141,19 @@
               </Grid.ColumnDefinitions>
               <Border Style="{StaticResource Module}">
                 <StackPanel Spacing="8">
+                  <TextBlock Text="// ACTIVE SESSIONS" Style="{StaticResource Eyebrow}"/>
                   <TextBlock Text="实时连接" Style="{StaticResource Section}"/>
-                  <ListView x:Name="Sessions" MaxHeight="540" SelectionChanged="Inspect"/>
+                  <ListView x:Name="Sessions" MaxHeight="540" SelectionChanged="Inspect" ItemContainerStyle="{StaticResource SessionRow}" AutomationProperties.Name="实时连接">
+                    <ListView.ItemTemplate><DataTemplate>
+                      <Border Style="{StaticResource Record}"><TextBlock Text="{Binding Label}" TextWrapping="Wrap"/></Border>
+                    </DataTemplate></ListView.ItemTemplate>
+                  </ListView>
                   <TextBlock x:Name="SessionHint" Style="{StaticResource Caption}"/>
                 </StackPanel>
               </Border>
               <Border Grid.Column="1" Style="{StaticResource Module}">
                 <StackPanel Spacing="10">
+                  <TextBlock Text="// ROUTE DETAILS" Style="{StaticResource Eyebrow}"/>
                   <TextBlock Text="路由详情" Style="{StaticResource Section}"/>
                   <TextBlock x:Name="Detail" Style="{StaticResource Reading}"/>
                 </StackPanel>
@@ -145,16 +163,18 @@
           <StackPanel x:Name="Config" Visibility="Collapsed" Spacing="12">
             <Border Style="{StaticResource Module}">
               <StackPanel Spacing="10">
+                <TextBlock Text="// LOCAL PROFILE" Style="{StaticResource Eyebrow}"/>
                 <TextBlock Text="本地配置" Style="{StaticResource Section}"/>
                 <TextBlock x:Name="Profile" Style="{StaticResource Reading}" Text="尚未选择配置"/>
                 <TextBlock x:Name="ConfigSummary" Style="{StaticResource Caption}" TextWrapping="Wrap"/>
-                <Button x:Name="EditCopy" Content="编辑本次覆写…" Click="EditProfile"/>
-                <Button x:Name="Pick" Content="选择配置文件…" Click="Choose"/>
+                <Button x:Name="EditCopy" Content="编辑本次覆写…" Style="{StaticResource CutButton}" Click="EditProfile"/>
+                <Button x:Name="Pick" Content="选择配置文件…" Style="{StaticResource PrimaryButton}" Click="Choose"/>
                 <TextBlock Text="支持 Clash YAML、Surge CONF 和 sing-box JSON。选择后在首页启动。" TextWrapping="Wrap"/>
               </StackPanel>
             </Border>
             <Border Style="{StaticResource Module}">
               <StackPanel Spacing="8">
+                <TextBlock Text="// SUBSCRIPTION" Style="{StaticResource Eyebrow}"/>
                 <TextBlock Text="HTTPS 订阅" Style="{StaticResource Section}"/>
                 <PasswordBox x:Name="SourceUrl" Header="订阅地址"/>
                 <ComboBox x:Name="SubscriptionFormat" Header="配置格式" SelectedIndex="0">
@@ -164,37 +184,41 @@
                 </ComboBox>
                 <ProgressBar x:Name="Usage" Visibility="Collapsed"/>
                 <TextBlock x:Name="SubscriptionInfo" Text="暂无订阅用量信息"/>
-                <Button x:Name="Fetch" Content="获取更新并预览" Click="FetchSubscription"/>
+                <Button x:Name="Fetch" Content="获取更新并预览" Style="{StaticResource CutButton}" Click="FetchSubscription"/>
               </StackPanel>
             </Border>
           </StackPanel>
           <StackPanel x:Name="Advanced" Visibility="Collapsed" Spacing="12">
             <Border Style="{StaticResource Module}">
               <StackPanel x:Name="TraceControls" Spacing="8">
+                <TextBlock Text="// ROUTE SIMULATION" Style="{StaticResource Eyebrow}"/>
                 <TextBlock Text="路由模拟" Style="{StaticResource Section}"/>
-                <TextBox x:Name="Target" PlaceholderText="主机名或 IP" MaxLength="255"/>
-                <Button x:Name="TraceButton" Content="查询路由" Click="TraceTarget"/>
+                <TextBox x:Name="Target" PlaceholderText="主机名或 IP" AutomationProperties.Name="主机名或 IP" MaxLength="255"/>
+                <Button x:Name="TraceButton" Content="查询路由" Style="{StaticResource PrimaryButton}" Click="TraceTarget"/>
                 <TextBlock x:Name="Route" Text="等待查询" Style="{StaticResource Reading}"/>
               </StackPanel>
             </Border>
             <Border Style="{StaticResource Module}">
               <StackPanel Spacing="8">
+                <TextBlock Text="// DNS / FAKE-IP" Style="{StaticResource Eyebrow}"/>
                 <TextBlock Text="DNS 与 Fake-IP 池" Style="{StaticResource Section}"/>
                 <TextBlock x:Name="Diagnostics" Style="{StaticResource Reading}"/>
               </StackPanel>
             </Border>
             <Border Style="{StaticResource Module}">
               <StackPanel Spacing="8">
+                <TextBlock Text="// CORE CHECK" Style="{StaticResource Eyebrow}"/>
                 <TextBlock Text="内核体检" Style="{StaticResource Section}"/>
-                <Button x:Name="Doctor" Content="运行 cn doctor" Click="CheckProfile"/>
+                <Button x:Name="Doctor" Content="运行 cn doctor" Style="{StaticResource CutButton}" Click="CheckProfile"/>
                 <TextBlock x:Name="DoctorResult" Text="等待检查" Style="{StaticResource Reading}"/>
               </StackPanel>
             </Border>
             <Border Style="{StaticResource Module}">
               <StackPanel Spacing="8">
+                <TextBlock Text="// SIGNED RULES" Style="{StaticResource Eyebrow}"/>
                 <TextBlock Text="签名规则更新" Style="{StaticResource Section}"/>
                 <TextBox x:Name="SigningKey" Header="可信发布方 Ed25519 公钥" MaxLength="64"/>
-                <Button x:Name="Install" Content="选择签名清单并安装…" Click="InstallRules"/>
+                <Button x:Name="Install" Content="选择签名清单并安装…" Style="{StaticResource CutButton}" Click="InstallRules"/>
                 <TextBlock x:Name="RuleReceipt" Text="选择配置后可安装，下次启动时生效。" TextWrapping="Wrap"/>
               </StackPanel>
             </Border>
@@ -202,30 +226,26 @@
           <StackPanel x:Name="SettingsPage" Visibility="Collapsed" Spacing="12">
             <Border Style="{StaticResource Module}">
               <StackPanel Spacing="10">
+                <TextBlock Text="// APPEARANCE" Style="{StaticResource Eyebrow}"/>
                 <TextBlock Text="外观" Style="{StaticResource Section}"/>
-                <ComboBox x:Name="AccentChoice" Header="强调色" SelectionChanged="ChangeAccent">
-                  <ComboBoxItem Content="靛蓝"/>
-                  <ComboBoxItem Content="紫罗兰"/>
-                  <ComboBoxItem Content="青色"/>
-                </ComboBox>
-                <ComboBox x:Name="ThemeChoice" Header="主题" SelectionChanged="ChangeTheme">
-                  <ComboBoxItem Content="◐　跟随系统"/>
-                  <ComboBoxItem Content="☀　浅色"/>
-                  <ComboBoxItem Content="☾　深色"/>
+                <ComboBox x:Name="ThemeChoice" Header="主题" CornerRadius="0" SelectionChanged="ChangeTheme">
+                  <ComboBoxItem Content="跟随系统"/>
+                  <ComboBoxItem Content="浅色"/>
+                  <ComboBoxItem Content="深色"/>
                 </ComboBox>
               </StackPanel>
             </Border>
             <Border Style="{StaticResource Module}">
               <StackPanel Spacing="8">
+                <TextBlock Text="// LISTENER / EDITION" Style="{StaticResource Eyebrow}"/>
                 <TextBlock Text="监听与发行版" Style="{StaticResource Section}"/>
                 <NumberBox x:Name="Port" Header="下次启动端口（0 为自动）" Value="0" Minimum="0" Maximum="65535" SpinButtonPlacementMode="Compact"/>
                 <TextBlock x:Name="ListenerInfo" Style="{StaticResource Reading}"/>
-                <TextBlock Text="Windows x64 · WinINet 当前用户 · 回环监听 · 无 TUN 驱动" TextWrapping="Wrap"/>
+                <TextBlock Text="Windows x64 / WinINet 当前用户 / 回环监听 / 无 TUN 驱动" TextWrapping="Wrap"/>
               </StackPanel>
             </Border>
           </StackPanel>
         </StackPanel>
       </ScrollViewer>
-    </NavigationView>
   </Grid>
 </Window>

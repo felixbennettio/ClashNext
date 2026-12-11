@@ -7,63 +7,281 @@ import AppKit
 import UIKit
 #endif
 
+// Endfield variant: yellow / neutral / tight / plain + empty-state hatch / standard / calm.
 struct InstrumentPalette: Sendable {
     let isDark: Bool
 
-    var canvas: Color {
-        isDark ? Self.hex(0x0D, 0x11, 0x17) : Self.hex(0xF4, 0xF6, 0xFA)
-    }
+    var canvas: Color { Self.hex(isDark ? 0x191919 : 0xF4F4F2) }
+    var plane: Color { Self.hex(isDark ? 0x222222 : 0xFFFFFF) }
+    var inkPrimary: Color { Self.hex(isDark ? 0xEDEDED : 0x161616) }
+    var inkSecondary: Color { Self.hex(isDark ? 0xA3A3A3 : 0x5C5C5C) }
+    var hairline: Color { Self.hex(isDark ? 0x353535 : 0xD9D9D6) }
+    var recessed: Color { Self.hex(isDark ? 0x2E2E2E : 0xE4E4E0) }
 
-    var plane: Color {
-        isDark ? Self.hex(0x16, 0x1C, 0x26) : Self.hex(0xFF, 0xFF, 0xFF)
-    }
+    static let signal = hex(0xFFFA00)
+    static let onSignal = hex(0x161616)
+    static let command = hex(0x161616)
+    static let commandInk = hex(0xEDEDED)
+    static let commandRule = hex(0x353535)
 
-    var recessed: Color {
-        isDark ? Self.hex(0x11, 0x16, 0x1F) : Self.hex(0xED, 0xF1, 0xF7)
-    }
-
-    var hairline: Color {
-        isDark ? Self.hex(0x23, 0x2B, 0x38) : Self.hex(0xE2, 0xE8, 0xF0)
-    }
-
-    var inkPrimary: Color {
-        isDark ? Self.hex(0xF1, 0xF5, 0xF9) : Self.hex(0x0F, 0x17, 0x2A)
-    }
-
-    var inkSecondary: Color {
-        isDark ? Self.hex(0x94, 0xA3, 0xB8) : Self.hex(0x47, 0x55, 0x69)
-    }
-
-    var inkMuted: Color {
-        isDark ? Self.hex(0x64, 0x74, 0x8B) : Self.hex(0x64, 0x74, 0x8B)
-    }
-
-    // Semantic status tokens (Precision Signal Instrument specification)
-    static let healthy = hex(0x0E, 0x9F, 0x6E)   // #0E9F6E
-    static let degraded = hex(0xD9, 0x77, 0x06)  // #D97706
-    static let blocked = hex(0xE1, 0x1D, 0x48)   // #E11D48
-    static let focus = hex(0x25, 0x63, 0xEB)     // #2563EB
-
-    private static func hex(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> Color {
-        Color(.sRGB, red: Double(r) / 255.0, green: Double(g) / 255.0, blue: Double(b) / 255.0, opacity: 1.0)
+    private static func hex(_ value: UInt32) -> Color {
+        Color(.sRGB, red: Double(value >> 16 & 0xFF) / 255,
+              green: Double(value >> 8 & 0xFF) / 255, blue: Double(value & 0xFF) / 255, opacity: 1)
     }
 }
 
 enum SignalTone: Sendable {
-    case neutral
-    case healthy
-    case degraded
-    case blocked
-    case focus
+    case neutral, healthy, degraded, blocked
+    case neutral, healthy, degraded
+}
+enum InstrumentLayout {
+    static let cut: CGFloat = 6
+    static let minimumTarget: CGFloat = 44
+    static let readingWidth: CGFloat = 680
+    static let press = Animation.timingCurve(0.7, 0, 0.2, 1, duration: 0.12)
+}
 
-    func color(in palette: InstrumentPalette) -> Color {
-        switch self {
-        case .neutral: palette.inkSecondary
-        case .healthy: InstrumentPalette.healthy
-        case .degraded: InstrumentPalette.degraded
-        case .blocked: InstrumentPalette.blocked
-        case .focus: InstrumentPalette.focus
+struct InstrumentCut: Shape {
+    func path(in rect: CGRect) -> Path {
+        let cut = min(InstrumentLayout.cut, rect.width / 2, rect.height / 2)
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - cut))
+        path.addLine(to: CGPoint(x: rect.maxX - cut, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+        path.closeSubpath()
+        return path
+    }
+}
+
+@MainActor
+struct InstrumentEyebrow: View {
+    @ScaledMetric(relativeTo: .caption) private var size: CGFloat = 11
+    let title: String
+    @Environment(\.colorScheme) private var colorScheme
+
+    init(_ title: String) {
+        self.title = title
+    }
+
+    var body: some View {
+        Text("// \(title)")
+            .font(.system(size: size, weight: .semibold).width(.expanded))
+            .tracking(size * 0.14)
+            .foregroundStyle(InstrumentPalette(isDark: colorScheme == .dark).inkSecondary)
+            .accessibilityHidden(true)
+    }
+}
+
+@MainActor
+struct InstrumentHeading: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let eyebrow: String
+    let title: String
+    var page = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            InstrumentEyebrow(eyebrow)
+            Text(title)
+                .font(page ? .largeTitle.bold() : .title3.bold())
+                .foregroundStyle(InstrumentPalette(isDark: colorScheme == .dark).inkPrimary)
+                .accessibilityAddTraits(.isHeader)
         }
+    }
+}
+
+@MainActor
+struct InstrumentButtonStyle: ButtonStyle {
+    enum Treatment { case secondary, primary, navigation, command }
+
+    var treatment: Treatment = .secondary
+    var selected = false
+    var horizontalPadding: CGFloat = 12
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        let palette = InstrumentPalette(isDark: colorScheme == .dark)
+        let accented = isEnabled && (selected || treatment == .primary)
+        let command = treatment == .command
+        let foreground = accented ? InstrumentPalette.onSignal : (command ? InstrumentPalette.commandInk : palette.inkPrimary)
+        let fill = accented ? InstrumentPalette.signal
+            : (command ? InstrumentPalette.commandRule : (treatment == .navigation ? Color.clear : palette.recessed))
+        return configuration.label
+            .font(.subheadline.weight(selected || treatment == .primary ? .bold : .semibold))
+            .foregroundStyle(foreground)
+            .padding(.horizontal, horizontalPadding)
+            .padding(.vertical, 4)
+            .frame(minWidth: InstrumentLayout.minimumTarget, minHeight: InstrumentLayout.minimumTarget)
+            .background(fill)
+            .overlay(alignment: .leading) {
+                GeometryReader { geometry in
+                    foreground.opacity(0.15)
+                        .frame(width: configuration.isPressed ? geometry.size.width : 0)
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+            .overlay {
+                if isFocused {
+                    InstrumentCut().stroke(foreground, lineWidth: 2).padding(2)
+                        .allowsHitTesting(false)
+                }
+            }
+            .clipShape(InstrumentCut())
+            .contentShape(Rectangle())
+            .opacity(isEnabled ? 1 : 0.57)
+            .animation(reduceMotion ? nil : InstrumentLayout.press, value: configuration.isPressed)
+    }
+}
+
+@MainActor
+struct InstrumentToggleStyle: ToggleStyle {
+    @Environment(\.colorScheme) private var colorScheme
+
+    func makeBody(configuration: Configuration) -> some View {
+        let palette = InstrumentPalette(isDark: colorScheme == .dark)
+        Button {
+            configuration.isOn.toggle()
+        } label: {
+            HStack(spacing: 10) {
+                configuration.label
+                Spacer(minLength: 5)
+                Image(systemName: configuration.isOn ? "checkmark.square.fill" : "square")
+                    .foregroundStyle(palette.inkPrimary)
+            }
+        }
+        .buttonStyle(InstrumentButtonStyle())
+        .accessibilityRepresentation {
+            Toggle(isOn: configuration.$isOn) { configuration.label }.toggleStyle(.switch)
+        }
+    }
+}
+
+@MainActor
+private struct InstrumentField: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        let palette = InstrumentPalette(isDark: colorScheme == .dark)
+        content
+            .textFieldStyle(.plain)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .frame(minHeight: InstrumentLayout.minimumTarget)
+            .background(palette.canvas)
+            .overlay(Rectangle().strokeBorder(palette.inkSecondary, lineWidth: 1).allowsHitTesting(false))
+    }
+}
+
+@MainActor
+extension View {
+    func instrumentField() -> some View { modifier(InstrumentField()) }
+}
+
+@MainActor
+struct InstrumentRule: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        InstrumentPalette(isDark: colorScheme == .dark).hairline
+            .frame(height: 1)
+            .accessibilityHidden(true)
+    }
+}
+
+@MainActor
+struct InstrumentEmpty: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let message: String
+
+    var body: some View {
+        let palette = InstrumentPalette(isDark: colorScheme == .dark)
+        VStack(alignment: .leading, spacing: 0) {
+            Canvas { context, size in
+                var lines = Path()
+                var x = -size.height
+                while x < size.width {
+                    lines.move(to: CGPoint(x: x, y: size.height))
+                    lines.addLine(to: CGPoint(x: x + size.height, y: 0))
+                    x += 9.2
+                }
+                context.stroke(lines, with: .color(palette.inkPrimary.opacity(0.16)), lineWidth: 1.5)
+            }
+            .frame(height: 14)
+            .clipped()
+            .accessibilityHidden(true)
+            Text(message)
+                .font(.subheadline)
+                .foregroundStyle(palette.inkSecondary)
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(palette.canvas)
+    }
+}
+
+@MainActor
+struct InstrumentFigure: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let label: String
+    let value: String
+    var prominent = false
+
+    var body: some View {
+        let palette = InstrumentPalette(isDark: colorScheme == .dark)
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(.caption.weight(.semibold)).foregroundStyle(palette.inkSecondary)
+            Text(value)
+                .font((prominent ? Font.title2 : .headline).weight(.bold).width(.expanded))
+                .monospacedDigit()
+                .foregroundStyle(palette.inkPrimary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+// Keep each control in the same accessibility and focus hierarchy as the available width changes.
+struct InstrumentActionRow: Layout {
+    private let spacing: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        arrange(subviews, width: proposal.width ?? .infinity).size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let arrangement = arrange(subviews, width: bounds.width)
+        for (subview, frame) in zip(subviews, arrangement.frames) {
+            subview.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                          anchor: .topLeading, proposal: ProposedViewSize(frame.size))
+        }
+    }
+
+    private func arrange(_ subviews: Subviews, width: CGFloat) -> (size: CGSize, frames: [CGRect]) {
+        var frames: [CGRect] = []
+        var usedWidth: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        for subview in subviews {
+            let ideal = subview.sizeThatFits(.unspecified)
+            let size = ideal.width > width ? subview.sizeThatFits(ProposedViewSize(width: width, height: nil)) : ideal
+            if x > 0 && x + size.width > width {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            frames.append(CGRect(origin: CGPoint(x: x, y: y), size: size))
+            usedWidth = max(usedWidth, x + size.width)
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
+        }
+        return (CGSize(width: usedWidth, height: y + rowHeight), frames)
     }
 }
 
@@ -105,14 +323,6 @@ enum InstrumentFormat {
         return "\(ms) ms"
     }
 
-    static func rttTone(_ ms: UInt64?, healthy: Bool?) -> SignalTone {
-        if healthy == false { return .blocked }
-        guard let ms else { return healthy == true ? .healthy : .neutral }
-        if ms < 80 { return .healthy }
-        if ms <= 180 { return .degraded }
-        return .blocked
-    }
-
     @MainActor
     static func copyToClipboard(_ text: String) {
         #if os(macOS)
@@ -127,7 +337,7 @@ enum InstrumentFormat {
 @MainActor
 struct InstrumentPlane<Content: View>: View {
     @Environment(\.colorScheme) private var colorScheme
-    var recessed = false
+    var strongRule = false
     var padding: CGFloat = 14
     @ViewBuilder let content: () -> Content
 
@@ -136,13 +346,13 @@ struct InstrumentPlane<Content: View>: View {
         VStack(alignment: .leading, spacing: 10, content: content)
             .padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(recessed ? palette.recessed : palette.plane)
-            .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-            .shadow(color: .black.opacity(palette.isDark ? 0 : 0.045), radius: 5, y: 2)
-            .overlay(
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .strokeBorder(palette.hairline, lineWidth: 1)
-            )
+            .background(palette.plane)
+            .overlay(alignment: .top) {
+                Rectangle()
+                    .fill(strongRule ? palette.inkPrimary : palette.hairline)
+                    .frame(height: strongRule ? 3 : 1)
+                    .allowsHitTesting(false)
+            }
     }
 }
 
@@ -152,29 +362,32 @@ struct InstrumentBadge: View {
     let label: String
     let tone: SignalTone
     var showDot = true
+    var textIdentifier: String? = nil
 
     var body: some View {
         let palette = InstrumentPalette(isDark: colorScheme == .dark)
-        let accent = tone.color(in: palette)
-        HStack(spacing: 5) {
+        HStack(spacing: 6) {
             if showDot {
-                Circle()
-                    .fill(accent)
-                    .frame(width: 6, height: 6)
+                Image(systemName: tone == .healthy ? "checkmark" : tone == .neutral ? "minus" : "exclamationmark")
+                    .font(.caption2.weight(.bold))
+                    .accessibilityHidden(true)
             }
-            Text(label)
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .monospacedDigit()
-                .foregroundStyle(tone == .neutral ? palette.inkSecondary : accent)
+            if let textIdentifier {
+                badgeText.accessibilityIdentifier(textIdentifier)
+            } else {
+                badgeText
+            }
         }
+        .foregroundStyle(palette.inkPrimary)
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .background(palette.recessed)
-        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                .strokeBorder(tone == .neutral ? palette.hairline : accent.opacity(0.35), lineWidth: 1)
-        )
+    }
+
+    private var badgeText: some View {
+        Text(label)
+            .font(.caption.weight(.semibold).width(.expanded))
+            .monospacedDigit()
     }
 }
 
@@ -190,17 +403,18 @@ struct SignalWaveformView: View {
         let peak = history.map { max($0.up_bps, $0.down_bps) }.max() ?? 0
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("实时速率")
+                Text("最近采样")
                 Spacer()
-                Text("↑ 上传").foregroundStyle(InstrumentPalette.healthy)
-                Text("↓ 下载").foregroundStyle(InstrumentPalette.focus)
+                Text("↓ 下载 ━")
+                Text("↑ 上传 ┄")
             }
             .font(.caption)
+            .foregroundStyle(palette.inkSecondary)
             if history.isEmpty {
-                Text("等待流量采样").font(.caption).foregroundStyle(palette.inkSecondary)
+                InstrumentEmpty(message: "采集到流量后，这里会显示上传和下载速率。")
             } else {
                 Canvas { context, size in
-                    func plot(_ values: [UInt64], color: Color) {
+                    func plot(_ values: [UInt64], color: Color, dash: [CGFloat] = []) {
                         var line = Path()
                         for (index, value) in values.enumerated() {
                             let ratio = CGFloat(value) / CGFloat(max(1, peak))
@@ -212,17 +426,20 @@ struct SignalWaveformView: View {
                                 context.fill(Path(ellipseIn: CGRect(x: x, y: y - 2, width: 4, height: 4)), with: .color(color))
                             }
                         }
-                        context.stroke(line, with: .color(color), lineWidth: 2)
+                        context.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: 1.5, dash: dash))
                     }
-                    plot(history.map(\.down_bps), color: InstrumentPalette.focus)
-                    plot(history.map(\.up_bps), color: InstrumentPalette.healthy)
+                    var baseline = Path()
+                    baseline.move(to: CGPoint(x: 0, y: size.height - 1))
+                    baseline.addLine(to: CGPoint(x: size.width, y: size.height - 1))
+                    context.stroke(baseline, with: .color(palette.hairline))
+                    plot(history.map(\.down_bps), color: palette.inkPrimary)
+                    plot(history.map(\.up_bps), color: palette.inkSecondary, dash: [4, 3])
                 }
                 .frame(height: 50)
                 .accessibilityLabel("流量峰值 \(InstrumentFormat.rate(peak))")
             }
         }
-        .padding(10)
-        .background(palette.recessed, in: RoundedRectangle(cornerRadius: 10))
+        .padding(.top, 4)
     }
 }
 
@@ -236,20 +453,6 @@ enum ClientAppearance: String, CaseIterable {
         case .system: nil
         case .light: .light
         case .dark: .dark
-        }
-    }
-}
-
-enum ClientAccent: String, CaseIterable {
-    case blue = "蓝色"
-    case teal = "青色"
-    case purple = "紫色"
-
-    var color: Color {
-        switch self {
-        case .blue: .blue
-        case .teal: .teal
-        case .purple: .purple
         }
     }
 }

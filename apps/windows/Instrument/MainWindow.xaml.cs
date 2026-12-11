@@ -20,6 +20,7 @@ public sealed partial class MainWindow : Window
     private readonly GuardClient guard = new();
     private readonly TrayWindow tray;
     private readonly Forms.NotifyIcon icon;
+    private readonly System.Drawing.Icon? ownedIcon;
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(2) };
     private readonly bool smoke = Environment.GetCommandLineArgs() is [_, "--ci-capture", _, _, _, _];
     private JsonObject? sample;
@@ -34,13 +35,26 @@ public sealed partial class MainWindow : Window
         AppWindow.Resize(new SizeInt32(1160, 820));
         Modes.ItemsSource = new[] { "rule", "global", "direct" };
         tray = new(this);
-        LoadTheme(); Nav.SelectedItem = Nav.MenuItems[0];
-        icon = new Forms.NotifyIcon { Icon = System.Drawing.SystemIcons.Application, Text = "ClashNext · Local proxy", Visible = true };
+        LoadTheme(); ((RadioButton)Nav.Children[0]).IsChecked = true;
+        ownedIcon = ExtractApplicationIcon();
+        icon = new Forms.NotifyIcon { Icon = ownedIcon ?? System.Drawing.SystemIcons.Application, Text = "ClashNext / Local proxy", Visible = true };
         icon.MouseClick += (_, _) => DispatcherQueue.TryEnqueue(() => tray.ShowAtTray());
         AppWindow.Closing += (window, e) => { e.Cancel = !quitting; if (!quitting) _ = Quit(); };
         Surface.Loaded += Loaded;
         timer.Tick += async (_, _) => { if (!busy && !quitting) await Action(Refresh, false); };
         Paint();
+    }
+    private static System.Drawing.Icon? ExtractApplicationIcon()
+    {
+        if (Environment.ProcessPath is not string path) return null;
+        try { return System.Drawing.Icon.ExtractAssociatedIcon(path); }
+        catch (Exception error) when (error is IOException or ArgumentException or UnauthorizedAccessException or System.Runtime.InteropServices.ExternalException) { return null; }
+    }
+    private void DisposeTrayIcon()
+    {
+        icon.Visible = false;
+        icon.Dispose();
+        ownedIcon?.Dispose();
     }
     private async void Loaded(object sender, RoutedEventArgs e)
     {
@@ -110,16 +124,17 @@ public sealed partial class MainWindow : Window
     private void Paint()
     {
         var s = sample;
-        Status.Text = s == null ? (runtime.Running ? "快照不可用" : "已停止") : $"监听中 · {runtime.Listener} · {(string?)s["mode"]} · {DateTimeOffset.FromUnixTimeMilliseconds((long)s["sampled_unix_ms"]!).ToLocalTime():HH:mm:ss}";
-        Healthy.Visibility = s != null ? Visibility.Visible : Visibility.Collapsed;
-        Stale.Visibility = s == null && runtime.Running ? Visibility.Visible : Visibility.Collapsed;
-        Stopped.Visibility = !runtime.Running ? Visibility.Visible : Visibility.Collapsed;
-        Inbound.Text = "活动连接 · " + Number(s?["counts"]?["active_connections"]);
-        Rules.Text = Number(s?["rule_count"]) + " 条规则 · CNRB 内存未提供";
-        var chains = s?["connections"]?.AsArray().FirstOrDefault()?["chains"]?.AsArray();
-        Chain.Text = chains is { Count: > 0 } ? string.Join(" → ", chains.Select(n => Alias((string?)n, "Node"))) : "—";
-        Traffic.Text = $"↑ {Number(s?["traffic"]?["up_bps"])} B/s     ↓ {Number(s?["traffic"]?["down_bps"])} B/s";
-        Totals.Text = $"已上传 {Number(s?["traffic"]?["bytes_uploaded"])} B · 已下载 {Number(s?["traffic"]?["bytes_downloaded"])} B";
+        if (s != null)
+            Status.Text = $"监听中 / {runtime.Listener} / {DateTimeOffset.FromUnixTimeMilliseconds((long)s["sampled_unix_ms"]!).ToLocalTime():HH:mm:ss}";
+        else if (runtime.Running)
+            Status.Text = "快照不可用";
+        HeroMode.Text = ((string?)s?["mode"])?.ToUpperInvariant() ?? "—";
+        HeroConnections.Text = Number(s?["counts"]?["active_connections"]);
+        HeroRules.Text = Number(s?["rule_count"]);
+        var chains = s?["connections"]?.AsArray().OrderByDescending(c => (ulong?)c?["started_unix_ms"]).FirstOrDefault()?["chains"]?.AsArray();
+        Chain.Text = chains is { Count: > 0 } ? "最近活动连接的路由 / " + string.Join(" → ", chains.Select(n => Alias((string?)n, "Node"))) : "有活动连接时将在此显示最近的路由。";
+        Traffic.Text = $"↑ {Number(s?["traffic"]?["up_bps"])} B/s / ↓ {Number(s?["traffic"]?["down_bps"])} B/s";
+        Totals.Text = $"已上传 {Number(s?["traffic"]?["bytes_uploaded"])} B / 已下载 {Number(s?["traffic"]?["bytes_downloaded"])} B";
         if (s == null) Modes.SelectedItem = null;
         if (!Modes.IsDropDownOpen && Modes.SelectedItem == null) Modes.SelectedItem = (string?)s?["mode"];
         var groups = s?["group_order"]?.AsArray().Select(n => (string)n!).ToArray() ?? Array.Empty<string>();
@@ -147,6 +162,8 @@ public sealed partial class MainWindow : Window
     private void PaintControls()
     {
         bool live = runtime.Running, owned = guard.Active, pending = !smoke && GuardClient.Pending;
+        if (!live)
+            Status.Text = profilePath == null ? "请选择配置文件后启动本地代理。" : "配置已就绪，可以启动本地代理。";
         Run.Content = hadRuntime ? "停止本地代理" : "启动本地代理";
         Run.IsEnabled = !busy && profilePath != null; Pick.IsEnabled = Fetch.IsEnabled = !busy && !hadRuntime; EditCopy.IsEnabled = !busy && !hadRuntime && profilePath != null; Doctor.IsEnabled = !busy && profilePath != null; Port.IsEnabled = !busy && !hadRuntime;
         Install.IsEnabled = !busy && profilePath != null && !hadRuntime;
@@ -155,11 +172,11 @@ public sealed partial class MainWindow : Window
         Probe.IsEnabled = !busy && sample != null && GroupNodes().Length > 0;
         SystemControl.IsEnabled = !busy && !smoke && (owned || pending || (live && sample != null));
         SystemControl.Content = owned || pending ? "恢复系统代理" : "启用系统代理…";
-        Integration.Text = owned ? $"ClashNext 已接管 · {runtime.Listener}" : pending ? "等待恢复" : "未接管 · 沿用 Windows 设置";
+        Integration.Text = owned ? $"ClashNext 已接管 / {runtime.Listener}" : pending ? "等待恢复" : "未接管 / 沿用 Windows 设置";
         var group = Groups.SelectedItem as Choice;
         var member = group == null ? null : (string?)sample?["groups"]?[group.Key]?["now"];
         tray.Routing((string?)sample?["mode"], group?.Key, Members.Items.OfType<Choice>().Select(c => (c.Key, c.Label)).ToArray(), !busy && sample != null);
-        tray.Update($"{identity}\n{Status.Text}\n{group?.Label ?? "—"} → {Alias(member, "Node")}\n{Traffic.Text}\n{Integration.Text}", live, owned, pending, busy, profilePath != null);
+        tray.Update($"{identity}\n{Status.Text}\n路由模式 / {HeroMode.Text}\n{group?.Label ?? "—"} → {Alias(member, "Node")}\n{Traffic.Text}\n{Integration.Text}", live, owned, pending, busy, profilePath != null);
     }
     internal Task TrayMode(string mode) => Action(async () => { await runtime.Mode(mode); Modes.SelectedItem = mode; Route.Text = "等待查询"; await Refresh(); });
     internal Task TrayMember(string group, string key) => Action(async () => { await runtime.Select(group, key); Route.Text = "等待查询"; await Refresh(); MembersForGroup(true); });
@@ -176,7 +193,7 @@ public sealed partial class MainWindow : Window
         await Action(async () =>
         {
             if (!smoke) await guard.Restore();
-            runtime.Dispose(); ClearSubscription(); timer.Stop(); icon.Visible = false; icon.Dispose(); quitting = true;
+            runtime.Dispose(); ClearSubscription(); timer.Stop(); DisposeTrayIcon(); quitting = true;
             Application.Current.Exit();
         });
     }

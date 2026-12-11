@@ -26,6 +26,7 @@ export interface Connection {
 export interface ConnectionRow extends Connection { exit: string }
 export interface View {
   session: string; sampled: number; mode: string; groups: Group[]; connections: ConnectionRow[];
+  active?: number; rules?: number; uploaded?: number; downloaded?: number;
   replyId: string; reply: string;
 }
 interface RawGroup { name: string; kind: string; now: string; all: string[] }
@@ -33,9 +34,10 @@ interface Exit { exit_ip: string; asn: string | null; observed_unix_ms: number }
 interface RawNode { exit_observation: Exit | null; protocol: string; probe_rtt_ms: number | null; handshake_rtt_ms: number | null; ewma_rtt_ms: number | null }
 interface Takeover { tun_active: boolean }
 interface Traffic { bytes_uploaded: number; bytes_downloaded: number }
+interface Counts { active_connections: number }
 export interface Snapshot {
   schema_version: number; origin: string; status: string; takeover: Takeover; sampled_unix_ms: number;
-  rule_count: number; traffic: Traffic; mode: string; groups: Record<string, RawGroup>; group_order: string[];
+  rule_count: number; traffic: Traffic; counts: Counts; mode: string; groups: Record<string, RawGroup>; group_order: string[];
   nodes: Record<string, RawNode>; connections: Connection[];
 }
 
@@ -56,7 +58,8 @@ export function project(s: Snapshot, session: string, replyId: string, reply: st
       network: c.network, rule: c.rule, chains: c.chains, upload: c.upload, download: c.download, exit: exit };
   });
   return { session: session, sampled: s.sampled_unix_ms, mode: s.mode, groups: groups,
-    connections: connections, replyId: replyId, reply: reply };
+    connections: connections, active: s.counts.active_connections, rules: s.rule_count,
+    uploaded: s.traffic.bytes_uploaded, downloaded: s.traffic.bytes_downloaded, replyId: replyId, reply: reply };
 }
 
 interface TraceInput { connection_id: number }

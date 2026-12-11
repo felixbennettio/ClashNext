@@ -16,7 +16,7 @@ cn-client = { path = "../../crates/cn-client" }
 cn-dataplane = { path = "../../crates/cn-dataplane" }
 cn-ir = { path = "../../crates/cn-ir" }
 cn-rules = { path = "../../crates/cn-rules" }
-iced = { version = "=0.13.1", default-features = false, features = ["tiny-skia", "tokio"] }
+iced = { version = "=0.13.1", default-features = false, features = ["advanced", "tiny-skia", "tokio"] }
 serde_json = "1"
 tokio = { version = "1.40", features = ["rt-multi-thread", "process", "time", "signal"] }
 

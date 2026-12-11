@@ -451,6 +451,27 @@ mod imp {
         }
     }
 
+    const COMMAND: Color = Color::Rgb(22, 22, 22);
+    const COMMAND_TEXT: Color = Color::Rgb(237, 237, 237);
+    const SIGNAL: Color = Color::Rgb(255, 250, 0);
+
+    fn selected_style() -> Style {
+        let style = Style::default().add_modifier(Modifier::BOLD);
+        if std::env::var_os("NO_COLOR").is_some() {
+            style.add_modifier(Modifier::REVERSED)
+        } else {
+            style.fg(COMMAND).bg(SIGNAL)
+        }
+    }
+
+    fn command_style() -> Style {
+        if std::env::var_os("NO_COLOR").is_some() {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COMMAND_TEXT).bg(COMMAND)
+        }
+    }
+
     pub(crate) fn draw_ui(frame: &mut Frame<'_>, state: &TuiState) {
         let area = frame.area();
         if area.width < 12 || area.height < 4 {
@@ -474,14 +495,17 @@ mod imp {
             .enumerate()
             .map(|(i, (_, name))| {
                 let style = if i == state.pane.page() {
-                    Style::default().fg(Color::White).bg(Color::Blue)
+                    selected_style()
                 } else {
-                    Style::default().fg(Color::Gray)
+                    command_style()
                 };
                 Span::styled(format!(" {}:{} ", i + 1, name), style)
             })
             .collect();
-        frame.render_widget(Paragraph::new(Line::from(tabs)), chunks[0]);
+        frame.render_widget(
+            Paragraph::new(Line::from(tabs)).style(command_style()),
+            chunks[0],
+        );
         render_header(frame, chunks[1], state);
         render_body(frame, chunks[2], state);
         render_footer(frame, chunks[3], state);
@@ -489,30 +513,18 @@ mod imp {
 
     fn border_style(active: bool) -> Style {
         if active {
-            Style::default().fg(Color::Cyan)
+            Style::default().add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::DarkGray)
+            Style::default().add_modifier(Modifier::DIM)
         }
     }
 
     fn render_header(frame: &mut Frame<'_>, rect: Rect, state: &TuiState) {
         let snap = &state.snapshot;
         let conn_badge = if state.connected {
-            Span::styled(
-                " CONNECTED ",
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            )
+            Span::styled(" CONNECTED ", command_style().add_modifier(Modifier::BOLD))
         } else {
-            Span::styled(
-                " RECONNECTING ",
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            )
+            Span::styled(" RECONNECTING ", selected_style())
         };
         let tun_tag = if snap.takeover.tun_active {
             "TUN:ON"
@@ -534,9 +546,7 @@ mod imp {
             Span::raw(" "),
             Span::styled(
                 format!("[{}]", snap.mode.to_ascii_uppercase()),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::raw(format!(
                 " engine={} {} {} {} ",
@@ -548,7 +558,7 @@ mod imp {
                     format_rate(snap.traffic.up_bps),
                     format_rate(snap.traffic.down_bps)
                 ),
-                Style::default().fg(Color::Green),
+                Style::default().add_modifier(Modifier::BOLD),
             ),
         ]);
 
@@ -564,13 +574,9 @@ mod imp {
         ));
 
         let block = Block::default()
-            .title(format!(" ClashNext Signal Console ({}) ", state.endpoint))
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(if state.connected {
-                Color::Cyan
-            } else {
-                Color::Yellow
-            }));
+            .title(format!(" // CLASHNEXT  /  {} ", state.endpoint))
+            .borders(Borders::TOP | Borders::BOTTOM)
+            .border_style(border_style(false));
         frame.render_widget(Paragraph::new(vec![line1, line2]).block(block), rect);
     }
 
@@ -673,7 +679,11 @@ mod imp {
         frame.render_widget(
             Paragraph::new(lines.join("\n"))
                 .wrap(Wrap { trim: true })
-                .block(Block::default().title(title).borders(Borders::ALL)),
+                .block(
+                    Block::default()
+                        .title(format!(" // {title} "))
+                        .borders(Borders::TOP),
+                ),
             rect,
         );
     }
@@ -683,15 +693,18 @@ mod imp {
         let items: Vec<ListItem<'_>> = groups
             .iter()
             .enumerate()
+            .skip(
+                state
+                    .group_idx
+                    .saturating_sub(rect.height.saturating_sub(2) as usize),
+            )
             .map(|(idx, gname)| {
                 let g = state.snapshot.groups.get(gname);
                 let now = g.map(|x| x.now.as_str()).unwrap_or("-");
                 let kind = g.map(|x| x.kind.as_str()).unwrap_or("?");
                 let prefix = if idx == state.group_idx { ">" } else { " " };
                 let style = if idx == state.group_idx {
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD)
+                    selected_style()
                 } else {
                     Style::default()
                 };
@@ -702,8 +715,8 @@ mod imp {
             })
             .collect();
         let block = Block::default()
-            .title(" Groups (Enter: nodes) ")
-            .borders(Borders::ALL)
+            .title(format!(" // GROUPS  /  {} ", groups.len()))
+            .borders(Borders::TOP)
             .border_style(border_style(state.pane == TuiPane::Groups));
         frame.render_widget(List::new(items).block(block), rect);
     }
@@ -721,6 +734,11 @@ mod imp {
         let items: Vec<ListItem<'_>> = cands
             .iter()
             .enumerate()
+            .skip(
+                state
+                    .node_idx
+                    .saturating_sub(rect.height.saturating_sub(2) as usize),
+            )
             .map(|(idx, member)| {
                 let active = if member == group_now { "*" } else { " " };
                 let cur = if idx == state.node_idx { ">" } else { " " };
@@ -768,11 +786,9 @@ mod imp {
                     "policy/builtin".to_owned()
                 };
                 let style = if idx == state.node_idx {
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD)
+                    selected_style()
                 } else if member == group_now {
-                    Style::default().fg(Color::Green)
+                    Style::default().add_modifier(Modifier::BOLD)
                 } else {
                     Style::default()
                 };
@@ -783,8 +799,8 @@ mod imp {
             })
             .collect();
         let block = Block::default()
-            .title(format!(" Nodes in '{}' (Enter switch, t probe) ", gname))
-            .borders(Borders::ALL)
+            .title(format!(" // NODES  /  {gname}  /  {} ", cands.len()))
+            .borders(Borders::TOP)
             .border_style(border_style(state.pane == TuiPane::Nodes));
         frame.render_widget(List::new(items).block(block), rect);
     }
@@ -818,9 +834,7 @@ mod imp {
                     format_bytes(c.download),
                 );
                 let style = if idx == state.conn_idx {
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD)
+                    selected_style()
                 } else {
                     Style::default()
                 };
@@ -836,12 +850,12 @@ mod imp {
         };
         let block = Block::default()
             .title(format!(
-                " [3] Connections ({}) sort={} {} (/ filter, Enter trace, x close) ",
+                " // CONNECTIONS  /  {}  /  sort={}  /  {} ",
                 conns.len(),
                 state.sort.label(),
                 filter_label
             ))
-            .borders(Borders::ALL)
+            .borders(Borders::TOP)
             .border_style(border_style(state.pane == TuiPane::Connections));
         frame.render_widget(List::new(items).block(block), rect);
     }
@@ -887,9 +901,7 @@ mod imp {
         }) {
             lines.push(Line::styled(
                 format!("[OBSERVED {}] Route Trace", tr.origin),
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().add_modifier(Modifier::BOLD),
             ));
             if let Some(inp) = &tr.input {
                 lines.push(Line::from(format!(
@@ -931,8 +943,8 @@ mod imp {
         }
 
         let block = Block::default()
-            .title(" Route inspector ")
-            .borders(Borders::ALL)
+            .title(" // Route inspector ")
+            .borders(Borders::TOP)
             .border_style(border_style(state.pane == TuiPane::TraceEvents));
         frame.render_widget(
             Paragraph::new(lines).wrap(Wrap { trim: true }).block(block),
@@ -951,10 +963,7 @@ mod imp {
             _ => "",
         };
         let text = format!(" [1-6/Tab]Page [m]Mode [q]Quit{keys}\n {note}");
-        frame.render_widget(
-            Paragraph::new(text).style(Style::default().fg(Color::Gray)),
-            rect,
-        );
+        frame.render_widget(Paragraph::new(text).style(command_style()), rect);
     }
 
     struct TerminalGuard {

@@ -16,6 +16,7 @@ name=clashnext-linux-x86_64
 payload="$stage/$name"
 mkdir -p "$payload" "$3"
 install -m755 "$1" "$payload/clashnext-linux"
+install -m644 "$src/clashnext.png" "$payload/clashnext.png"
 install -m644 "$src"/{clashnext.service,default.yaml,README.md,Cargo.lock} "$src"/../../LICENSE-{APACHE,MIT} "$payload"
 install -m644 "$2" "$payload/THIRD_PARTY.txt"
 cd "$3"

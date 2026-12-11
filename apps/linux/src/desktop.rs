@@ -15,8 +15,12 @@ impl Tray {
         let (actions_tx, actions) = mpsc::channel();
         let (status, lines) = mpsc::sync_channel::<String>(1);
         thread::spawn(move || {
+            let icon = std::env::current_exe()
+                .ok()
+                .map(|path| path.with_file_name("clashnext.png"));
             let Ok(mut child) = Command::new("/usr/bin/python3")
                 .args(["-I", "-u", "-c", include_str!("tray.py")])
+                .args(icon)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()

@@ -22,7 +22,6 @@ public sealed partial class TrayWindow : Window
         AppWindow.Closing += (_, e) => { e.Cancel = true; AppWindow.Hide(); };
         Activated += (_, e) => { if (e.WindowActivationState == WindowActivationState.Deactivated) AppWindow.Hide(); };
     }
-    internal void SetAccent(Microsoft.UI.Xaml.Media.Brush brush) => Brand.Foreground = brush;
     [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetDpiForWindow")]
     private static extern uint SystemDpi(IntPtr window);
     internal void ShowAtTray()
@@ -50,7 +49,7 @@ public sealed partial class TrayWindow : Window
         if (group == null) return;
         foreach (var member in members.Take(8))
         {
-            var button = new Button { Content = member.Label, IsEnabled = enabled };
+            var button = new Button { Content = member.Label, IsEnabled = enabled, Style = (Style)Application.Current.Resources["CutButton"] };
             button.Click += async (_, _) => await owner.TrayMember(group, member.Key);
             Choices.Children.Add(button);
         }

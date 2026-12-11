@@ -2,11 +2,12 @@ use crate::{desktop, listener::Listener, profile, service};
 use cn_client::RuntimeSnapshotV2;
 use cn_dataplane::runtime::ProxyRuntime;
 use cn_ir::model::RoutingMode;
-use iced::widget::{
-    button, column, container, pick_list, row, scrollable, text, text_input, Column,
-};
-use iced::{color, Element, Font, Length, Task, Theme};
+use iced::widget::{column, container, row, scrollable, text, Column};
+use iced::{Element, Font, Length, Size, Task};
+#[path = "dashboard_ui.rs"]
+mod ui;
 use std::{path::PathBuf, sync::Arc, time::Duration};
+use ui::{action, caption, empty, figure, heading, input, panel, record, title, Tone, CJK};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Page {
@@ -18,13 +19,13 @@ enum Page {
     Settings,
 }
 
-const PAGES: [(Page, &str); 6] = [
-    (Page::Status, "首页"),
-    (Page::Routing, "策略"),
-    (Page::Connections, "连接"),
-    (Page::Profile, "配置"),
-    (Page::Advanced, "高级功能"),
-    (Page::Settings, "设置"),
+const PAGES: [(Page, &str, &str); 6] = [
+    (Page::Status, "OVERVIEW", "首页"),
+    (Page::Routing, "ROUTING", "策略"),
+    (Page::Connections, "CONNECTIONS", "连接"),
+    (Page::Profile, "PROFILES", "配置"),
+    (Page::Advanced, "ADVANCED", "高级功能"),
+    (Page::Settings, "SETTINGS", "设置"),
 ];
 type Source = (&'static str, Arc<Vec<u8>>);
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -69,6 +70,7 @@ impl Appearance {
 #[derive(Debug, Clone)]
 enum Message {
     Page(Page),
+    Focus(bool),
     Tick,
     Theme(Appearance),
     SystemDark(bool),
@@ -76,6 +78,7 @@ enum Message {
     Search(String),
     Sort,
     Mode(RoutingMode),
+    ToggleGroup(String),
     Select(String, String),
     Target(String),
     Trace(Option<u64>),
@@ -98,6 +101,7 @@ struct Dashboard {
     sample: RuntimeSnapshotV2,
     appearance: Appearance,
     system_dark: bool,
+    appearance_note: &'static str,
     listener: Listener,
     tray: desktop::Tray,
     ticks: u8,
@@ -105,6 +109,7 @@ struct Dashboard {
     preview: Option<Source>,
     search: String,
     sort: bool,
+    expanded_group: Option<String>,
     page: Page,
     path: String,
     target: String,
@@ -129,16 +134,14 @@ pub fn run(
     dark: bool,
 ) -> iced::Result {
     iced::application("ClashNext", Dashboard::update, Dashboard::view)
-        .default_font(Font::with_name("Noto Sans CJK SC"))
-        .window_size(iced::Size::new(1160.0, 760.0))
-        .theme(|state: &Dashboard| {
-            if state.dark() {
-                Theme::Dark
-            } else {
-                Theme::Light
-            }
+        .default_font(CJK)
+        .window(iced::window::Settings {
+            size: Size::new(1160.0, 760.0),
+            min_size: Some(Size::new(720.0, 520.0)),
+            ..Default::default()
         })
-        .subscription(|_| iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick))
+        .theme(|state: &Dashboard| ui::theme(state.dark()))
+        .subscription(|_| subscriptions())
         .run_with(move || {
             let state = Dashboard {
                 sample: runtime.snapshot_v2_typed(false),
@@ -148,12 +151,14 @@ pub fn run(
                 preview: None,
                 search: String::new(),
                 sort: false,
+                expanded_group: None,
                 appearance: if dark {
                     Appearance::Dark
                 } else {
                     Appearance::load()
                 },
                 system_dark: false,
+                appearance_note: "",
                 tray: desktop::Tray::start(),
                 ticks: 0,
                 page: Page::Status,
@@ -170,7 +175,7 @@ pub fn run(
                 exit_url: String::new(),
                 probing: false,
                 routing_note: String::new(),
-                service_state: "Unchecked".into(),
+                service_state: "等待查询".into(),
                 service_busy: false,
             };
             (
@@ -242,6 +247,8 @@ impl Dashboard {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tick => return self.tick(),
+            Message::Focus(true) => return iced::widget::focus_previous(),
+            Message::Focus(false) => return iced::widget::focus_next(),
             Message::Page(page) => {
                 if self.page != page {
                     self.trace.clear();
@@ -253,9 +260,11 @@ impl Dashboard {
             }
             Message::Theme(choice) => {
                 self.appearance = choice;
-                if let Err(err) = choice.save() {
-                    eprintln!("Could not save appearance: {err}");
-                }
+                self.appearance_note = if choice.save().is_err() {
+                    "本次主题已应用，无法保存偏好。"
+                } else {
+                    ""
+                };
                 if choice == Appearance::System {
                     return Task::perform(desktop::system_dark(), Message::SystemDark);
                 }
@@ -296,10 +305,17 @@ impl Dashboard {
                 self.runtime.set_routing_mode(mode);
                 self.sample = self.runtime.snapshot_v2_typed(false);
             }
+            Message::ToggleGroup(group) => {
+                self.expanded_group =
+                    (self.expanded_group.as_deref() != Some(group.as_str())).then_some(group);
+            }
             Message::Select(group, member) => {
                 self.routing_note = match self.runtime.select_group(&group, &member) {
-                    Ok(()) => format!("{group} → {member}"),
-                    Err(_) => "Selection unavailable".into(),
+                    Ok(()) => {
+                        self.expanded_group = None;
+                        format!("{group} → {member}")
+                    }
+                    Err(_) => "无法切换到此成员。".into(),
                 };
                 self.sample = self.runtime.snapshot_v2_typed(false);
             }
@@ -456,44 +472,39 @@ impl Dashboard {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let dark = self.dark();
-        let canvas = if dark {
-            color!(0x0D1117)
-        } else {
-            color!(0xF4F6FA)
-        };
-        let plane = if dark {
-            color!(0x161C26)
-        } else {
-            color!(0xFFFFFF)
-        };
-        let ink = if dark {
-            color!(0xEDF1F7)
-        } else {
-            color!(0x11161F)
-        };
-        let accent = if dark {
-            color!(0x3B82F6)
-        } else {
-            color!(0x2563EB)
-        };
-        let mut nav = column![
-            text("ClashNext").size(28),
-            text(self.sample.engine.as_str()).color(accent)
-        ]
-        .spacing(12)
-        .padding(16)
-        .width(168);
-        for (page, title) in PAGES {
-            let mut tab = button(title)
-                .width(Length::Fill)
-                .padding(10)
-                .on_press(Message::Page(page));
-            if self.page != page {
-                tab = tab.style(button::secondary);
-            }
-            nav = nav.push(tab);
+        let command = container(
+            row![
+                column![
+                    ui::command_label("LOCAL PROXY"),
+                    title("ClashNext", 21).color(ui::COMMAND_INK)
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                text(self.sample.engine.as_str())
+                    .size(13)
+                    .color(ui::COMMAND_INK)
+            ]
+            .align_y(iced::Alignment::Center),
+        )
+        .width(Length::Fill)
+        .center_y(58)
+        .padding([6, 18])
+        .style(ui::command);
+
+        let mut nav = column![].spacing(10).padding(12).width(192);
+        for (page, english, chinese) in PAGES {
+            nav = nav.push(ui::destination(
+                english,
+                chinese,
+                self.page == page,
+                Message::Page(page),
+            ));
         }
+        let rail = container(nav).height(Length::Fill).style(ui::command);
+        let (_, english, chinese) = PAGES
+            .iter()
+            .find(|(page, _, _)| *page == self.page)
+            .unwrap();
         let page = match self.page {
             Page::Status => self.status(),
             Page::Routing => self.routing(),
@@ -502,37 +513,18 @@ impl Dashboard {
             Page::Settings => self.service(),
             Page::Advanced => self.advanced(),
         };
-        let panel = container(scrollable(page.padding(20)))
+        let body = scrollable(
+            column![heading(english, chinese, 32), page]
+                .spacing(16)
+                .padding(20),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        container(column![command, row![rail, body]])
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(plane.into()),
-                border: iced::border::rounded(14),
-                ..Default::default()
-            });
-        let rail = container(nav)
-            .height(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(
-                    if dark {
-                        color!(0x11161F)
-                    } else {
-                        color!(0xEDF1F7)
-                    }
-                    .into(),
-                ),
-                border: iced::border::rounded(14),
-                ..Default::default()
-            });
-        let body = row![rail, panel].spacing(16).padding(18);
-        container(body)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(canvas.into()),
-                text_color: Some(ink),
-                ..Default::default()
-            })
+            .style(ui::surface)
             .into()
     }
 
@@ -540,276 +532,413 @@ impl Dashboard {
         let s = &self.sample;
         let traffic = &s.traffic;
         let running = self.listener_running();
-        let core = row![
-            column![
-                text(if running {
-                    "本地核心运行中"
-                } else {
-                    "本地核心已停止"
-                })
-                .size(23),
-                text(format!(
-                    "{}   ·   {} 条规则   ·   {}",
-                    s.mode,
-                    s.rule_count,
-                    self.listener_label()
-                ))
+        let state = match &*self.listener.state.borrow() {
+            Ok(Some(_)) => "本地核心运行中",
+            Ok(None) => "本地核心已停止",
+            Err(_) => "本地核心监听失败",
+        };
+        let mode = s.mode.to_ascii_uppercase();
+        let route_summary = s
+            .connections
+            .iter()
+            .max_by_key(|c| c.started_unix_ms)
+            .filter(|c| !c.chains.is_empty())
+            .map(|c| format!("最近活动连接的路由 / {}", c.chains.join(" → ")))
+            .unwrap_or_else(|| "有活动连接时将在此显示最近的路由。".to_owned());
+        let core = panel(column![
+            row![
+                column![
+                    heading("RUNTIME", state, 28),
+                    caption(self.listener_label())
+                ]
+                .spacing(6)
+                .width(Length::Fill),
+                action(
+                    if running {
+                        "停止核心"
+                    } else {
+                        "启动核心"
+                    },
+                    Tone::Primary,
+                    Some(Message::Listener(!running))
+                )
             ]
-            .spacing(5)
-            .width(Length::Fill),
-            button(if running {
-                "停止核心"
+            .spacing(12)
+            .align_y(iced::Alignment::Center),
+            record(
+                row![
+                    column![caption("路由模式"), figure(mode).size(26)]
+                        .width(Length::FillPortion(2)),
+                    column![
+                        caption("活动连接"),
+                        figure(s.counts.active_connections.to_string()).size(26)
+                    ]
+                    .width(Length::Fill),
+                    column![caption("规则"), figure(s.rule_count.to_string()).size(26)]
+                        .width(Length::Fill),
+                ]
+                .spacing(10)
+            ),
+            caption(route_summary),
+        ]);
+
+        let flow = panel(column![
+            heading("THROUGHPUT", "实时速率", 20),
+            figure(format!(
+                "↑ {} B/s / ↓ {} B/s",
+                traffic.up_bps, traffic.down_bps
+            ))
+            .size(24),
+            if traffic.history.len() < 2 {
+                empty("有足够的采样后将在此显示速率。")
             } else {
-                "启动核心"
-            })
-            .on_press(Message::Listener(!running))
-        ]
-        .align_y(iced::Alignment::Center);
-        let takeover = column![
-            text("接管方式").size(20),
-            text("系统代理").size(16),
-            text("由桌面网络设置管理"),
-            text(if s.takeover.tun_active {
-                "TUN 已启用"
-            } else {
-                "TUN 未启用"
-            }),
-            text(if s.takeover.dns_enabled {
-                "DNS 已启用"
-            } else {
-                "DNS 未启用"
-            })
-        ];
-        let route = column![
-            text("策略与规则").size(20),
-            mono(format!("{} 条规则 · {}", s.rule_count, s.mode)),
-            mono(format!(
+                record(
+                    column![
+                        caption("上传"),
+                        figure(spark(traffic.history.iter().map(|p| p.up_bps))),
+                        caption("下载"),
+                        figure(spark(traffic.history.iter().map(|p| p.down_bps))),
+                    ]
+                    .spacing(4),
+                )
+            },
+            caption(format!(
+                "已上传 {} B / 已下载 {} B",
+                traffic.bytes_uploaded, traffic.bytes_downloaded
+            ))
+        ]);
+        let takeover = panel(column![
+            heading("NETWORK TAKEOVER", "接管方式", 20),
+            record(column![title("系统代理", 15), caption("由桌面网络设置管理")].spacing(4)),
+            record(caption(format!(
+                "TUN {} / DNS {}",
+                enabled(s.takeover.tun_active),
+                enabled(s.takeover.dns_enabled)
+            )))
+        ]);
+
+        let mut route = column![
+            heading("POLICY GROUPS", "快捷策略组", 20),
+            caption(format!(
                 "CNRB 映像 {} B",
                 self.runtime.rules().as_cnrb_bytes().len()
             )),
-            text(format!("活动连接 {}", s.counts.active_connections)),
-            button("查看策略组").on_press(Message::Page(Page::Routing))
-        ];
-        let flow = column![
-            text("实时速率").size(20),
-            mono(format!(
-                "↑ {} B/s    ↓ {} B/s",
-                traffic.up_bps, traffic.down_bps
-            ))
-            .size(22),
-            mono(format!(
-                "上传  {}",
-                spark(traffic.history.iter().map(|p| p.up_bps))
-            )),
-            mono(format!(
-                "下载  {}",
-                spark(traffic.history.iter().map(|p| p.down_bps))
-            )),
-            mono(format!(
-                "累计 ↑ {} B    ↓ {} B",
-                traffic.bytes_uploaded, traffic.bytes_downloaded
-            ))
-        ];
+        ]
+        .spacing(8);
+        for group in s
+            .group_order
+            .iter()
+            .filter_map(|name| s.groups.get(name))
+            .take(3)
+        {
+            route = route.push(record(text(format!("{}  →  {}", group.name, group.now))));
+        }
+        if s.group_order.is_empty() {
+            route = route.push(empty("加载包含策略组的配置后将在此显示当前选择。"));
+        }
+        route = route.push(action(
+            "查看策略组 →",
+            Tone::Panel,
+            Some(Message::Page(Page::Routing)),
+        ));
+
         let latest = s
             .nodes
             .values()
-            .filter_map(|n| n.exit_observation.as_ref().map(|obs| (n, obs)))
+            .filter_map(|node| node.exit_observation.as_ref().map(|obs| (node, obs)))
             .max_by_key(|(_, obs)| obs.observed_unix_ms);
-        let exit = column![
-            text("最近观测出口").size(20),
-            mono(
-                latest
-                    .map(|(_, obs)| obs.exit_ip.as_str())
-                    .unwrap_or("尚无观测")
-            ),
-            text(
-                latest
-                    .map(|(node, obs)| format!(
-                        "{} · ASN {}",
-                        node.name,
-                        obs.asn.as_deref().unwrap_or("未知")
-                    ))
-                    .unwrap_or_default()
-            )
-        ];
+        let exit = panel(column![
+            heading("OBSERVED EXIT", "最近观测出口", 20),
+            if let Some((node, obs)) = latest {
+                record(
+                    column![
+                        figure(obs.exit_ip.as_str()),
+                        caption(format!(
+                            "{} / ASN {}",
+                            node.name,
+                            obs.asn.as_deref().unwrap_or("未知")
+                        ))
+                    ]
+                    .spacing(4),
+                )
+            } else {
+                empty("测量节点出口后将在此显示观测结果。")
+            }
+        ]);
         column![
-            text("首页").size(32),
-            tile(column![core]),
-            row![tile(flow), tile(takeover)].spacing(12),
-            row![tile(route), tile(exit)].spacing(12)
+            core,
+            row![
+                container(flow).width(Length::FillPortion(3)),
+                container(takeover).width(Length::FillPortion(2))
+            ]
+            .spacing(12),
+            row![
+                container(panel(route)).width(Length::FillPortion(3)),
+                container(exit).width(Length::FillPortion(2))
+            ]
+            .spacing(12),
         ]
-        .spacing(14)
+        .spacing(12)
     }
 
     fn listener_running(&self) -> bool {
         matches!(&*self.listener.state.borrow(), Ok(Some(_)))
     }
+
     fn routing(&self) -> Column<'_, Message> {
         let s = &self.sample;
-        let mut body = column![
-            text("策略").size(32),
-            text(format!("Current mode  /  {}", s.mode)),
+        let mode = |label, key, choice| {
+            action(
+                label,
+                Tone::PanelChoice(s.mode == key),
+                Some(Message::Mode(choice)),
+            )
+        };
+        let mut groups = column![
+            heading("ROUTING MODE", "路由模式", 20),
+            caption(format!("当前模式 / {}", s.mode)),
             row![
-                button("Rule").on_press(Message::Mode(RoutingMode::Rule)),
-                button("Global").on_press(Message::Mode(RoutingMode::Global)),
-                button("Direct").on_press(Message::Mode(RoutingMode::Direct))
+                mode("规则", "rule", RoutingMode::Rule),
+                mode("全局", "global", RoutingMode::Global),
+                mode("直连", "direct", RoutingMode::Direct)
             ]
-            .spacing(6),
-            text("Policy groups").size(20)
+            .spacing(8),
+            heading("POLICY GROUPS", "策略组", 20),
         ]
-        .spacing(12);
-        for g in s.group_order.iter().filter_map(|name| s.groups.get(name)) {
-            if g.kind != "select" {
-                body = body.push(text(format!("{}  /  {}  →  {}", g.name, g.kind, g.now)));
+        .spacing(10);
+        if s.group_order.is_empty() {
+            groups = groups.push(empty("加载包含策略组的配置后将在此显示组和成员。"));
+        }
+        for group in s.group_order.iter().filter_map(|name| s.groups.get(name)) {
+            let summary = format!("{} / {} → {}", group.name, group.kind, group.now);
+            if group.kind != "select" {
+                groups = groups.push(record(text(summary)));
                 continue;
             }
-            let name = g.name.clone();
-            body = body.push(
+            let expanded = self.expanded_group.as_deref() == Some(group.name.as_str());
+            groups = groups.push(record(
                 row![
-                    text(format!("{}  /  {}", g.name, g.kind)),
-                    pick_list(g.all.as_slice(), Some(g.now.clone()), move |member| {
-                        Message::Select(name.clone(), member)
-                    })
+                    text(summary).width(Length::Fill),
+                    action(
+                        if expanded {
+                            "收起成员"
+                        } else {
+                            "选择成员"
+                        },
+                        Tone::Panel,
+                        Some(Message::ToggleGroup(group.name.clone()))
+                    ),
                 ]
-                .spacing(16),
-            );
+                .spacing(12)
+                .align_y(iced::Alignment::Center),
+            ));
+            if expanded {
+                let mut members = column![caption("选择此策略组的成员")].spacing(4);
+                for member in &group.all {
+                    let selected = *member == group.now;
+                    let label = if selected {
+                        format!("{member} / 当前")
+                    } else {
+                        member.clone()
+                    };
+                    members = members.push(action(
+                        label,
+                        Tone::PanelChoice(selected),
+                        Some(Message::Select(group.name.clone(), member.clone())),
+                    ));
+                }
+                groups = groups.push(container(members).padding([0, 16]));
+            }
         }
-        body = body
-            .push(
-                row![
-                    text("节点测量").size(20),
-                    button("全部测速").on_press_maybe(
-                        (!self.probing && !self.probe_url.is_empty() && !s.nodes.is_empty())
-                            .then_some(Message::Probe(None))
-                    )
-                ]
-                .spacing(12),
-            )
-            .push(
-                row![
-                    text_input("搜索节点或协议", &self.search).on_input(Message::Search),
-                    button(if self.sort {
+
+        let can_probe = !self.probing && !self.probe_url.is_empty();
+        let probe_all = (can_probe && !s.nodes.is_empty()).then_some(Message::Probe(None));
+        let mut measurements = column![
+            heading("NODE MEASUREMENTS", "节点测量", 20),
+            caption("测速地址（HTTP 或 HTTPS）"),
+            ui::with_submit(
+                input("测速地址", &self.probe_url).on_input(Message::ProbeUrl),
+                probe_all.clone()
+            ),
+            caption("出口观测地址（可选）"),
+            input("出口观测地址", &self.exit_url).on_input(Message::ExitUrl),
+            action("全部测速", Tone::Panel, probe_all),
+            caption("搜索节点名称或协议"),
+            row![
+                input("节点名称或协议", &self.search).on_input(Message::Search),
+                action(
+                    if self.sort {
                         "按名称排序"
                     } else {
                         "按延迟排序"
-                    })
-                    .on_press(Message::Sort)
-                ]
-                .spacing(8),
-            )
-            .push(text_input("HTTP(S) probe URL", &self.probe_url).on_input(Message::ProbeUrl))
-            .push(
-                text_input("Exit observation URL (optional)", &self.exit_url)
-                    .on_input(Message::ExitUrl),
-            )
-            .push(text(&self.routing_note));
-        if s.nodes.is_empty() {
-            body = body.push(text("No proxy nodes in this profile"));
+                    },
+                    Tone::PanelChoice(self.sort),
+                    Some(Message::Sort)
+                ),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
+        ]
+        .spacing(8);
+        if !self.routing_note.is_empty() {
+            measurements = measurements.push(caption(&self.routing_note));
         }
-        let q = self.search.to_lowercase();
+        let query = self.search.to_lowercase();
         let mut nodes: Vec<_> = s
             .nodes
             .values()
-            .filter(|n| {
-                n.name.to_lowercase().contains(&q) || n.protocol.to_lowercase().contains(&q)
+            .filter(|node| {
+                node.name.to_lowercase().contains(&query)
+                    || node.protocol.to_lowercase().contains(&query)
             })
             .collect();
         if self.sort {
-            nodes.sort_by_key(|n| n.probe_rtt_ms.unwrap_or(u64::MAX));
+            nodes.sort_by_key(|node| node.probe_rtt_ms.unwrap_or(u64::MAX));
         }
-        for chunk in nodes.chunks(3) {
-            let mut cards = row![].spacing(8);
-            for &node in chunk {
-                let exit = node
-                    .exit_observation
-                    .as_ref()
-                    .map(|e| {
-                        format!(
-                            "{}  {}  {}  @ {} ms UTC",
-                            e.exit_ip,
-                            e.country_code.as_deref().unwrap_or("—"),
-                            e.asn.as_deref().unwrap_or("—"),
-                            e.observed_unix_ms
-                        )
-                    })
-                    .unwrap_or_else(|| "Unobserved".into());
-                let latency_color = match node.probe_rtt_ms {
-                    Some(0..=79) => color!(0x10B981),
-                    Some(80..=180) => color!(0xF59E0B),
-                    Some(_) => color!(0xEF4444),
-                    None if !node.healthy => color!(0xEF4444),
-                    None => color!(0x8390A4),
-                };
-                let card = column![
+        if nodes.is_empty() {
+            measurements = measurements.push(empty(if s.nodes.is_empty() {
+                "加载包含代理节点的配置后将在此显示节点。"
+            } else {
+                "没有匹配的节点，请尝试其他关键字。"
+            }));
+        }
+        for node in nodes {
+            let exit = node
+                .exit_observation
+                .as_ref()
+                .map(|obs| {
+                    format!(
+                        "{} / {} / {} / {} ms UTC",
+                        obs.exit_ip,
+                        obs.country_code.as_deref().unwrap_or("—"),
+                        obs.asn.as_deref().unwrap_or("—"),
+                        obs.observed_unix_ms
+                    )
+                })
+                .unwrap_or_else(|| "尚无观测".into());
+            measurements = measurements.push(record(
+                row![
                     column![
-                        text(format!("{}  /  {}", node.name, node.protocol)),
-                        button("Measure").on_press_maybe(
-                            (!self.probing && !self.probe_url.is_empty())
-                                .then(|| Message::Probe(Some(node.name.clone())))
-                        )
+                        title(format!("{} / {}", node.name, node.protocol), 15),
+                        caption(format!(
+                            "握手 {} / 端到端 {} / EWMA {}",
+                            ms(node.handshake_rtt_ms),
+                            ms(node.probe_rtt_ms),
+                            ms(node.ewma_rtt_ms)
+                        )),
+                        caption(format!("出口 {exit}")),
                     ]
-                    .spacing(8),
-                    mono(format!(
-                        "握手 {}\n端到端 {}\nEWMA {}",
-                        ms(node.handshake_rtt_ms),
-                        ms(node.probe_rtt_ms),
-                        ms(node.ewma_rtt_ms)
-                    ))
-                    .color(latency_color),
-                    mono(format!("出口 {exit}"))
+                    .spacing(4)
+                    .width(Length::Fill),
+                    action(
+                        "测量",
+                        Tone::Panel,
+                        can_probe.then(|| Message::Probe(Some(node.name.clone())))
+                    ),
                 ]
-                .spacing(8);
-                cards = cards.push(
-                    container(card)
-                        .style(container::rounded_box)
-                        .padding(12)
-                        .width(Length::FillPortion(1)),
-                );
-            }
-            body = body.push(cards);
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+            ));
         }
-        body
+        column![panel(groups), panel(measurements)].spacing(12)
     }
 
     fn connections(&self) -> Column<'_, Message> {
-        let mut body = column![text("连接").size(32), text("已有连接沿用建立时出口")].spacing(12);
+        let mut sessions = column![
+            heading("ACTIVE SESSIONS", "实时连接", 20),
+            caption("已有连接沿用建立时出口")
+        ]
+        .spacing(8);
         if self.sample.connections.is_empty() {
-            body = body.push(text("No active sessions"));
+            sessions = sessions.push(empty("有活动连接时将在此显示连接记录。"));
         }
         for c in &self.sample.connections {
-            body = body
-                .push(mono(format!(
-                    "#{}  {}  {}:{}   ↑ {} B/s   ↓ {} B/s",
-                    c.id, c.network, c.host, c.destination_port, c.upload_bps, c.download_bps
-                )))
-                .push(text(format!("{}  →  {}", c.rule, c.chains.join(" → "))))
-                .push(button("Trace observed session").on_press(Message::Trace(Some(c.id))));
+            sessions = sessions.push(record(
+                row![
+                    column![
+                        title(
+                            format!("{}:{} / {}", c.host, c.destination_port, c.network),
+                            15
+                        ),
+                        caption(format!(
+                            "#{} / ↑ {} B/s / ↓ {} B/s",
+                            c.id, c.upload_bps, c.download_bps
+                        )),
+                        caption(format!("{}  →  {}", c.rule, c.chains.join(" → "))),
+                    ]
+                    .spacing(4)
+                    .width(Length::Fill),
+                    action("查看路由", Tone::Panel, Some(Message::Trace(Some(c.id)))),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+            ));
         }
         column![row![
-            body.width(Length::FillPortion(3)),
-            container(column![text("路由详情").size(20), mono(&self.trace)])
-                .padding(12)
-                .style(container::rounded_box)
-                .width(Length::FillPortion(2))
+            container(panel(sessions)).width(Length::FillPortion(3)),
+            container(panel(column![
+                heading("ROUTE DETAILS", "路由详情", 20),
+                if self.trace.is_empty() {
+                    empty("选择活动连接以查看路由详情。")
+                } else {
+                    record(mono(&self.trace))
+                }
+            ]))
+            .width(Length::FillPortion(2)),
         ]
         .spacing(12)]
     }
 
     fn profile(&self) -> Column<'_, Message> {
         let ready = !self.reading && !self.path.is_empty();
+        let preview = ready.then_some(Message::Profile(false));
         column![
-            text("配置").size(32),
-            text_input("Profile path (.yaml, .json, .conf)", &self.path).on_input(Message::Path),
-            text_input("Offline rule query (optional hostname or IP)", &self.target)
-                .on_input(Message::Target),
-            row![
-                button("预览配置差异").on_press_maybe(ready.then_some(Message::Profile(false))),
-                button("应用此预览").on_press_maybe(
-                    (ready && self.preview.is_some()).then_some(Message::Profile(true))
-                )
-            ]
-            .spacing(8),
-            mono(&self.profile_report)
+            panel(column![
+                heading("LOCAL PROFILE", "本地配置", 20),
+                caption("配置文件路径（YAML、JSON 或 CONF）"),
+                ui::with_submit(
+                    input("本地配置文件", &self.path).on_input(Message::Path),
+                    preview.clone()
+                ),
+                caption("离线路由查询（可选域名或 IP）"),
+                ui::with_submit(
+                    input("域名或 IP", &self.target).on_input(Message::Target),
+                    preview.clone()
+                ),
+                row![
+                    action(
+                        "预览配置差异",
+                        if self.preview.is_some() {
+                            Tone::Panel
+                        } else {
+                            Tone::Primary
+                        },
+                        preview
+                    ),
+                    action(
+                        "应用此预览",
+                        if self.preview.is_some() {
+                            Tone::Primary
+                        } else {
+                            Tone::Panel
+                        },
+                        (ready && self.preview.is_some()).then_some(Message::Profile(true))
+                    ),
+                ]
+                .spacing(8),
+            ]),
+            panel(column![
+                heading("PREVIEW", "配置差异", 20),
+                if self.profile_report.is_empty() {
+                    empty(if self.reading {
+                        "正在读取配置…"
+                    } else {
+                        "预览配置后将在此显示差异。"
+                    })
+                } else {
+                    record(mono(&self.profile_report))
+                },
+            ])
         ]
         .spacing(12)
     }
@@ -825,94 +954,152 @@ impl Dashboard {
                     .peek_domain_fake_ip(&self.target)
                     .map(|ip| ip.to_string()),
             });
+        let trace = (!self.target.is_empty()).then_some(Message::Trace(None));
+        let check = (!self.checking && !self.path.is_empty()).then_some(Message::Doctor);
         column![
-            text("高级功能").size(32),
-            text("路由模拟").size(20),
-            text_input("域名或 IP", &self.target).on_input(Message::Target),
-            button("查询实时策略")
-                .on_press_maybe((!self.target.is_empty()).then_some(Message::Trace(None))),
-            mono(&self.trace),
-            text("DNS 与 Fake-IP").size(20),
-            mono(format!("DNS {} · 嗅探 {}", t.dns_enabled, t.sniff_enabled)),
-            mono(format!(
-                "映射查询  {}",
-                mapping.as_deref().unwrap_or("无匹配")
-            )),
-            mono(
-                t.fake_ip_pool
-                    .as_ref()
-                    .map(|p| format!(
-                        "IPv4  {}/{}    IPv6  {}/{}",
-                        p.ipv4_used, p.ipv4_capacity, p.ipv6_used, p.ipv6_capacity
-                    ))
-                    .unwrap_or_else(|| "无活动 Fake-IP 池".into())
-            ),
-            text("配置体检 · cn doctor").size(20),
-            text_input("本地配置文件", &self.path).on_input(Message::Path),
-            button("运行体检").on_press_maybe(
-                (!self.checking && !self.path.is_empty()).then_some(Message::Doctor)
-            ),
-            mono(&self.doctor)
+            panel(column![
+                heading("ROUTE SIMULATION", "路由模拟", 20),
+                caption("域名或 IP"),
+                ui::with_submit(
+                    input("域名或 IP", &self.target).on_input(Message::Target),
+                    trace.clone()
+                ),
+                action("查询实时策略", Tone::Primary, trace),
+                if self.trace.is_empty() {
+                    empty("查询后将在此显示匹配的路由。")
+                } else {
+                    record(mono(&self.trace))
+                },
+            ]),
+            panel(column![
+                heading("DNS / FAKE-IP", "DNS 与 Fake-IP", 20),
+                record(caption(format!(
+                    "DNS {} / 嗅探 {}",
+                    enabled(t.dns_enabled),
+                    enabled(t.sniff_enabled)
+                ))),
+                record(caption(format!(
+                    "映射查询 / {}",
+                    mapping.as_deref().unwrap_or("无匹配")
+                ))),
+                record(caption(
+                    t.fake_ip_pool
+                        .as_ref()
+                        .map(|p| format!(
+                            "IPv4 {}/{} / IPv6 {}/{}",
+                            p.ipv4_used, p.ipv4_capacity, p.ipv6_used, p.ipv6_capacity
+                        ))
+                        .unwrap_or_else(|| "无活动 Fake-IP 池".into())
+                )),
+            ]),
+            panel(column![
+                heading("PROFILE CHECK", "配置体检", 20),
+                caption("本地配置文件路径"),
+                ui::with_submit(
+                    input("本地配置文件", &self.path).on_input(Message::Path),
+                    check.clone()
+                ),
+                action("运行体检", Tone::Panel, check),
+                if self.doctor.is_empty() {
+                    empty(if self.checking {
+                        "正在检查配置…"
+                    } else {
+                        "运行体检后将在此显示报告。"
+                    })
+                } else {
+                    record(mono(&self.doctor))
+                },
+            ]),
         ]
         .spacing(12)
     }
+
     fn service(&self) -> Column<'_, Message> {
-        let control = |label, action| {
-            button(label).on_press_maybe((!self.service_busy).then_some(Message::Service(action)))
+        let control = |label, service_action| {
+            action(
+                label,
+                Tone::Panel,
+                (!self.service_busy).then_some(Message::Service(service_action)),
+            )
+        };
+        let theme = |label, choice| {
+            action(
+                label,
+                Tone::PanelChoice(self.appearance == choice),
+                Some(Message::Theme(choice)),
+            )
         };
         let state = if self.service_busy {
-            "Checking…"
+            "正在查询…"
         } else {
             self.service_state.as_str()
         };
         column![
-            text("设置").size(32),text("外观").size(20),row![self.theme_button("浅色",Appearance::Light),self.theme_button("深色",Appearance::Dark),self.theme_button("跟随系统",Appearance::System)].spacing(8),text("网络监听").size(20),mono(self.listener_label()),text(format!("作用域 {} · TUN {}",self.sample.takeover.network_scope,self.sample.takeover.tun_active)),text("用户服务").size(20),
-            text("systemd --user  /  clashnext.service"),
-            mono(state),
-            row![control("Refresh", service::Action::Status), control("Start", service::Action::Start), control("Stop", service::Action::Stop)].spacing(8),
-            text("The service owns a separate listener and profile. Dashboard telemetry and routing controls belong to this window.")
-        ].spacing(14)
-    }
-    fn theme_button(&self, label: &'static str, choice: Appearance) -> Element<'static, Message> {
-        let b = button(label).on_press(Message::Theme(choice));
-        if choice == self.appearance {
-            b.into()
-        } else {
-            b.style(button::secondary).into()
-        }
+            panel(column![
+                heading("APPEARANCE", "外观", 20),
+                row![
+                    theme("跟随系统", Appearance::System),
+                    theme("浅色", Appearance::Light),
+                    theme("深色", Appearance::Dark)
+                ]
+                .spacing(8),
+                caption(self.appearance_note),
+            ]),
+            panel(column![
+                heading("NETWORK LISTENER", "网络监听", 20),
+                figure(self.listener_label()),
+                caption(format!(
+                    "作用域 {} / TUN {}",
+                    self.sample.takeover.network_scope,
+                    enabled(self.sample.takeover.tun_active)
+                )),
+            ]),
+            panel(column![
+                heading("USER SERVICE", "用户服务", 20),
+                mono("systemd --user / clashnext.service"),
+                caption(state),
+                row![
+                    control("刷新状态", service::Action::Status),
+                    control("启动服务", service::Action::Start),
+                    control("停止服务", service::Action::Stop)
+                ]
+                .spacing(8),
+                caption("用户服务有自己的监听地址与配置。此窗口只显示窗口本地核心的运行数据。"),
+            ]),
+        ]
+        .spacing(12)
     }
 }
 
-fn tile<'a>(content: Column<'a, Message>) -> Element<'a, Message> {
-    container(content.spacing(10))
-        .padding(16)
-        .style(|theme: &Theme| {
-            let dark = matches!(theme, Theme::Dark);
-            container::Style {
-                background: Some(
-                    if dark {
-                        color!(0x161C26)
-                    } else {
-                        color!(0xFFFFFF)
-                    }
-                    .into(),
-                ),
-                border: iced::border::rounded(14).width(1).color(if dark {
-                    color!(0x293344)
-                } else {
-                    color!(0xDFE5EF)
-                }),
-                ..Default::default()
-            }
-        })
-        .width(Length::Fill)
-        .into()
+fn subscriptions() -> iced::Subscription<Message> {
+    use iced::keyboard::{key::Named, Key};
+    iced::Subscription::batch([
+        iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick),
+        iced::keyboard::on_key_press(|key, modifiers| match key {
+            Key::Named(Named::Tab) => Some(Message::Focus(modifiers.shift())),
+            Key::Character(key) if modifiers.alt() => key
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|i| PAGES.get(i))
+                .map(|(page, _, _)| Message::Page(*page)),
+            _ => None,
+        }),
+    ])
+}
+
+fn enabled(flag: bool) -> &'static str {
+    if flag {
+        "已启用"
+    } else {
+        "未启用"
+    }
 }
 
 fn spark(values: impl Iterator<Item = u64>) -> String {
-    let values: Vec<_> = values.collect();
-    if values.is_empty() {
-        return "等待采样".into();
+    let mut values: Vec<_> = values.collect();
+    if values.len() > 36 {
+        values.drain(..values.len() - 36);
     }
     let peak = values.iter().copied().max().unwrap_or(0).max(1);
     values
@@ -928,7 +1115,7 @@ fn mono<'a>(value: impl Into<std::borrow::Cow<'a, str>>) -> iced::widget::Text<'
     let font = if value.is_ascii() {
         Font::MONOSPACE
     } else {
-        Font::with_name("Noto Sans CJK SC")
+        CJK
     };
     text(value).font(font)
 }
@@ -936,5 +1123,5 @@ fn mono<'a>(value: impl Into<std::borrow::Cow<'a, str>>) -> iced::widget::Text<'
 fn ms(sample: Option<u64>) -> String {
     sample
         .map(|ms| format!("{ms} ms"))
-        .unwrap_or_else(|| "Unmeasured".into())
+        .unwrap_or_else(|| "未测量".into())
 }

@@ -40,6 +40,7 @@ mod imp {
         cursor::{Hide, MoveToColumn, MoveUp, Show},
         event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
         execute, queue,
+        style::{Color, ResetColor, SetBackgroundColor, SetForegroundColor},
         terminal::{self, Clear, ClearType},
     };
     use serde_json::{json, Value};
@@ -666,7 +667,7 @@ mod imp {
         }
 
         pub(crate) fn render_lines(&self, cols: u16, rows: u16) -> Vec<String> {
-            let max_cols = usize::from(cols.saturating_sub(1)).max(20);
+            let max_cols = usize::from(cols.saturating_sub(1));
             let max_rows = usize::from(rows.saturating_sub(1)).max(6);
 
             let mut lines = Vec::new();
@@ -677,7 +678,7 @@ mod imp {
             };
             lines.push(truncate_to_cols(
                 &format!(
-                    "ClashNext Selector {mode_badge} engine={} ctrl={} focus={focus_label}",
+                    " // CLASHNEXT  /  {focus_label}  /  {mode_badge}  /  {}  /  {} ",
                     self.snapshot.engine, self.endpoint
                 ),
                 max_cols,
@@ -713,7 +714,7 @@ mod imp {
                 })
                 .collect();
             lines.push(truncate_to_cols(
-                &format!("Groups: {}", group_chips.join(" ")),
+                &format!("// GROUPS ({})  /  {}", groups.len(), group_chips.join(" ")),
                 max_cols,
             ));
 
@@ -800,6 +801,7 @@ mod imp {
     struct RawModeGuard {
         lines_drawn: usize,
         restored: bool,
+        color: bool,
     }
 
     impl RawModeGuard {
@@ -814,6 +816,7 @@ mod imp {
             Ok(Self {
                 lines_drawn: 0,
                 restored: false,
+                color: std::env::var_os("NO_COLOR").is_none(),
             })
         }
 
@@ -829,7 +832,36 @@ mod imp {
                 if idx > 0 {
                     out.write_all(b"\r\n").map_err(|e| e.to_string())?;
                 }
+                let focused = self.color && line.starts_with('>');
+                let header = self.color && idx == 0;
+                let ink = Color::Rgb {
+                    r: 22,
+                    g: 22,
+                    b: 22,
+                };
+                if focused {
+                    queue!(
+                        out,
+                        SetBackgroundColor(Color::Rgb {
+                            r: 255,
+                            g: 250,
+                            b: 0
+                        }),
+                        SetForegroundColor(ink)
+                    )
+                    .map_err(|e| e.to_string())?;
+                } else if header {
+                    queue!(
+                        out,
+                        SetBackgroundColor(ink),
+                        SetForegroundColor(Color::White)
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
                 out.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
+                if focused || header {
+                    queue!(out, ResetColor).map_err(|e| e.to_string())?;
+                }
             }
             out.flush().map_err(|e| e.to_string())?;
             self.lines_drawn = lines.len().max(1);

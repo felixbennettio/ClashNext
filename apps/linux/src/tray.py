@@ -1,6 +1,7 @@
 """Embedded Ayatana StatusNotifierItem. The window owns all proxy operations."""
 import sys
 import threading
+from pathlib import Path
 
 import gi
 
@@ -8,8 +9,9 @@ gi.require_version('Gtk', '3.0')
 gi.require_version('AyatanaAppIndicator3', '0.1')
 from gi.repository import AyatanaAppIndicator3 as Indicator, GLib, Gtk
 
-indicator = Indicator.Indicator.new('clashnext', 'network-transmit-receive',
-                                    Indicator.IndicatorCategory.APPLICATION_STATUS)
+icon_path = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+icon_name = str(icon_path) if icon_path and icon_path.is_file() else 'network-transmit-receive'
+indicator = Indicator.Indicator.new('clashnext', icon_name, Indicator.IndicatorCategory.APPLICATION_STATUS)
 menu = Gtk.Menu()
 
 

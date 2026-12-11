@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Official Huawei Cloud mirror, DevEco CLI 5.0.3.906 with HarmonyOS SDK API 12.
-url=https://repo.huaweicloud.com/harmonyos/ohpm/5.0.3/commandline-tools-linux-x64-5.0.3.906.zip
-sha256=c6fe61299e1b05e4023e643a319ee74c3eb369af7edecd5c3f1795b16f9db6af
+# Official Huawei Cloud mirror, DevEco CLI 5.1.0.840. Keep the app's compatibility floor separate.
+url=https://repo.huaweicloud.com/harmonyos/ohpm/5.1.0/commandline-tools-linux-x64-5.1.0.840.zip
+sha256=1dcefa4741dc289277560b2802040e0c45b433898d8db453d711d5376e0478f1
 root="${RUNNER_TEMP:?}/deveco"
 archive="$root.zip"
 trap 'rm -f -- "$archive"' EXIT
@@ -19,9 +19,13 @@ else
   test -x "$kit/bin/ohpm"
   test -x "$kit/bin/hvigorw"
   test -x "$kit/tool/node/bin/node"
-  jq -e '.data.apiVersion == "12" and .data.version == "5.0.0.71"' "$kit/sdk/default/sdk-pkg.json" >/dev/null
+  compile_sdk=$(jq -er '.data | select(.releaseType == "Release")
+    | (.platformVersion | tostring) as $version | (.apiVersion | tonumber) as $api
+    | select(($version | test("^5\\.1\\.[0-9]+$")) and $api >= 12)
+    | "\($version)(\($api))"' "$kit/sdk/default/sdk-pkg.json")
   printf '%s\n' "DEVECO_SDK_HOME=$kit/sdk" "DEVECO_NODE_HOME=$kit/tool/node" \
-    "DEVECO_OHPM=$kit/bin/ohpm" "DEVECO_HVIGOR=$kit/bin/hvigorw" >> "$GITHUB_ENV"
+    "DEVECO_OHPM=$kit/bin/ohpm" "DEVECO_HVIGOR=$kit/bin/hvigorw" "HARMONY_COMPILE_SDK=$compile_sdk" >> "$GITHUB_ENV"
+  printf 'DevEco compilation SDK: %s\n' "$compile_sdk"
   printf '%s\n' "$kit/bin" "$kit/tool/node/bin" >> "$GITHUB_PATH"
 fi
 test -s "$sign_tool"

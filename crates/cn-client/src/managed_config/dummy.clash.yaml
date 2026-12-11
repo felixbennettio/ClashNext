@@ -1,0 +1,20 @@
+# Offline demo, not a subscription or a working proxy.
+mode: rule
+allow-lan: false
+external-controller: ""
+dns:
+  enable: false
+  nameserver: []
+  direct-nameserver: []
+proxies:
+  - name: Documentation-only SOCKS
+    type: socks5
+    server: 192.0.2.10 # RFC 5737 TEST-NET-1
+    port: 1080
+proxy-groups:
+  - name: Demo
+    type: select # Manual only, no automatic probing
+    url: http://192.0.2.10/ # Reserved even for explicitly requested tests
+    proxies: [REJECT, Documentation-only SOCKS]
+rules:
+  - MATCH,Demo

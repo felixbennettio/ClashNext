@@ -8,7 +8,10 @@ license.workspace = true
 [dependencies]
 cn-ir.workspace = true
 cn-rules.workspace = true
+fs2.workspace = true
 hex.workspace = true
 ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true

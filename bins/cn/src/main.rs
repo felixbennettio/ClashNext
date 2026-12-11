@@ -1,3 +1,4 @@
+mod config_cli;
 mod cui;
 mod doctor;
 mod live_cli;
@@ -57,6 +58,9 @@ enum Command {
     /// Inspect or convert a static profile.
     #[command(subcommand)]
     Profile(ProfileAction),
+    /// Initialize, validate, or edit the shared client settings file.
+    #[command(subcommand)]
+    Config(config_cli::Action),
     /// Measure HTTP/HTTPS latency and optional exit IP metadata through proxy outbounds.
     Latency(live_cli::LatencyArgs),
     /// Trace routing decisions hop-by-hop against an offline profile or live runtime.
@@ -623,6 +627,7 @@ async fn serve_control(
 fn run() -> Result<Option<Value>, String> {
     match Cli::parse().command {
         Command::Doctor(args) => doctor::run(args).map(Some),
+        Command::Config(action) => config_cli::run(action).map(Some),
         Command::Rules(RulesAction::Update(args)) => update_rules::run(args).map(Some),
         Command::Rules(RulesAction::Explain(args)) => {
             let query = rule_query(&args)?;

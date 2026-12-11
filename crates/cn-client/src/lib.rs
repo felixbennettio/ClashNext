@@ -1,4 +1,5 @@
-//! Shared offline profile contract for the CLI and native clients.
+//! Shared offline profile and managed configuration contracts for client adapters.
+pub mod managed_config;
 pub mod v2;
 pub use v2::*;
 

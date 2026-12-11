@@ -37,6 +37,8 @@ jobs:
         run: |
           cargo +stable generate-lockfile
           cargo +stable update -p idna_adapter --precise 1.2.0
+          # ab_glyph 0.2.33 uses edition 2024, which Cargo 1.82 cannot parse.
+          cargo +stable update -p ab_glyph --precise 0.2.32
           cargo +1.82.0 build --locked --release
           cargo +1.82.0 test --locked --release
       - name: Record linked dependencies and check license and crypto boundaries

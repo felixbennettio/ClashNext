@@ -157,7 +157,8 @@ public sealed partial class MainWindow
             var panel = new Grid { ColumnSpacing = 12 };
             panel.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             panel.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2, GridUnitType.Star) });
-            panel.Children.Add(new TextBlock { Text = $"{label}{key == current ? " / 当前" : ""}\n{((string?)data["protocol"] ?? "—").ToUpperInvariant()}", TextWrapping = TextWrapping.Wrap });
+            var selection = key == current ? " / 当前" : "";
+            panel.Children.Add(new TextBlock { Text = $"{label}{selection}\n{((string?)data["protocol"] ?? "—").ToUpperInvariant()}", TextWrapping = TextWrapping.Wrap });
             var figures = new TextBlock { Text = $"端到端 {Number(data["probe_rtt_ms"])} ms / 握手 {Number(data["handshake_rtt_ms"])} ms / EWMA {Number(data["ewma_rtt_ms"])} ms", Style = (Style)Application.Current.Resources["Reading"] };
             Grid.SetColumn(figures, 1); panel.Children.Add(figures);
             NodeCards.Children.Add(RecordRow(panel));

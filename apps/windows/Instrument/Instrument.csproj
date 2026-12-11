@@ -6,7 +6,7 @@
     <UseWinUI>true</UseWinUI><WindowsPackageType>None</WindowsPackageType>
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained><SelfContained>true</SelfContained>
     <WindowsAppSdkDeploymentManagerInitialize>false</WindowsAppSdkDeploymentManagerInitialize>
-    <ApplicationManifest>app.manifest</ApplicationManifest><Nullable>enable</Nullable><LangVersion>12</LangVersion>
+    <ApplicationManifest>app.manifest</ApplicationManifest><ApplicationIcon>AppIcon.ico</ApplicationIcon><Nullable>enable</Nullable><LangVersion>12</LangVersion>
     <Deterministic>true</Deterministic><PublishTrimmed>false</PublishTrimmed>
     <ProjectPriFileName>resources.pri</ProjectPriFileName>
   </PropertyGroup>

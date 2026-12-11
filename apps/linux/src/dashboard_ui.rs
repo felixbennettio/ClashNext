@@ -110,17 +110,17 @@ pub(super) fn command(_: &Theme) -> container::Style {
 }
 
 pub(super) fn title<'a>(value: impl Into<Cow<'a, str>>, size: u16) -> Text<'a> {
-    text(value).font(TITLE).size(size)
+    text(value.into()).font(TITLE).size(size)
 }
 
 pub(super) fn caption<'a>(value: impl Into<Cow<'a, str>>) -> Text<'a> {
-    text(value).size(13).style(|theme| text::Style {
+    text(value.into()).size(13).style(|theme| text::Style {
         color: Some(palette(theme).quiet),
     })
 }
 
 pub(super) fn figure<'a>(value: impl Into<Cow<'a, str>>) -> Text<'a> {
-    text(value).font(FIGURES).size(15)
+    text(value.into()).font(FIGURES).size(15)
 }
 
 fn eyebrow(value: &str) -> Text<'static> {
@@ -355,7 +355,7 @@ impl Widget<Message, Theme, Renderer> for Pressable<'_> {
         operation: &mut dyn operation::Operation,
     ) {
         if self.on_press.is_some() {
-            operation.focusable(None, tree.state.downcast_mut::<PressState>());
+            operation.focusable(tree.state.downcast_mut::<PressState>(), None);
         }
     }
 

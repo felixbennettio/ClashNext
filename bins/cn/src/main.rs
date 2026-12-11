@@ -4,6 +4,7 @@ mod doctor;
 mod live_cli;
 mod tui;
 mod update_rules;
+mod webdav_cli;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use cn_dataplane::{
@@ -310,6 +311,9 @@ struct Proxy {
 }
 #[derive(Subcommand)]
 enum SyncAction {
+    /// Back up to a user-owned WebDAV collection without a ClashNext service.
+    #[command(subcommand)]
+    Webdav(webdav_cli::Action),
     /// Encrypt a local file into a `CNS1` vault and push to a local path or `https://` endpoint.
     Push {
         #[arg(long)]
@@ -1125,6 +1129,7 @@ fn read_bounded_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 
 fn run_sync(action: SyncAction) -> Result<Option<Value>, String> {
     match action {
+        SyncAction::Webdav(action) => webdav_cli::run(action).map(Some),
         SyncAction::Push {
             input,
             target,

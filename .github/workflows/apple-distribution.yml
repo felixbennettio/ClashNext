@@ -16,6 +16,10 @@ on:
         required: false
         default: false
         type: boolean
+      macos_profiles_only:
+        description: 'Create or verify the two Developer ID profiles with the existing ASC key, without building or signing'
+        default: false
+        type: boolean
   push:
     tags:
       - 'v*'
@@ -26,7 +30,7 @@ permissions:
 jobs:
   macos-notarized-dmg:
     name: macOS Direct Edition Notarized DMG
-    if: github.event_name == 'push' || inputs.build_notarized_dmg == true
+    if: github.event_name == 'push' || inputs.build_notarized_dmg || inputs.macos_profiles_only
     environment: routeforge-dev
     runs-on: macos-15
     timeout-minutes: 45
@@ -38,11 +42,13 @@ jobs:
           persist-credentials: false
 
       - name: Install Python cryptography and XcodeGen
+        env:
+          PROFILES_ONLY: ${{ inputs.macos_profiles_only }}
         run: |
           python3 -m venv "$RUNNER_TEMP/asc-venv"
           "$RUNNER_TEMP/asc-venv/bin/pip" install --quiet cryptography
           echo "$RUNNER_TEMP/asc-venv/bin" >> "$GITHUB_PATH"
-          command -v xcodegen || brew install xcodegen
+          if [[ "$PROFILES_ONLY" != true ]]; then command -v xcodegen || brew install xcodegen; fi
 
       - name: Prepare ephemeral signing keychain and ASC API key
         env:
@@ -50,6 +56,7 @@ jobs:
           APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
           APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
           APP_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+          PROFILES_ONLY: ${{ inputs.macos_profiles_only }}
         run: |
           set +x
           set -euo pipefail
@@ -64,6 +71,15 @@ jobs:
 
           python3 -I .github/scripts/asc_provision.py write-p8 --output "$KEY_PATH"
 
+          if [[ "$PROFILES_ONLY" == true ]]; then
+            python3 -I .github/scripts/asc_provision.py provision-macos \
+              --issuer-id "$APP_STORE_CONNECT_ISSUER_ID" \
+              --key-id "$APP_STORE_CONNECT_KEY_ID" \
+              --p8-path "$KEY_PATH" \
+              --developer-id-profiles-dir "$RUNNER_TEMP/direct-profiles"
+            exit 0
+          fi
+
           security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
@@ -77,6 +93,7 @@ jobs:
           printf 'ASC_KEY_PATH=%s\n' "$KEY_PATH" >> "$GITHUB_ENV"
 
       - name: Build Universal (arm64 + x86_64) Direct Edition Rust FFI archive
+        if: ${{ !inputs.macos_profiles_only }}
         run: |
           rustup target add --toolchain stable aarch64-apple-darwin x86_64-apple-darwin
           cargo +stable build --release --target aarch64-apple-darwin -p cn-ffi --no-default-features --features direct_edition
@@ -86,9 +103,10 @@ jobs:
             target/aarch64-apple-darwin/release/libcn_ffi.a \
             target/x86_64-apple-darwin/release/libcn_ffi.a \
             -output "$RUNNER_TEMP/universal-rust/libcn_ffi.a"
-          lipo -verify_arch arm64 x86_64 "$RUNNER_TEMP/universal-rust/libcn_ffi.a"
+          lipo "$RUNNER_TEMP/universal-rust/libcn_ffi.a" -verify_arch arm64 x86_64
 
       - name: Build, sign, package, notarize, and staple ClashNext-macOS.dmg
+        if: ${{ !inputs.macos_profiles_only }}
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
@@ -142,7 +160,7 @@ jobs:
             plist="$bundle/Contents/Info.plist"
             test "$(plutil -extract CFBundleIdentifier raw "$plist")" = "$expected_id"
             executable=$(plutil -extract CFBundleExecutable raw "$plist")
-            lipo -verify_arch arm64 x86_64 "$bundle/Contents/MacOS/$executable"
+            lipo "$bundle/Contents/MacOS/$executable" -verify_arch arm64 x86_64
             profile="$RUNNER_TEMP/mac-profile.plist"
             if ! security cms -D -i "$bundle/Contents/embedded.provisionprofile" > "$profile"; then
               echo "::error::Missing or unreadable Developer ID profile for $expected_id. See apps/apple/DEVELOPER-ID.md."
@@ -202,6 +220,7 @@ jobs:
             '{commit: $commit, run: $run, attempt: $attempt, sha256: $sha256}' > "$RUNNER_TEMP/dmg-proof.json"
 
       - uses: actions/upload-artifact@v4
+        if: ${{ !inputs.macos_profiles_only }}
         with:
           name: clashnext-macos-dmg
           path: |
@@ -217,6 +236,7 @@ jobs:
           set +x
           cleanup_status=0
           rm -f "$RUNNER_TEMP"/AuthKey_*.p8 || cleanup_status=1
+          rm -rf -- "$RUNNER_TEMP/direct-profiles" || cleanup_status=1
           if [[ -e "$RUNNER_TEMP/clashnext-signing.keychain-db" ]]; then
             security delete-keychain "$RUNNER_TEMP/clashnext-signing.keychain-db" || cleanup_status=1
           fi
@@ -229,7 +249,7 @@ jobs:
 
   apple-testflight:
     name: iOS Store Edition Archive and TestFlight
-    if: github.event_name == 'push' || inputs.build_ios
+    if: github.event_name == 'push' || (inputs.build_ios && !inputs.macos_profiles_only)
     environment: routeforge-dev
     runs-on: macos-26
     timeout-minutes: 45

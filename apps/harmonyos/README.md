@@ -12,13 +12,12 @@ The `HarmonyOS native client` workflow downloads the OpenHarmony 5.0.0.71 Window
 
 ## HarmonyOS NEXT debug HAP in GitHub Actions
 
-The manually dispatched `HarmonyOS Debug HAP` workflow runs on `main` using GitHub-hosted `ubuntu-22.04`. Set up the `harmonyos-debug` GitHub environment before adding credentials. Restrict deployment branches to `main`, configure required reviewers, prevent self-review and disable administrator bypass. Define the following values only in that environment.
+Dispatch `HarmonyOS Debug HAP` with the `native_run_id` of a successful `HarmonyOS native client` push or dispatch in this repository on the same branch and commit. GitHub-hosted Ubuntu downloads the [pinned DevEco CLI ZIP from Huawei Cloud](https://repo.huaweicloud.com/harmonyos/ohpm/5.1.0/), checks its SHA-256 and the native artifact's GitHub digest, and assembles the debug HAP with Hvigor using the bundled compilation SDK. The staged build keeps the project's minimum compatible OS. No HarmonyOS device, GitHub environment, or credentials are needed for this build. The `clashnext-harmonyos-debug-unsigned` artifact contains `ClashNext-HarmonyOS-debug-unsigned.hap` and `SHA256SUMS`; the unsigned HAP is not suitable for installation on a retail phone or inclusion in the test pre-release.
+
+To additionally sign the HAP for registered devices, dispatch on `main` with `sign_for_devices: true`. Before enabling this option, configure the `harmonyos-debug` GitHub environment: restrict deployment branches to `main`, configure required reviewers, prevent self-review and disable administrator bypass. Define these signing credentials only in that environment:
 
 | Kind | Name | Required value |
 | --- | --- | --- |
-| Secret | `HARMONY_TOOLCHAIN_URL` | HTTPS download URL reachable from a GitHub-hosted runner for an authorized, untouched Huawei DevEco Linux x64 command-line tools ZIP. Use Huawei's authorized download or an approved private copy that the license permits. |
-| Variable | `HARMONY_TOOLCHAIN_SHA256` | Independently established lowercase SHA-256 of that exact official ZIP, calculated from the authorized original or obtained from Huawei. Pin a version that includes the commercial HarmonyOS 5.0.0 API 12 SDK and supports the project model. |
-| Variable | `HARMONY_HAP_SIGN_TOOL` | Path relative to the ZIP's `command-line-tools/` directory to the Huawei SDK's `hap-sign-tool.jar`, with `sign-app` code signing and `verify-app`/`verify-profile` support. The archive must also include its Linux Hvigor, OHPM, Node and JBR. |
 | Secret | `HARMONY_DEBUG_KEYSTORE_B64` | Base64 of the PKCS#12 keystore containing the ECDSA development private key. |
 | Secret | `HARMONY_DEBUG_CERT_CHAIN_B64` | Base64 of the Huawei-issued development application certificate chain in PEM format, leaf first. |
 | Secret | `HARMONY_DEBUG_PROFILE_B64` | Base64 of the Huawei-signed development `.p7b` profile for `zone.routeforge.clashnext`. It must be current, contain the signing certificate and authorize the intended device UDIDs. |
@@ -26,11 +25,7 @@ The manually dispatched `HarmonyOS Debug HAP` workflow runs on `main` using GitH
 | Secret | `HARMONY_DEBUG_KEY_PASSWORD` | Password of the development key entry. |
 | Secret | `HARMONY_DEBUG_KEYSTORE_PASSWORD` | Password of the PKCS#12 keystore. |
 
-Obtain the vendor toolchain and use Huawei's command-line environment and build instructions. [Download DevEco command-line tools](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/ide-commandline-get) · [Build with Hvigor](https://developer.huawei.com/consumer/en/doc/harmonyos-guides/ide-hvigor-commandline)
-
-After `HarmonyOS native client` succeeds on the intended `main` commit, dispatch `HarmonyOS Debug HAP` on `main` with that run's `native_run_id`. At dispatch, `main` must still resolve to that same commit. The native run must have succeeded on a push or manual dispatch in this repository and its `clashnext-ohos-arm64-store` artifact must be unexpired and have a GitHub SHA-256 digest. Missing values, an ineligible source run, download or digest errors, and package or signing verification failures stop the job before upload.
-
-After approval, the job verifies the native archive against its GitHub digest, builds the Stage entry HAP in debug mode with Hvigor, and signs it with the development identity. The upload requires successful SDK verification of the HAP signature and embedded profile, the profile's certificate and bundle match, and the packaged ARM64 library to match the verified native artifact byte for byte. The job summary records the native run and artifact IDs and the digests of the native archive and library.
+Once approved, the signing job uses the output of the Ubuntu build on the same run. It checks the package checksum and verifies the signature, development profile and packaged ARM64 library before upload. [Build with Hvigor](https://developer.huawei.com/consumer/en/doc/harmonyos-guides/ide-hvigor-commandline)
 
 The `clashnext-harmonyos-debug-hap` artifact contains `ClashNext-HarmonyOS-debug.hap`, `SHA256SUMS`, and `hap-proof.json`. The proof contains four strings named `commit`, `run`, `attempt`, and `sha256`. `commit` is the checkout and native run SHA, `run` and `attempt` identify the HAP build, and `sha256` is the signed HAP's digest. The embedded development profile authorizes installation on its registered devices while valid and contains their UDIDs.
 

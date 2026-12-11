@@ -11,15 +11,21 @@ from __future__ import annotations
 
 import argparse
 import base64
+import datetime as dt
 import json
 import os
 import pathlib
 import sys
+import plistlib
+import subprocess
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
+
+from cryptography import x509
+from cryptography.x509.oid import NameOID
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -221,14 +227,89 @@ def cmd_write_p8(args: argparse.Namespace) -> int:
     return 0
 
 
+DIRECT_PROFILE_TYPE = "MAC_APP_DIRECT"
+DIRECT_CERT_TYPES = {"DEVELOPER_ID_APPLICATION", "DEVELOPER_ID_APPLICATION_G2"}
+
+
+def direct_certificates(client: AscClient, team: str) -> dict[str, bytes]:
+    _, response = client.request("GET", "/certificates?limit=200")
+    now = dt.datetime.now(dt.timezone.utc)
+    certificates = {}
+    for item in response["data"]:
+        attr = item["attributes"]
+        if attr.get("certificateType") not in DIRECT_CERT_TYPES or attr.get("activated") is False:
+            continue
+        der = base64.b64decode(attr["certificateContent"], validate=True)
+        cert = x509.load_der_x509_certificate(der)
+        ous = cert.subject.get_attributes_for_oid(NameOID.ORGANIZATIONAL_UNIT_NAME)
+        if any(ou.value == team for ou in ous) and cert.not_valid_before_utc <= now < cert.not_valid_after_utc:
+            certificates[item["id"]] = der
+    return certificates
+
+
+def valid_direct_profile(content: bytes, team: str, bundle: str, certificates: set[bytes]) -> bool:
+    # Decode the CMS profile downloaded from the authenticated Apple API. Do not print it.
+    decoded = subprocess.run(["security", "cms", "-D"], input=content, capture_output=True, check=False)
+    if decoded.returncode:
+        return False
+    profile = plistlib.loads(decoded.stdout)
+    entitlements = profile.get("Entitlements", {})
+    expiry = profile.get("ExpirationDate")
+    return (
+        team in profile.get("TeamIdentifier", [])
+        and profile.get("ProvisionsAllDevices") is True
+        and entitlements.get("com.apple.application-identifier") == f"{team}.{bundle}"
+        and "packet-tunnel-provider-systemextension" in entitlements.get("com.apple.developer.networking.networkextension", [])
+        and expiry is not None and expiry.replace(tzinfo=dt.timezone.utc) > dt.datetime.now(dt.timezone.utc)
+        and any(cert in certificates for cert in profile.get("DeveloperCertificates", []))
+    )
+
+
+def ensure_direct_profiles(client: AscClient, bundles: dict[str, str], team: str, dest: pathlib.Path) -> None:
+    certs = direct_certificates(client, team)
+    print(f"ASC listed {len(certs)} active Developer ID Application certificate(s) for this team", flush=True)
+    if not certs:
+        raise RuntimeError("No active Developer ID Application certificate available through the Apple API")
+
+    cert_id = next(iter(certs))
+    for bundle, resource_id in bundles.items():
+        _, response = client.request("GET", f"/bundleIds/{resource_id}/profiles?limit=200")
+        for item in response["data"]:
+            attr = item["attributes"]
+            if attr.get("profileType") == DIRECT_PROFILE_TYPE and attr.get("profileState") == "ACTIVE":
+                content = base64.b64decode(attr["profileContent"], validate=True)
+                if valid_direct_profile(content, team, bundle, set(certs.values())):
+                    print(f"Reused and verified Developer ID profile for {bundle}", flush=True)
+                    break
+        else:
+            # Create only; never revoke certificates or replace/delete another profile.
+            name = f"ClashNext Direct {bundle} {cert_id}"
+            _, response = client.request("POST", "/profiles", payload={"data": {
+                "type": "profiles",
+                "attributes": {"name": name, "profileType": DIRECT_PROFILE_TYPE},
+                "relationships": {
+                    "bundleId": {"data": {"type": "bundleIds", "id": resource_id}},
+                    "certificates": {"data": [{"type": "certificates", "id": cert_id}]},
+                },
+            }})
+            content = base64.b64decode(response["data"]["attributes"]["profileContent"], validate=True)
+            if not valid_direct_profile(content, team, bundle, {certs[cert_id]}):
+                raise RuntimeError(f"Apple created an unusable Developer ID profile for {bundle}; "
+                                   "verify the Developer ID Network Extensions capability")
+            print(f"Created and verified Developer ID profile for {bundle}", flush=True)
+        write_secret_file(dest / f"{bundle}.provisionprofile", content)
+
+
 def cmd_provision_macos(args: argparse.Namespace) -> int:
     token = mint_asc_jwt(args.issuer_id, args.key_id, pathlib.Path(args.p8_path))
     client = AscClient(token)
     try:
-        ensure_bundle_ids(client, DIRECT_BUNDLES, {
+        bundles = ensure_bundle_ids(client, DIRECT_BUNDLES, {
             DIRECT_HOST_ID: {"NETWORK_EXTENSIONS", "SYSTEM_EXTENSION_INSTALL"},
             f"{DIRECT_HOST_ID}.tunnel": {"NETWORK_EXTENSIONS"},
         })
+        if args.developer_id_profiles_dir:
+            ensure_direct_profiles(client, bundles, os.environ["APPLE_TEAM_ID"], args.developer_id_profiles_dir)
     except RuntimeError as error:
         print(f"::error::{error}. Check the existing team API key's Certificates, Identifiers & Profiles "
               "access and the Direct Edition App IDs in apps/apple/DEVELOPER-ID.md.", file=sys.stderr)
@@ -294,6 +375,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--key-id", required=True)
         p.add_argument("--p8-path", required=True)
         p.set_defaults(func=handler)
+        if name == "provision-macos":
+            p.add_argument("--developer-id-profiles-dir", type=pathlib.Path)
 
     verify = sub.add_parser("verify-testflight")
     verify.add_argument("--issuer-id", required=True)

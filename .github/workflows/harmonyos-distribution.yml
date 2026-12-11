@@ -3,76 +3,51 @@ on:
   workflow_dispatch:
     inputs:
       native_run_id:
-        description: Successful HarmonyOS native client run ID for this main commit
+        description: Successful HarmonyOS native client run ID for this commit and branch
         type: string
         required: true
+      sign_for_devices:
+        description: Also sign for registered Huawei devices (requires protected signing credentials)
+        type: boolean
+        default: false
 
 permissions:
   actions: read
   contents: read
 
 jobs:
-  debug-hap:
-    name: HarmonyOS Debug HAP
-    if: github.ref == 'refs/heads/main'
-    environment: harmonyos-debug
+  build-hap:
+    name: Build unsigned HarmonyOS Debug HAP
     runs-on: ubuntu-22.04
     timeout-minutes: 45
+    outputs:
+      native_sha256: ${{ steps.native.outputs.sha256 }}
     defaults:
       run:
         shell: bash
     env:
       NATIVE_RUN_ID: ${{ inputs.native_run_id }}
     steps:
-      - name: Check protected environment inputs
-        env:
-          HARMONY_TOOLCHAIN_URL: ${{ secrets.HARMONY_TOOLCHAIN_URL }}
-          HARMONY_DEBUG_KEYSTORE_B64: ${{ secrets.HARMONY_DEBUG_KEYSTORE_B64 }}
-          HARMONY_TOOLCHAIN_SHA256: ${{ vars.HARMONY_TOOLCHAIN_SHA256 }}
-          HARMONY_HAP_SIGN_TOOL: ${{ vars.HARMONY_HAP_SIGN_TOOL }}
-          HARMONY_DEBUG_CERT_CHAIN_B64: ${{ secrets.HARMONY_DEBUG_CERT_CHAIN_B64 }}
-          HARMONY_DEBUG_PROFILE_B64: ${{ secrets.HARMONY_DEBUG_PROFILE_B64 }}
-          HARMONY_DEBUG_KEY_ALIAS: ${{ secrets.HARMONY_DEBUG_KEY_ALIAS }}
-          HARMONY_DEBUG_KEY_PASSWORD: ${{ secrets.HARMONY_DEBUG_KEY_PASSWORD }}
-          HARMONY_DEBUG_KEYSTORE_PASSWORD: ${{ secrets.HARMONY_DEBUG_KEYSTORE_PASSWORD }}
-        run: |
-          missing=0
-          for name in HARMONY_TOOLCHAIN_URL HARMONY_TOOLCHAIN_SHA256 HARMONY_HAP_SIGN_TOOL \
-            HARMONY_DEBUG_KEYSTORE_B64 HARMONY_DEBUG_CERT_CHAIN_B64 HARMONY_DEBUG_PROFILE_B64 \
-            HARMONY_DEBUG_KEY_ALIAS HARMONY_DEBUG_KEY_PASSWORD HARMONY_DEBUG_KEYSTORE_PASSWORD; do
-            if [[ -z ${!name} ]]; then
-              echo "::error::Missing $name in the harmonyos-debug environment"
-              missing=1
-            fi
-          done
-          (( missing == 0 ))
-          if [[ ! $HARMONY_TOOLCHAIN_URL =~ ^https:// || ! $HARMONY_TOOLCHAIN_SHA256 =~ ^[a-f0-9]{64}$ ]]; then
-            echo '::error::Provide an authorized HTTPS DevEco archive URL and its lowercase SHA-256'
-            exit 1
-          fi
-          if [[ ! $NATIVE_RUN_ID =~ ^[1-9][0-9]*$ ]]; then
-            echo '::error::native_run_id must be the numeric ID of the successful native run on this main commit'
-            exit 1
-          fi
-
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Verify and download the same-commit native artifact
+        id: native
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          [[ $NATIVE_RUN_ID =~ ^[1-9][0-9]*$ ]]
           repo="repos/$GITHUB_REPOSITORY/actions"
           workflow_id=$(gh api "$repo/workflows/harmonyos.yml" --jq .id)
           if ! gh api "$repo/runs/$NATIVE_RUN_ID" | jq -e \
-            --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" --argjson workflow "$workflow_id" '
-              .workflow_id == $workflow and .head_sha == $sha and .head_branch == "main"
+            --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" --arg branch "$GITHUB_REF_NAME" --argjson workflow "$workflow_id" '
+              .workflow_id == $workflow and .head_sha == $sha and .head_branch == $branch
               and .head_repository.full_name == $repo and .status == "completed" and .conclusion == "success"
               and (.event == "push" or .event == "workflow_dispatch")' >/dev/null; then
-            echo '::error::native_run_id must identify a successful harmonyos.yml push or dispatch from this repository at the dispatched main SHA'
+            echo '::error::native_run_id must identify a successful harmonyos.yml push or dispatch for this branch and commit'
             exit 1
           fi
           if ! artifact=$(gh api --paginate --slurp "$repo/runs/$NATIVE_RUN_ID/artifacts?per_page=100" | jq -ce '
@@ -93,39 +68,17 @@ jobs:
           grep -Eq 'Class: +ELF64$' "$RUNNER_TEMP/harmony-elf.txt"
           grep -Eq 'Machine: +AArch64$' "$RUNNER_TEMP/harmony-elf.txt"
           grep -Eq 'Type: +DYN ' "$RUNNER_TEMP/harmony-elf.txt"
+          native_sha256=$(sha256sum "$native" | cut -d' ' -f1)
+          printf 'sha256=%s\n' "$native_sha256" >> "$GITHUB_OUTPUT"
           printf 'Native run `%s`, artifact `%s`, archive SHA-256 `%s`, libclashnext.so SHA-256 `%s`.\n' \
-            "$NATIVE_RUN_ID" "$artifact_id" "$digest" "$(sha256sum "$native" | cut -d' ' -f1)" >> "$GITHUB_STEP_SUMMARY"
+            "$NATIVE_RUN_ID" "$artifact_id" "$digest" "$native_sha256" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Install the pinned Huawei DevEco Linux command-line tools
-        env:
-          HARMONY_TOOLCHAIN_URL: ${{ secrets.HARMONY_TOOLCHAIN_URL }}
-          HARMONY_TOOLCHAIN_SHA256: ${{ vars.HARMONY_TOOLCHAIN_SHA256 }}
-          HARMONY_HAP_SIGN_TOOL: ${{ vars.HARMONY_HAP_SIGN_TOOL }}
-        run: |
-          archive="$RUNNER_TEMP/deveco.zip"
-          root="$RUNNER_TEMP/deveco"
-          curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' \
-            --output "$archive" -- "$HARMONY_TOOLCHAIN_URL"
-          printf '%s  %s\n' "$HARMONY_TOOLCHAIN_SHA256" "$archive" | sha256sum --check
-          unzip -q "$archive" -d "$root"
-          kit="$root/command-line-tools"
-          if ! sign_tool=$(realpath -e "$kit/$HARMONY_HAP_SIGN_TOOL") || [[ $sign_tool != "$kit/"* || ${sign_tool##*/} != hap-sign-tool.jar || ! -f $sign_tool ]]; then
-            echo '::error::HARMONY_HAP_SIGN_TOOL must point to the official hap-sign-tool.jar inside command-line-tools'
-            exit 1
-          fi
-          ohpm="$kit/bin/ohpm"
-          [[ -x $ohpm ]] || ohpm="$kit/tool/ohpm/bin/ohpm"
-          hvigor="$kit/bin/hvigorw"
-          [[ -x $hvigor ]] || hvigor="$kit/tool/hvigor/bin/hvigorw"
-          if [[ ! -x $ohpm || ! -x $hvigor || ! -x $kit/tool/node/bin/node || ! -x $kit/tool/jbr/bin/java || ! -d $kit/sdk ]]; then
-            echo '::error::The pinned ZIP must contain the official Linux x64 command-line-tools tree with OHPM, Hvigor, Node, JBR and HarmonyOS SDK'
-            exit 1
-          fi
-          printf '%s\n' "DEVECO_SDK_HOME=$kit/sdk" "JAVA_HOME=$kit/tool/jbr" "HAP_SIGN_TOOL=$sign_tool" \
-            "DEVECO_OHPM=$ohpm" "DEVECO_HVIGOR=$hvigor" >> "$GITHUB_ENV"
-          printf '%s\n' "$kit/bin" "$kit/tool/node/bin" "$kit/tool/jbr/bin" >> "$GITHUB_PATH"
+        run: bash apps/harmonyos/tools/install-deveco.sh
 
       - name: Compile ArkTS and assemble the unsigned debug HAP
+        env:
+          NATIVE_SHA256: ${{ steps.native.outputs.sha256 }}
         run: |
           project="$RUNNER_TEMP/harmony-stage"
           cp -R apps/harmonyos "$project"
@@ -145,10 +98,46 @@ jobs:
           PY
           "$DEVECO_OHPM" install --all
           "$DEVECO_HVIGOR" --mode module -p product=default -p module=entry@default -p buildMode=debug assembleHap --no-daemon
-          test -s entry/build/default/outputs/default/entry-default-unsigned.hap
+          unsigned=entry/build/default/outputs/default/entry-default-unsigned.hap
+          out="$RUNNER_TEMP/harmony-unsigned"
+          install -D -m 0644 "$unsigned" "$out/ClashNext-HarmonyOS-debug-unsigned.hap"
+          cd "$GITHUB_WORKSPACE"
+          python3 -I apps/harmonyos/tools/verify_debug_hap.py \
+            "$out/ClashNext-HarmonyOS-debug-unsigned.hap" "$NATIVE_SHA256" --unsigned
+          (cd "$out" && sha256sum ClashNext-HarmonyOS-debug-unsigned.hap > SHA256SUMS)
+
+      - name: Upload the unsigned debug HAP
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: clashnext-harmonyos-debug-unsigned
+          path: ${{ runner.temp }}/harmony-unsigned/
+          if-no-files-found: error
+          compression-level: 0
+
+  debug-hap:
+    name: HarmonyOS Debug HAP
+    needs: build-hap
+    if: github.ref == 'refs/heads/main' && inputs.sign_for_devices
+    environment: harmonyos-debug
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: clashnext-harmonyos-debug-unsigned
+          path: ${{ runner.temp }}/harmony-unsigned
+      - name: Install the pinned Huawei HAP signing tool
+        run: bash apps/harmonyos/tools/install-deveco.sh --sign-only
 
       - name: Sign and verify the device development HAP
         env:
+          NATIVE_SHA256: ${{ needs.build-hap.outputs.native_sha256 }}
           HARMONY_DEBUG_KEYSTORE_B64: ${{ secrets.HARMONY_DEBUG_KEYSTORE_B64 }}
           HARMONY_DEBUG_CERT_CHAIN_B64: ${{ secrets.HARMONY_DEBUG_CERT_CHAIN_B64 }}
           HARMONY_DEBUG_PROFILE_B64: ${{ secrets.HARMONY_DEBUG_PROFILE_B64 }}
@@ -156,6 +145,13 @@ jobs:
           HARMONY_DEBUG_KEY_PASSWORD: ${{ secrets.HARMONY_DEBUG_KEY_PASSWORD }}
           HARMONY_DEBUG_KEYSTORE_PASSWORD: ${{ secrets.HARMONY_DEBUG_KEYSTORE_PASSWORD }}
         run: |
+          for name in HARMONY_DEBUG_KEYSTORE_B64 HARMONY_DEBUG_CERT_CHAIN_B64 HARMONY_DEBUG_PROFILE_B64 \
+            HARMONY_DEBUG_KEY_ALIAS HARMONY_DEBUG_KEY_PASSWORD HARMONY_DEBUG_KEYSTORE_PASSWORD; do
+            if [[ -z ${!name} ]]; then
+              echo "::error::Missing $name in the harmonyos-debug signing environment"
+              exit 1
+            fi
+          done
           umask 077
           signing=$(mktemp -d "$RUNNER_TEMP/harmony-signing.XXXXXXXX")
           trap 'rm -rf -- "$signing"' EXIT
@@ -163,11 +159,12 @@ jobs:
           printf '%s' "$HARMONY_DEBUG_CERT_CHAIN_B64" | base64 --decode > "$signing/chain.pem"
           printf '%s' "$HARMONY_DEBUG_PROFILE_B64" | base64 --decode > "$signing/debug.p7b"
           unset HARMONY_DEBUG_KEYSTORE_B64 HARMONY_DEBUG_CERT_CHAIN_B64 HARMONY_DEBUG_PROFILE_B64
-          unsigned="$RUNNER_TEMP/harmony-stage/entry/build/default/outputs/default/entry-default-unsigned.hap"
+          (cd "$RUNNER_TEMP/harmony-unsigned" && sha256sum --check SHA256SUMS)
+          unsigned="$RUNNER_TEMP/harmony-unsigned/ClashNext-HarmonyOS-debug-unsigned.hap"
           out="$RUNNER_TEMP/harmony-upload"
           mkdir "$out"
           hap="$out/ClashNext-HarmonyOS-debug.hap"
-          signer=("$JAVA_HOME/bin/java" -jar "$HAP_SIGN_TOOL")
+          signer=(java -jar "$HAP_SIGN_TOOL")
           "${signer[@]}" sign-app -mode localSign -signAlg SHA256withECDSA -signCode 1 -profileSigned 1 \
             -keyAlias "$HARMONY_DEBUG_KEY_ALIAS" -keystoreFile "$signing/key.p12" \
             -keystorePwd "$HARMONY_DEBUG_KEYSTORE_PASSWORD" -keyPwd "$HARMONY_DEBUG_KEY_PASSWORD" \
@@ -179,7 +176,7 @@ jobs:
           openssl x509 -in "$signing/signer.pem" -checkend 0 -noout
           openssl x509 -in "$signing/signer.pem" -outform DER -out "$signing/signer.der"
           python3 -I apps/harmonyos/tools/verify_debug_hap.py \
-            "$hap" "$RUNNER_TEMP/libclashnext.so" "$signing/profile.json" "$signing/signer.der"
+            "$hap" "$NATIVE_SHA256" --signed "$signing/profile.json" "$signing/signer.der"
 
       - name: Upload the verified debug HAP and proof
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

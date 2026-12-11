@@ -48,6 +48,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var generation = UUID()
     private var buffer = [UInt8]()
 
+    #if !(os(macOS) && CN_MACOS_DIRECT)
     private func loadProfile(_ reference: Data) throws -> Data {
         guard let group = Bundle.main.object(forInfoDictionaryKey: "CNKeychainGroup") as? String,
               !group.isEmpty else {
@@ -86,6 +87,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         return bytes
     }
+    #endif
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         queue.async {
@@ -93,14 +95,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 completionHandler(Failure.configuration("tunnel already running"))
                 return
             }
-            guard let proto = self.protocolConfiguration as? NETunnelProviderProtocol,
-                  let reference = proto.passwordReference else {
-                self.logger.error("Missing NETunnelProviderProtocol or passwordReference")
-                completionHandler(Failure.configuration("missing profile reference"))
-                return
-            }
             do {
+                guard let proto = self.protocolConfiguration as? NETunnelProviderProtocol else {
+                    throw Failure.configuration("missing packet tunnel protocol configuration")
+                }
+                #if os(macOS) && CN_MACOS_DIRECT
+                guard let data = options?["CNProfileData"] as? Data, !data.isEmpty,
+                      data.count <= Int(CN_MAX_PROFILE_BYTES) else {
+                    throw Failure.configuration("start ClashNext from the app with a valid profile")
+                }
+                #else
+                guard let reference = proto.passwordReference else {
+                    throw Failure.configuration("missing profile reference")
+                }
                 let data = try self.loadProfile(reference)
+                #endif
                 let token = UUID()
                 let settings = try self.openUserspaceEngine(
                     data,
@@ -145,6 +154,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         configuredPath: String?,
         token: UUID
     ) -> String? {
+        #if os(macOS) && CN_MACOS_DIRECT
+        let baseDir = FileManager.default.temporaryDirectory
+        #else
         if let configuredPath, !configuredPath.isEmpty,
            FileManager.default.isReadableFile(atPath: configuredPath) {
             return configuredPath
@@ -153,6 +165,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             ?? "group.zone.routeforge.clashnext"
         let baseDir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup)
             ?? FileManager.default.temporaryDirectory
+        #endif
         let targetURL = baseDir.appendingPathComponent("tunnel-\(token.uuidString).cnrb")
         let destBytes = Array(targetURL.path.utf8)
         var ruleCount: UInt32 = 0

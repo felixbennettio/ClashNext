@@ -50,6 +50,15 @@ targetTemplates:
         CODE_SIGN_ENTITLEMENTS: Tunnel/ios.entitlements
         'CODE_SIGN_ENTITLEMENTS[sdk=macosx*]': Host-macOS.entitlements
 
+  DirectMac:
+    platform: macOS
+    settings:
+      base:
+        CODE_SIGN_STYLE: Automatic
+        ENABLE_HARDENED_RUNTIME: YES
+        CN_NETWORK_EXTENSION_VALUE: packet-tunnel-provider-systemextension
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) CN_MACOS_DIRECT
+
 targets:
   Tunnel-iOS:
     templates: [Tunnel]
@@ -94,6 +103,42 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: io.routeforge.clashnext
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
 
+  ClashNext-macOS-Direct:
+    templates: [DirectMac]
+    type: application
+    sources: [Sources, Assets.xcassets]
+    dependencies:
+      - sdk: SystemExtensions.framework
+      - target: io.routeforge.clashnext.direct.tunnel
+        embed: true
+        codeSign: true
+    info:
+      path: Generated/ClashNext-macOS-Direct-Info.plist
+      properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CNProviderBundleIdentifier: io.routeforge.clashnext.direct.tunnel
+        ITSAppUsesNonExemptEncryption: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.routeforge.clashnext.direct
+        CODE_SIGN_ENTITLEMENTS: Host-macOS-Direct.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+  # System Extensions requires the embedded filename to match the bundle ID.
+  io.routeforge.clashnext.direct.tunnel:
+    templates: [DirectMac]
+    type: system-extension
+    sources: [Tunnel/PacketTunnelProvider.swift, Tunnel/SystemExtension/main.swift]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.routeforge.clashnext.direct.tunnel
+        PRODUCT_MODULE_NAME: CNPacketTunnel
+        SKIP_INSTALL: YES
+        SWIFT_VERSION: '5.0'
+        INFOPLIST_FILE: Tunnel/SystemExtension/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: Tunnel/SystemExtension/Direct.entitlements
+
   InspectorUITests:
     type: bundle.ui-testing
     platform: iOS
@@ -116,3 +161,7 @@ schemes:
     build:
       targets:
         ClashNext-macOS: all
+  ClashNext-macOS-Direct:
+    build:
+      targets:
+        ClashNext-macOS-Direct: all

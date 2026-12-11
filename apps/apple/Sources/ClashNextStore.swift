@@ -228,6 +228,9 @@ final class ClashNextStore {
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var bootstrapped = false
 
+    #if os(macOS) && CN_MACOS_DIRECT
+    private let providerBundleID = Bundle.main.object(forInfoDictionaryKey: "CNProviderBundleIdentifier") as? String
+    #else
     private let providerBundleID = Bundle.main.bundleIdentifier.map { $0 + ".tunnel" }
     private let appGroupID = (Bundle.main.object(forInfoDictionaryKey: "CNAppGroup") as? String)
         ?? "group.zone.routeforge.clashnext"
@@ -236,15 +239,19 @@ final class ClashNextStore {
               !group.isEmpty else { return nil }
         return TunnelProfileKeychain(accessGroup: group)
     }()
+    #endif
 
     var isSystemTunnelConnected: Bool {
         vpnStatus == .connected
     }
 
     var systemTunnelStatusLabel: String {
-        if vpnEntitlementRequired || providerBundleID == nil || keychain == nil {
+        if vpnEntitlementRequired || providerBundleID == nil {
             return "VPN Entitlement Required for System Tunnel"
         }
+        #if !(os(macOS) && CN_MACOS_DIRECT)
+        if keychain == nil { return "VPN Entitlement Required for System Tunnel" }
+        #endif
         switch tunnelPreferences {
         case .unavailable:
             return "VPN Entitlement Required for System Tunnel"
@@ -269,16 +276,24 @@ final class ClashNextStore {
     }
 
     var canStartSystemTunnel: Bool {
-        guard currentProfile != nil, !isTunnelBusy, providerBundleID != nil, keychain != nil else {
-            return false
-        }
+        guard currentProfile != nil, !isTunnelBusy, providerBundleID != nil else { return false }
+        #if !(os(macOS) && CN_MACOS_DIRECT)
+        guard keychain != nil else { return false }
+        #endif
         if vpnEntitlementRequired { return false }
         switch tunnelPreferences {
         case .empty, .unknown:
             return true
         case .installed:
             return vpnStatus == nil || vpnStatus == .disconnected || vpnStatus == .invalid
-        case .multiple, .unavailable:
+        case .unavailable:
+            #if os(macOS) && CN_MACOS_DIRECT
+            // The first preference query may precede system extension activation.
+            return true
+            #else
+            return false
+            #endif
+        case .multiple:
             return false
         }
     }
@@ -537,8 +552,12 @@ final class ClashNextStore {
     }
 
     private func makeCnrbFileURL(label: String) -> URL {
+        #if os(macOS) && CN_MACOS_DIRECT
+        let container = FileManager.default.temporaryDirectory
+        #else
         let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID)
             ?? FileManager.default.temporaryDirectory
+        #endif
         return container.appendingPathComponent("clashnext-\(label).cnrb")
     }
 
@@ -774,8 +793,7 @@ final class ClashNextStore {
     func startSystemTunnel() async {
         guard canStartSystemTunnel,
               let profile = currentProfile,
-              let providerBundleID,
-              let keychain else {
+              let providerBundleID else {
             return
         }
 
@@ -784,6 +802,18 @@ final class ClashNextStore {
         errorBanner = nil
         defer { isTunnelBusy = false }
 
+        #if os(macOS) && CN_MACOS_DIRECT
+        do {
+            try await DirectSystemExtensionActivation.activate(identifier: providerBundleID) { [weak self] in
+                self?.tunnelNotice = "Approve the ClashNext network extension in System Settings to continue."
+            }
+            tunnelNotice = nil
+        } catch {
+            tunnelNotice = "Couldn’t activate the system extension: \(error.localizedDescription) Move ClashNext to /Applications and check System Settings."
+            return
+        }
+        #else
+        guard let keychain else { return }
         let keychainItem: TunnelProfileKeychain.Item
         do {
             let profileBytes = profile.bytes
@@ -799,6 +829,7 @@ final class ClashNextStore {
             tunnelNotice = "Shared Keychain unavailable (VPN Entitlement Required for System Tunnel)."
             return
         }
+        #endif
 
         await refreshTunnelPreferences()
         let manager: NETunnelProviderManager
@@ -808,27 +839,40 @@ final class ClashNextStore {
         case .installed(let existing):
             manager = existing
         case .multiple, .unavailable:
+            #if os(macOS) && CN_MACOS_DIRECT
+            tunnelNotice = "Couldn’t select a unique ClashNext VPN configuration. Check VPN settings and try again."
+            #else
             _ = await Task.detached { keychain.removeUnreferenced(keychainItem) }.value
             vpnEntitlementRequired = true
             tunnelNotice = "VPN Entitlement Required for System Tunnel."
+            #endif
             return
         }
 
+        #if !(os(macOS) && CN_MACOS_DIRECT)
         let previousRef = manager.protocolConfiguration?.passwordReference
+        #endif
         let proto = NETunnelProviderProtocol()
         proto.providerBundleIdentifier = providerBundleID
         proto.serverAddress = "ClashNext UserspaceTunEngine"
+        #if !(os(macOS) && CN_MACOS_DIRECT)
         proto.passwordReference = keychainItem.reference
-        var providerConfig: [String: Any] = [
+        #endif
+        let engineConfig: [String: Any] = [
             "format": profile.format.rawValue,
             "mtu": 1500,
             "sniff": 1,
             "routingMode": activeMode.rawValue
         ]
+        #if os(macOS) && CN_MACOS_DIRECT
+        proto.providerConfiguration = engineConfig
+        #else
+        var providerConfig = engineConfig
         if let cnrbPath = profile.compiledCnrbPath {
             providerConfig["cnrbPath"] = cnrbPath
         }
         proto.providerConfiguration = providerConfig
+        #endif
         proto.includeAllNetworks = false
 
         manager.protocolConfiguration = proto
@@ -843,12 +887,20 @@ final class ClashNextStore {
             }
         }
         if let saveError {
+            #if !(os(macOS) && CN_MACOS_DIRECT)
             _ = await Task.detached { keychain.removeUnreferenced(keychainItem) }.value
+            #endif
             tunnelNotice = "Couldn’t save VPN configuration: \(saveError)"
             return
         }
 
         await refreshTunnelPreferences()
+        #if os(macOS) && CN_MACOS_DIRECT
+        guard let session = installedTunnelManager?.connection as? NETunnelProviderSession else {
+            tunnelNotice = "Couldn’t verify saved NetworkExtension configuration."
+            return
+        }
+        #else
         guard let activeManager = installedTunnelManager,
               activeManager.protocolConfiguration?.passwordReference == keychainItem.reference else {
             tunnelNotice = "Couldn’t verify saved NetworkExtension configuration."
@@ -857,9 +909,15 @@ final class ClashNextStore {
         if let previousRef, previousRef != keychainItem.reference {
             _ = await Task.detached { keychain.removeReplaced(reference: previousRef) }.value
         }
+        #endif
 
         do {
+            #if os(macOS) && CN_MACOS_DIRECT
+            // The system extension runs outside the user Keychain context.
+            try session.startTunnel(options: ["CNProfileData": profile.bytes as NSData])
+            #else
             try activeManager.connection.startVPNTunnel()
+            #endif
             updateTunnelStatus()
             tunnelNotice = "System Tunnel start requested."
         } catch {

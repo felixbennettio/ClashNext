@@ -54,7 +54,7 @@ jobs:
           set +x
           set -euo pipefail
           if [[ -z "$APPLE_TEAM_ID" || -z "$APP_STORE_CONNECT_ISSUER_ID" || -z "$APP_STORE_CONNECT_KEY_ID" || -z "$APP_STORE_CONNECT_PRIVATE_KEY" ]]; then
-            echo "::error::Missing required routeforge-dev Apple signing secrets"
+            echo "::error::Direct Edition requires the four existing routeforge-dev Apple signing secrets. See apps/apple/DEVELOPER-ID.md."
             exit 1
           fi
 
@@ -70,7 +70,10 @@ jobs:
           security list-keychains -d user > "$RUNNER_TEMP/previous-keychains"
           security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
 
-          # Xcode requests cloud signing during Developer ID export.
+          python3 -I .github/scripts/asc_provision.py provision-macos \
+            --issuer-id "$APP_STORE_CONNECT_ISSUER_ID" \
+            --key-id "$APP_STORE_CONNECT_KEY_ID" \
+            --p8-path "$KEY_PATH"
           printf 'ASC_KEY_PATH=%s\n' "$KEY_PATH" >> "$GITHUB_ENV"
 
       - name: Build Universal (arm64 + x86_64) Direct Edition Rust FFI archive
@@ -83,7 +86,7 @@ jobs:
             target/aarch64-apple-darwin/release/libcn_ffi.a \
             target/x86_64-apple-darwin/release/libcn_ffi.a \
             -output "$RUNNER_TEMP/universal-rust/libcn_ffi.a"
-          lipo -info "$RUNNER_TEMP/universal-rust/libcn_ffi.a"
+          lipo -verify_arch arm64 x86_64 "$RUNNER_TEMP/universal-rust/libcn_ffi.a"
 
       - name: Build, sign, package, notarize, and staple ClashNext-macOS.dmg
         env:
@@ -95,45 +98,108 @@ jobs:
           set -euo pipefail
           xcodegen generate --spec apps/apple/project.yml
           auth=(-allowProvisioningUpdates -authenticationKeyPath "$ASC_KEY_PATH" -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID")
-          archive="$RUNNER_TEMP/ClashNext-macOS.xcarchive"
-          xcodebuild -project apps/apple/ClashNext.xcodeproj -scheme ClashNext-macOS \
+          archive="$RUNNER_TEMP/ClashNext-macOS-Direct.xcarchive"
+          # Archive with development provisioning. Xcode's Developer ID export
+          # must remap the NE entitlement and replace both embedded profiles.
+          if ! xcodebuild -project apps/apple/ClashNext.xcodeproj -scheme ClashNext-macOS-Direct \
             -configuration Release -destination 'generic/platform=macOS' -archivePath "$archive" \
-            ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO ENABLE_HARDENED_RUNTIME=YES \
-            CODE_SIGNING_ALLOWED=YES CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="-" \
-            PROVISIONING_PROFILE_SPECIFIER="" DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
-            AppIdentifierPrefix="${APPLE_TEAM_ID}." \
-            CN_RUST_LIB_DIR="$RUNNER_TEMP/universal-rust" archive
+            ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY='Apple Development' DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            CN_NETWORK_EXTENSION_VALUE=packet-tunnel-provider \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            CN_RUST_LIB_DIR="$RUNNER_TEMP/universal-rust" "${auth[@]}" archive; then
+            echo "::error::Direct Edition archive failed. For signing errors, check Xcode automatic development signing and Mac development profiles for both Direct App IDs. See apps/apple/DEVELOPER-ID.md."
+            exit 1
+          fi
           options="$RUNNER_TEMP/mac-export.plist"
           plutil -create xml1 "$options"
           plutil -insert method -string developer-id "$options"
           plutil -insert signingStyle -string automatic "$options"
           plutil -insert teamID -string "$APPLE_TEAM_ID" "$options"
+          if ! xcodebuild -exportArchive -archivePath "$archive" -exportPath "$RUNNER_TEMP/mac-export" \
+            -exportOptionsPlist "$options" "${auth[@]}"; then
+            echo "::error::Developer ID export failed. Verify that Apple authorizes cloud-managed Developer ID Application signing for the existing team API key and that both Direct App IDs have Developer ID Network Extensions provisioning. See apps/apple/DEVELOPER-ID.md."
+            exit 1
+          fi
+
           STAGE_DIR="$RUNNER_TEMP/dmg-stage"
-          xcodebuild -exportArchive -archivePath "$archive" -exportPath "$RUNNER_TEMP/mac-export" \
-            -exportOptionsPlist "$options" "${auth[@]}"
           mkdir -p "$STAGE_DIR"
-          APP_BUNDLE="$STAGE_DIR/ClashNext-macOS.app"
-          ditto "$RUNNER_TEMP/mac-export/ClashNext-macOS.app" "$APP_BUNDLE"
-          for bundle in "$APP_BUNDLE" "$APP_BUNDLE/Contents/PlugIns/Tunnel-macOS.appex"; do
-            executable=$(plutil -extract CFBundleExecutable raw "$bundle/Contents/Info.plist")
+          APP_BUNDLE="$STAGE_DIR/ClashNext-macOS-Direct.app"
+          ditto "$RUNNER_TEMP/mac-export/ClashNext-macOS-Direct.app" "$APP_BUNDLE"
+          host_id=io.routeforge.clashnext.direct
+          extension_id=$(plutil -extract CNProviderBundleIdentifier raw "$APP_BUNDLE/Contents/Info.plist")
+          test "$extension_id" = "$host_id.tunnel"
+          extension="$APP_BUNDLE/Contents/Library/SystemExtensions/$extension_id.systemextension"
+          test -d "$extension"
+          test ! -e "$APP_BUNDLE/Contents/PlugIns"
+          plist="$extension/Contents/Info.plist"
+          test "$(plutil -extract CFBundlePackageType raw "$plist")" = SYSX
+          test "$(plutil -extract NetworkExtension.NEMachServiceName raw "$plist")" = "$APPLE_TEAM_ID.$extension_id"
+          codesign --verify --deep --strict --all-architectures "$APP_BUNDLE"
+          for bundle in "$APP_BUNDLE" "$extension"; do
+            expected_id="$host_id"
+            if [[ "$bundle" == "$extension" ]]; then expected_id="$extension_id"; fi
+            plist="$bundle/Contents/Info.plist"
+            test "$(plutil -extract CFBundleIdentifier raw "$plist")" = "$expected_id"
+            executable=$(plutil -extract CFBundleExecutable raw "$plist")
             lipo -verify_arch arm64 x86_64 "$bundle/Contents/MacOS/$executable"
-            codesign -dv --verbose=4 "$bundle" 2>&1 | grep -F 'Authority=Developer ID Application:'
+            profile="$RUNNER_TEMP/mac-profile.plist"
+            if ! security cms -D -i "$bundle/Contents/embedded.provisionprofile" > "$profile"; then
+              echo "::error::Missing or unreadable Developer ID profile for $expected_id. See apps/apple/DEVELOPER-ID.md."
+              exit 1
+            fi
+            for arch in arm64 x86_64; do
+              signature=$(codesign -dv --verbose=4 --arch "$arch" "$bundle" 2>&1)
+              grep -F 'Authority=Developer ID Application:' <<< "$signature"
+              grep -Fx "TeamIdentifier=$APPLE_TEAM_ID" <<< "$signature"
+              grep -E '^CodeDirectory .*flags=.*\(([^)]*,)?runtime([,)]|$)' <<< "$signature"
+              grep -E '^Timestamp=.+' <<< "$signature"
+              entitlements="$RUNNER_TEMP/mac-entitlements.plist"
+              codesign -d --arch "$arch" --entitlements :- "$bundle" > "$entitlements"
+              python3 -I - "$profile" "$entitlements" "$APPLE_TEAM_ID" "$expected_id" "$host_id" <<'PY'
+          import datetime, pathlib, plistlib, sys
+          profile_file, signed_file, team, bundle_id, host_id = sys.argv[1:]
+          profile = plistlib.loads(pathlib.Path(profile_file).read_bytes())
+          signed = plistlib.loads(pathlib.Path(signed_file).read_bytes())
+          allowed = profile["Entitlements"]
+          ne = "com.apple.developer.networking.networkextension"
+          install = "com.apple.developer.system-extension.install"
+          value = "packet-tunnel-provider-systemextension"
+          if (team not in profile.get("TeamIdentifier", [])
+              or profile.get("ProvisionsAllDevices") is not True
+              or allowed.get("com.apple.application-identifier") != f"{team}.{bundle_id}"
+              or profile["ExpirationDate"].replace(tzinfo=datetime.timezone.utc) <= datetime.datetime.now(datetime.timezone.utc)
+              or value not in allowed.get(ne, [])
+              or signed.get(ne) != [value]
+              or signed.get(install, False) != (bundle_id == host_id)
+              or signed.get("com.apple.security.get-task-allow", False)):
+              sys.exit(f"::error::Incorrect Developer ID profile or signed entitlements for {bundle_id}. "
+                       "Verify both Direct profiles authorize packet-tunnel-provider-systemextension. "
+                       "See apps/apple/DEVELOPER-ID.md.")
+          PY
+            done
           done
-          codesign --verify --deep --strict "$APP_BUNDLE"
           ln -s /Applications "$STAGE_DIR/Applications"
           DMG_PATH="$RUNNER_TEMP/ClashNext-macOS.dmg"
           hdiutil create -volname ClashNext -srcfolder "$STAGE_DIR" -ov -format UDZO "$DMG_PATH"
           # The app and extension are signed by Xcode. Notarization also
           # accepts a disk image without a separate container signature.
           result="$RUNNER_TEMP/notary-result.json"
-          xcrun notarytool submit "$DMG_PATH" --key "$ASC_KEY_PATH" --key-id "$APP_STORE_CONNECT_KEY_ID" --issuer "$APP_STORE_CONNECT_ISSUER_ID" --wait --output-format json > "$result"
-          if [[ "$(jq -r .status "$result")" != Accepted ]]; then
-            xcrun notarytool log "$(jq -er .id "$result")" --key "$ASC_KEY_PATH" --key-id "$APP_STORE_CONNECT_KEY_ID" --issuer "$APP_STORE_CONNECT_ISSUER_ID"
+          notary_auth=(--key "$ASC_KEY_PATH" --key-id "$APP_STORE_CONNECT_KEY_ID" --issuer "$APP_STORE_CONNECT_ISSUER_ID")
+          if ! xcrun notarytool submit "$DMG_PATH" "${notary_auth[@]}" --wait --output-format json > "$result" ||
+             [[ "$(jq -r .status "$result")" != Accepted ]]; then
+            if submission=$(jq -er '.id // empty' "$result"); then
+              xcrun notarytool log "$submission" "${notary_auth[@]}" || true
+            fi
+            echo "::error::Notarization failed. Check the submission log or the existing team API key's notarization access. See apps/apple/DEVELOPER-ID.md."
             exit 1
           fi
           xcrun stapler staple "$DMG_PATH"
           xcrun stapler validate "$DMG_PATH"
           (cd "$RUNNER_TEMP" && shasum -a 256 ClashNext-macOS.dmg > ClashNext-macOS.dmg.sha256)
+          jq -n --arg commit "$GITHUB_SHA" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg sha256 "$(cut -d ' ' -f1 "$RUNNER_TEMP/ClashNext-macOS.dmg.sha256")" \
+            '{commit: $commit, run: $run, attempt: $attempt, sha256: $sha256}' > "$RUNNER_TEMP/dmg-proof.json"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -141,6 +207,7 @@ jobs:
           path: |
             ${{ runner.temp }}/ClashNext-macOS.dmg
             ${{ runner.temp }}/ClashNext-macOS.dmg.sha256
+            ${{ runner.temp }}/dmg-proof.json
           if-no-files-found: error
           retention-days: 14
 
@@ -296,8 +363,21 @@ jobs:
             -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
             -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"
 
-          IPA_PATH=$(find "$EXPORT_DIR" -maxdepth 1 -name '*.ipa' -print -quit)
-          test -s "$IPA_PATH"
+          shopt -s nullglob
+          ipas=("$EXPORT_DIR"/*.ipa)
+          [[ ${#ipas[@]} == 1 && -s "${ipas[0]}" ]]
+          IPA_PATH=${ipas[0]}
+          ditto -x -k "$IPA_PATH" "$RUNNER_TEMP/ipa-signature-check"
+          apps=("$RUNNER_TEMP/ipa-signature-check"/Payload/*.app)
+          [[ ${#apps[@]} == 1 ]]
+          codesign --verify --deep --strict "${apps[0]}"
+          extensions=("${apps[0]}"/PlugIns/*.appex)
+          [[ ${#extensions[@]} == 1 ]]
+          for bundle in "${apps[@]}" "${extensions[@]}"; do
+            details=$(codesign -dv --verbose=4 "$bundle" 2>&1)
+            grep -Eq '^Authority=(Apple Distribution|iPhone Distribution):' <<< "$details"
+            grep -Fqx "TeamIdentifier=$APPLE_TEAM_ID" <<< "$details"
+          done
           mkdir -p "$RUNNER_TEMP/ios-dist"
           cp "$IPA_PATH" "$RUNNER_TEMP/ios-dist/ClashNext-iOS.ipa"
           (cd "$RUNNER_TEMP/ios-dist" && shasum -a 256 ClashNext-iOS.ipa > SHA256SUMS)
@@ -325,6 +405,9 @@ jobs:
               -t ios \
               --apiKey "$APP_STORE_CONNECT_KEY_ID" \
               --apiIssuer "$APP_STORE_CONNECT_ISSUER_ID"
+            jq -n --arg commit "$GITHUB_SHA" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+              --arg sha256 "$(cut -d ' ' -f1 "$RUNNER_TEMP/ios-dist/SHA256SUMS")" \
+              '{commit: $commit, run: $run, attempt: $attempt, sha256: $sha256}' > "$RUNNER_TEMP/testflight-proof.json"
           else
             xcrun altool --validate-app \
               -f "$IPA_PATH" \
@@ -332,6 +415,13 @@ jobs:
               --apiKey "$APP_STORE_CONNECT_KEY_ID" \
               --apiIssuer "$APP_STORE_CONNECT_ISSUER_ID"
           fi
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' || inputs.upload_testflight == true
+        with:
+          name: clashnext-ios-testflight-proof-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/testflight-proof.json
+          if-no-files-found: error
 
       - name: Check the required group in generated signing profiles
         if: failure()

@@ -14,7 +14,6 @@ import base64
 import json
 import os
 import pathlib
-import subprocess
 import sys
 import time
 import urllib.error
@@ -22,11 +21,9 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
-from cryptography.x509.oid import NameOID
 
 ASC_BASE_URL = "https://api.appstoreconnect.apple.com/v1"
 APP_GROUP_ID = "group.zone.routeforge.clashnext"
@@ -35,6 +32,11 @@ HOST_ID = "io.routeforge.clashnext"
 APPLE_BUNDLES = [
     (HOST_ID, "Clash Next", "UNIVERSAL"),
     (f"{HOST_ID}.tunnel", "Clash Next Packet Tunnel", "UNIVERSAL"),
+]
+DIRECT_HOST_ID = f"{HOST_ID}.direct"
+DIRECT_BUNDLES = [
+    (DIRECT_HOST_ID, "Clash Next Direct Edition", "MAC_OS"),
+    (f"{DIRECT_HOST_ID}.tunnel", "Clash Next Direct Packet Tunnel", "MAC_OS"),
 ]
 
 
@@ -141,14 +143,11 @@ class AscClient:
             raise RuntimeError(f"ASC {method} {endpoint} failed with HTTP {status} ({codes or 'no-code'})") from None
 
 
-def write_github_output(key: str, value: str) -> None:
-    out_file = os.environ.get("GITHUB_OUTPUT")
-    if out_file:
-        with open(out_file, "a", encoding="utf-8") as fh:
-            fh.write(f"{key}={value}\n")
-
-
-def ensure_bundle_ids(client: AscClient, specs: list[tuple[str, str, str]]) -> dict[str, str]:
+def ensure_bundle_ids(
+    client: AscClient,
+    specs: list[tuple[str, str, str]],
+    capabilities_by_identifier: dict[str, set[str]] | None = None,
+) -> dict[str, str]:
     ids_by_identifier: dict[str, str] = {}
     for identifier, name, platform in specs:
         query = urllib.parse.urlencode({"filter[identifier]": identifier})
@@ -179,16 +178,26 @@ def ensure_bundle_ids(client: AscClient, specs: list[tuple[str, str, str]]) -> d
             )
             if status == 409:
                 _, retry_data = client.request("GET", f"/bundleIds?{query}")
-                bundle_resource_id = retry_data["data"][0]["id"]
+                retry_matches = [
+                    item for item in retry_data.get("data", [])
+                    if item.get("attributes", {}).get("identifier") == identifier
+                ]
+                if not retry_matches:
+                    raise RuntimeError(f"Bundle ID {identifier} could not be registered or accessed by this team")
+                bundle_resource_id = retry_matches[0]["id"]
             else:
                 bundle_resource_id = created["data"]["id"]
             print(f"Registered Bundle ID: {identifier}", flush=True)
 
         ids_by_identifier[identifier] = bundle_resource_id
+        required = (
+            capabilities_by_identifier[identifier] if capabilities_by_identifier is not None
+            else {"APP_GROUPS", "NETWORK_EXTENSIONS"}
+        )
         endpoint = f"/bundleIds/{bundle_resource_id}/bundleIdCapabilities"
         _, capabilities = client.request("GET", endpoint)
         enabled = {cap["attributes"]["capabilityType"] for cap in capabilities["data"]}
-        for capability in sorted({"APP_GROUPS", "NETWORK_EXTENSIONS"} - enabled):
+        for capability in sorted(required - enabled):
             client.request("POST", "/bundleIdCapabilities", payload={"data": {
                 "type": "bundleIdCapabilities",
                 "attributes": {"capabilityType": capability},
@@ -196,101 +205,11 @@ def ensure_bundle_ids(client: AscClient, specs: list[tuple[str, str, str]]) -> d
             }}, allow_statuses=(201, 409))
         _, capabilities = client.request("GET", endpoint)
         enabled = {cap["attributes"]["capabilityType"] for cap in capabilities["data"]}
-        if not {"APP_GROUPS", "NETWORK_EXTENSIONS"} <= enabled:
-            raise RuntimeError(f"Missing packet tunnel or App Groups capability on {identifier}")
-        print(f"Verified APP_GROUPS and NETWORK_EXTENSIONS on {identifier}", flush=True)
+        if missing := required - enabled:
+            raise RuntimeError(f"Missing capabilities on {identifier}: {', '.join(sorted(missing))}")
+        print(f"Verified {', '.join(sorted(required))} on {identifier}", flush=True)
 
     return ids_by_identifier
-
-
-def generate_key_and_csr(temp_dir: pathlib.Path, keychain_path: pathlib.Path) -> str:
-    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    key_pem = private_key.private_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PrivateFormat.PKCS8,
-        encryption_algorithm=serialization.NoEncryption(),
-    )
-    key_file = temp_dir / "signing_key.pem"
-    write_secret_file(key_file, key_pem)
-
-    subprocess.run(
-        [
-            "security",
-            "import",
-            str(key_file),
-            "-k",
-            str(keychain_path),
-            "-P",
-            "",
-            "-T",
-            "/usr/bin/codesign",
-            "-T",
-            "/usr/bin/security",
-            "-T",
-            "/usr/bin/productbuild",
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-    )
-
-    csr = (
-        x509.CertificateSigningRequestBuilder()
-        .subject_name(
-            x509.Name(
-                [
-                    x509.NameAttribute(NameOID.COMMON_NAME, "ClashNext Ephemeral CI Signing"),
-                    x509.NameAttribute(NameOID.ORGANIZATION_NAME, "RouteForge"),
-                ]
-            )
-        )
-        .sign(private_key, hashes.SHA256())
-    )
-    csr_pem = csr.public_bytes(serialization.Encoding.PEM).decode("ascii")
-    csr_body = "".join(
-        line.strip() for line in csr_pem.splitlines() if not line.startswith("-----")
-    )
-    return csr_body
-
-
-def find_codesign_identity(keychain_path: pathlib.Path, prefix: str) -> str | None:
-    proc = subprocess.run(
-        ["security", "find-identity", "-v", "-p", "codesigning", str(keychain_path)],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    for line in proc.stdout.splitlines():
-        if prefix in line:
-            parts = line.strip().split()
-            if len(parts) >= 2 and len(parts[1]) == 40:
-                return parts[1]
-    return None
-
-
-def import_certificate_der(
-    cert_b64: str,
-    temp_dir: pathlib.Path,
-    keychain_path: pathlib.Path,
-    label: str,
-) -> None:
-    der_bytes = base64.b64decode(cert_b64)
-    cer_path = temp_dir / f"{label}.cer"
-    write_secret_file(cer_path, der_bytes)
-    subprocess.run(
-        [
-            "security",
-            "import",
-            str(cer_path),
-            "-k",
-            str(keychain_path),
-            "-T",
-            "/usr/bin/codesign",
-            "-T",
-            "/usr/bin/security",
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-    )
 
 
 def cmd_write_p8(args: argparse.Namespace) -> int:
@@ -303,49 +222,18 @@ def cmd_write_p8(args: argparse.Namespace) -> int:
 
 
 def cmd_provision_macos(args: argparse.Namespace) -> int:
-    keychain = pathlib.Path(args.keychain)
-    temp_dir = pathlib.Path(args.temp_dir)
     token = mint_asc_jwt(args.issuer_id, args.key_id, pathlib.Path(args.p8_path))
     client = AscClient(token)
-
-    ensure_bundle_ids(client, APPLE_BUNDLES)
-
-    existing_hash = find_codesign_identity(keychain, "Developer ID Application:")
-    if existing_hash:
-        print("Reusing pre-imported Developer ID Application identity in ephemeral keychain", flush=True)
-        write_github_output("developer_id_ready", "true")
-        write_github_output("developer_id_identity", existing_hash)
-        return 0
-
-    csr_content = generate_key_and_csr(temp_dir, keychain)
-    status, resp = client.request(
-        "POST",
-        "/certificates",
-        payload={
-            "data": {
-                "type": "certificates",
-                "attributes": {
-                    "certificateType": "DEVELOPER_ID_APPLICATION",
-                    "csrContent": csr_content,
-                },
-            }
-        },
-        allow_statuses=(201, 401, 403, 409, 422),
-    )
-    if status == 201:
-        cert_b64 = resp["data"]["attributes"]["certificateContent"]
-        import_certificate_der(cert_b64, temp_dir, keychain, "developer-id-app")
-        identity_hash = find_codesign_identity(keychain, "Developer ID Application:")
-        if identity_hash:
-            print("Provisioned ephemeral Developer ID Application certificate", flush=True)
-            write_github_output("developer_id_ready", "true")
-            write_github_output("developer_id_identity", identity_hash)
-            return 0
-
-    raise RuntimeError(
-        f"Developer ID Application identity unavailable after ASC HTTP {status}. "
-        "Supply APPLE_DEVELOPER_ID_P12_BASE64 for an existing signing identity."
-    )
+    try:
+        ensure_bundle_ids(client, DIRECT_BUNDLES, {
+            DIRECT_HOST_ID: {"NETWORK_EXTENSIONS", "SYSTEM_EXTENSION_INSTALL"},
+            f"{DIRECT_HOST_ID}.tunnel": {"NETWORK_EXTENSIONS"},
+        })
+    except RuntimeError as error:
+        print(f"::error::{error}. Check the existing team API key's Certificates, Identifiers & Profiles "
+              "access and the Direct Edition App IDs in apps/apple/DEVELOPER-ID.md.", file=sys.stderr)
+        return 1
+    return 0
 
 
 def existing_app_id(client: AscClient) -> str:
@@ -405,9 +293,6 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--issuer-id", required=True)
         p.add_argument("--key-id", required=True)
         p.add_argument("--p8-path", required=True)
-        if name == "provision-macos":
-            p.add_argument("--keychain", required=True)
-            p.add_argument("--temp-dir", required=True)
         p.set_defaults(func=handler)
 
     verify = sub.add_parser("verify-testflight")

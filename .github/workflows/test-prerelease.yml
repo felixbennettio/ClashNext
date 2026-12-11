@@ -1,0 +1,84 @@
+name: Publish test pre-release
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full SHA of the merged main commit to publish
+        type: string
+        required: true
+      tag:
+        description: New test-v* tag or existing v* tag at the selected SHA
+        type: string
+        required: true
+      mac_run_id:
+        description: Successful Apple distribution run ID containing the notarized DMG
+        type: string
+        required: true
+      ios_run_id:
+        description: Successful Apple distribution run ID containing the TestFlight upload
+        type: string
+        required: true
+      harmony_run_id:
+        description: Successful HarmonyOS distribution run ID containing the signed debug HAP
+        type: string
+        required: true
+
+permissions: {}
+concurrency:
+  group: test-prerelease-publish
+  cancel-in-progress: false
+
+env:
+  RELEASE_COMMIT: ${{ inputs.commit }}
+  RELEASE_TAG: ${{ inputs.tag }}
+  MAC_RUN_ID: ${{ inputs.mac_run_id }}
+  IOS_RUN_ID: ${{ inputs.ios_run_id }}
+  HARMONY_RUN_ID: ${{ inputs.harmony_run_id }}
+
+jobs:
+  validate:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.stage.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate platform artifacts and assemble release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I .github/scripts/test_prerelease.py validate "$RUNNER_TEMP/prerelease"
+      - uses: actions/upload-artifact@v4
+        id: stage
+        with:
+          name: test-prerelease-assets-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/prerelease/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.validate.outputs.artifact-id }}
+          path: ${{ runner.temp }}/prerelease
+          merge-multiple: true
+      - name: Create pre-release with the validated assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I .github/scripts/test_prerelease.py publish "$RUNNER_TEMP/prerelease"

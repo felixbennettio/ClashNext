@@ -172,7 +172,9 @@ class Publication:
             verify_receipt(receipt_dir / "testflight-proof.json", ios_receipt, ios_dir / IOS)
             verify_hashes(mac_dir, (MAC,), MAC + ".sha256")
             verify_hashes(ios_dir, (IOS,))
-            self.artifact(android, "Android debug import", "android-inspector", (APK, "SHA256SUMS"), android_dir)
+            self.artifact(android, "Android debug import", "android-inspector",
+                          (APK, "SHA256SUMS", "metrics-dark.png", "metrics-light.png",
+                           "profile-dark.png", "profile-light.png"), android_dir)
             verify_hashes(android_dir, (APK,))
             self.artifact(win, "Windows / WinUI 3", f"windows-x64-signed-{self.commit}", (win_name, *WINDOWS_SIG), win_dir)
             verify_windows(win_dir, win_name, self.commit)

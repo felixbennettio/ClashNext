@@ -1,4 +1,4 @@
-"""Check an SDK-verified HAP and development profile before producing upload proof."""
+"""Check HAP contents and, when signing is requested, the SDK-verified development profile."""
 import argparse
 import base64
 import binascii
@@ -43,7 +43,7 @@ def check_profile(profile_path, signer_path):
             'The HAP signer differs from the profile development certificate')
 
 
-def check_package(hap_path, native_path):
+def check_package(hap_path, native_sha256):
     with ZipFile(hap_path) as hap:
         names = hap.namelist()
         require(len(names) == len(set(names)) and hap.testzip() is None, 'Invalid HAP archive')
@@ -58,7 +58,7 @@ def check_package(hap_path, native_path):
                 'Expected an installable entry module')
         require(all(name.startswith('libs/arm64-v8a/') for name in names
                     if name.startswith('libs/') and not name.endswith('/')), 'Unexpected native ABI in the HAP')
-        require(hap.read(NATIVE) == native_path.read_bytes(),
+        require(hashlib.sha256(hap.read(NATIVE)).hexdigest() == native_sha256,
                 'The packaged libclashnext.so differs from the verified same-commit ARM64 artifact')
 
 
@@ -79,12 +79,17 @@ def write_proof(hap_path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ('hap', 'native', 'profile', 'signer'):
-        parser.add_argument(name, type=Path)
+    parser.add_argument('hap', type=Path)
+    parser.add_argument('native_sha256')
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--unsigned', action='store_true')
+    mode.add_argument('--signed', type=Path, nargs=2, metavar=('PROFILE', 'SIGNER'))
     args = parser.parse_args()
-    check_profile(args.profile, args.signer)
-    check_package(args.hap, args.native)
-    write_proof(args.hap)
+    require(re.fullmatch(r'[a-f0-9]{64}', args.native_sha256), 'Invalid native SHA-256')
+    check_package(args.hap, args.native_sha256)
+    if args.signed:
+        check_profile(*args.signed)
+        write_proof(args.hap)
 
 
 if __name__ == '__main__':

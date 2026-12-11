@@ -8,14 +8,15 @@ on:
 permissions:
   contents: read
 jobs:
-  cli:
-    name: CLI / ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
+  scope:
+    uses: ./.github/workflows/ci-scope.yml
+    if: github.event_name != 'workflow_dispatch'
+  cli-windows:
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.cli != 'false') }}
+    name: CLI / windows-latest
+    runs-on: windows-latest
+    steps: &cli_steps
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -108,3 +109,10 @@ jobs:
           python -I .github/scripts/mieru_mihomo_peer.py
           cargo +stable build -p cn-dataplane --example snell_quic_peer
           python -I .github/scripts/snell45_peer.py
+
+  cli-ubuntu:
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.cli != 'false') }}
+    name: CLI / ubuntu-latest
+    runs-on: ubuntu-latest
+    steps: *cli_steps

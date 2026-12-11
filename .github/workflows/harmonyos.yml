@@ -3,8 +3,25 @@ on:
   workflow_dispatch:
   pull_request:
     branches: [main]
+    paths: &platform_paths
+      - 'apps/harmonyos/**'
+      - '.github/workflows/harmonyos-distribution.yml'
+      - '.github/workflows/harmonyos.yml'
+      - 'crates/**'
+      - 'third_party/**'
+      - 'fixtures/**'
+      - '.cargo/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain'
+      - 'rust-toolchain.toml'
+      - '.gitattributes'
+      - '.gitmodules'
+      - 'LICENSE-APACHE'
+      - 'LICENSE-MIT'
   push:
     branches: [main]
+    paths: *platform_paths
 permissions:
   contents: read
 jobs:

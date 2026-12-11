@@ -2,8 +2,24 @@ name: Linux native client
 on:
   pull_request:
     branches: [main]
+    paths: &platform_paths
+      - 'apps/linux/**'
+      - '.github/workflows/linux-client.yml'
+      - 'crates/**'
+      - 'third_party/**'
+      - 'fixtures/**'
+      - '.cargo/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain'
+      - 'rust-toolchain.toml'
+      - '.gitattributes'
+      - '.gitmodules'
+      - 'LICENSE-APACHE'
+      - 'LICENSE-MIT'
   push:
     branches: [main]
+    paths: *platform_paths
   workflow_dispatch:
 permissions:
   contents: read

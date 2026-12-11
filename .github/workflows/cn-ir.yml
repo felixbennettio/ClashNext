@@ -82,6 +82,19 @@ jobs:
           test -n "$group"
           test "$group" = "$(plutil -extract CNKeychainGroup raw "$ext")"
           printf 'APP=%s\n' "$app" >> "$GITHUB_ENV"
+      - name: Compile and inspect the unsigned macOS Direct Edition
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          target=aarch64-apple-darwin
+          cargo +stable build --target "$target" -p cn-ffi --no-default-features --features direct_edition
+          xcodebuild -project apps/apple/ClashNext.xcodeproj -scheme ClashNext-macOS-Direct \
+            -configuration Debug -destination 'generic/platform=macOS' -derivedDataPath "$RUNNER_TEMP/direct" \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO CN_RUST_LIB_DIR="$PWD/target/$target/debug" build
+          app="$RUNNER_TEMP/direct/Build/Products/Debug/ClashNext-macOS-Direct.app"
+          extension="$app/Contents/Library/SystemExtensions/io.routeforge.clashnext.direct.tunnel.systemextension"
+          test "$(plutil -extract CFBundleIdentifier raw "$extension/Contents/Info.plist")" = io.routeforge.clashnext.direct.tunnel
+          provider=$(plutil -extract CFBundleExecutable raw "$extension/Contents/Info.plist")
+          test -x "$extension/Contents/MacOS/$provider"
       - name: Launch macOS app
         if: matrix.target == 'aarch64-apple-darwin'
         run: |
